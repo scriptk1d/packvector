@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path"
 	"regexp"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 	"gopkg.in/yaml.v3"
 )
@@ -526,7 +526,8 @@ func matchPayloadRulesSlice(rules []CompiledRule, entry *vfs.Entry, sample []byt
 	var lowerSample []byte
 	getLowerSample := func() []byte {
 		if lowerSample == nil {
-			lowerSample = bytes.ToLower(sample)
+			lowerSample = make([]byte, len(sample))
+			simd.ToLowerASCII(lowerSample, sample)
 		}
 		return lowerSample
 	}
@@ -710,25 +711,10 @@ func truncateReason(s string, maxLen int) string {
 	return s[:maxLen] + "..."
 }
 
-// ShannonEntropy computes the byte-level Shannon entropy in [0.0, 8.0] bits/byte.
+// ShannonEntropy computes the byte-level Shannon entropy in [0.0, 8.0] bits/byte
+// using PackVector's 4-bank unrolled histogram kernel.
 func ShannonEntropy(data []byte) float64 {
-	if len(data) == 0 {
-		return 0
-	}
-	var counts [256]int
-	for _, b := range data {
-		counts[b]++
-	}
-	invTotal := 1.0 / float64(len(data))
-	var ent float64
-	for _, c := range counts {
-		if c == 0 {
-			continue
-		}
-		p := float64(c) * invTotal
-		ent -= p * math.Log2(p)
-	}
-	return ent
+	return simd.ShannonEntropy(data)
 }
 
 // --- Multi-Dialect YAML Parser (PackVector Native + Sigma + Nuclei File) ---

@@ -29,12 +29,15 @@ var packPrefetchBufPool = sync.Pool{
 
 // PackJob describes an archive creation task over one or more local files or directories.
 type PackJob struct {
-	OutputPath string
-	FormatID   string // Optional override ("zip", "tar", "ar", "cpio", "rawstream")
-	Inputs     []string
-	WriteOpts  vfs.WriteOptions
-	Comment    string
-	Telemetry  *Telemetry
+	OutputPath      string
+	OutputWriter    io.Writer // Optional destination writer (e.g. os.Stdout when CLI passes "-o -")
+	FormatID        string    // Optional override ("zip", "tar", "ar", "cpio", "rawstream")
+	Inputs          []string
+	IncludePatterns []string
+	ExcludePatterns []string
+	WriteOpts       vfs.WriteOptions
+	Comment         string
+	Telemetry       *Telemetry
 }
 
 // PackResult summarizes the created archive artifact(s).
@@ -63,6 +66,20 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	if err != nil {
 		return PackResult{}, err
 	}
+	if len(job.IncludePatterns) > 0 || len(job.ExcludePatterns) > 0 {
+		filtered := make([]sourceFileItem, 0, len(items))
+		var keptBytes int64
+		for _, it := range items {
+			if MatchesPathFilters(it.hdr.Path, job.IncludePatterns, job.ExcludePatterns) {
+				filtered = append(filtered, it)
+				if it.hdr.UncompressedSize > 0 {
+					keptBytes += it.hdr.UncompressedSize
+				}
+			}
+		}
+		items = filtered
+		totalBytes = keptBytes
+	}
 	if job.Telemetry != nil {
 		job.Telemetry.BeginTask(totalBytes, int64(len(items)))
 		defer job.Telemetry.EndTask()
@@ -71,29 +88,33 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	formatTarget, wOpts := normalizePackFormatAndCodec(job.OutputPath, job.FormatID, job.WriteOpts)
 	defer clear(wOpts.Password)
 
-	if err := os.MkdirAll(filepath.Dir(job.OutputPath), 0o755); err != nil {
-		return PackResult{}, err
-	}
-
 	var (
 		rawOut     io.WriteCloser
 		outputList []string
 		splitW     *vfs.SplitVolumeWriter
 	)
-	if wOpts.SplitBytes > 0 {
-		sw, sErr := vfs.NewSplitVolumeWriter(job.OutputPath, wOpts.SplitBytes)
-		if sErr != nil {
-			return PackResult{}, sErr
-		}
-		splitW = sw
-		rawOut = sw
+	if job.OutputWriter != nil {
+		rawOut = nopWriteCloser{Writer: job.OutputWriter}
+		outputList = []string{"stdout"}
 	} else {
-		f, fErr := os.OpenFile(job.OutputPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-		if fErr != nil {
-			return PackResult{}, fErr
+		if err := os.MkdirAll(filepath.Dir(job.OutputPath), 0o755); err != nil {
+			return PackResult{}, err
 		}
-		rawOut = newBufferedFileWriteCloser(f, 1<<20)
-		outputList = []string{job.OutputPath}
+		if wOpts.SplitBytes > 0 {
+			sw, sErr := vfs.NewSplitVolumeWriter(job.OutputPath, wOpts.SplitBytes)
+			if sErr != nil {
+				return PackResult{}, sErr
+			}
+			splitW = sw
+			rawOut = sw
+		} else {
+			f, fErr := os.OpenFile(job.OutputPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+			if fErr != nil {
+				return PackResult{}, fErr
+			}
+			rawOut = newBufferedFileWriteCloser(f, 1<<20)
+			outputList = []string{job.OutputPath}
+		}
 	}
 
 	aw, err := vfs.DefaultRegistry.Create(ctx, formatTarget, rawOut, wOpts)
@@ -508,3 +529,9 @@ func collectPackItemsWithPrefix(inputs []string, archivePrefix string) ([]source
 	}
 	return items, totalBytes, nil
 }
+
+type nopWriteCloser struct {
+	io.Writer
+}
+
+func (nopWriteCloser) Close() error { return nil }

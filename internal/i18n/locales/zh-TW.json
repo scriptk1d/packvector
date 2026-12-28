@@ -675,5 +675,7 @@
   "ctx.preview.backdrop_neutral": "背景：中灰",
   "ctx.preview.backdrop_light": "背景：淺色",
   "toast.pasted_hex.title": "已貼上位元組",
-  "toast.pasted_hex.msg": "已於偏移 0x%04X 處寫入 %d 位元組"
+  "toast.pasted_hex.msg": "已於偏移 0x%04X 處寫入 %d 位元組",
+  "settings.simd.title": "硬體 SIMD 向量加速",
+  "settings.simd.desc": "目前啟用的 Go simd/archsimd 向量後端，用於 Reed-Solomon 恢復記錄、AES-CTR 與安全掃描加速"
 }

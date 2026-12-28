@@ -55,6 +55,8 @@ type OpenOptions struct {
 	Concurrency     int
 	MaxBombRatio    float64
 	MaxTotalExtract int64
+	// Salvage enables best-effort local-header scanning when an archive's central directory is truncated or corrupted.
+	Salvage bool
 	// OnEntryIndexed is optionally invoked periodically while drivers scan archive headers.
 	OnEntryIndexed func(entriesCount int)
 }

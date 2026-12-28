@@ -675,5 +675,7 @@
   "ctx.preview.backdrop_neutral": "背景：中灰",
   "ctx.preview.backdrop_light": "背景：浅色",
   "toast.pasted_hex.title": "已粘贴字节",
-  "toast.pasted_hex.msg": "已在偏移 0x%04X 处写入 %d 字节"
+  "toast.pasted_hex.msg": "已在偏移 0x%04X 处写入 %d 字节",
+  "settings.simd.title": "硬件 SIMD 向量加速",
+  "settings.simd.desc": "当前生效的 Go simd/archsimd 向量引擎，用于 Reed-Solomon 恢复记录、AES-CTR 与安全扫描加速"
 }

@@ -23,6 +23,7 @@ import (
 
 	kpzip "github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -233,7 +234,7 @@ func (c *winzipCTR) XORKeyStream(dst, src []byte) {
 				c.block.Encrypt(c.ksBuf[off:off+aes.BlockSize], c.counter[:])
 			}
 		}
-		n := subtle.XORBytes(dst, src, c.ksBuf[c.ksPos:c.ksEnd])
+		n := simd.XorBytes(dst, src, c.ksBuf[c.ksPos:c.ksEnd])
 		c.ksPos += n
 		dst = dst[n:]
 		src = src[n:]

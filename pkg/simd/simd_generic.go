@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+//go:build !goexperiment.simd || (!amd64 && !arm64)
+
+package simd
+
+var activeCaps = defaultScalarCaps()
+
+func mulAddGF256Arch(dst, src []byte, low, high *[16]byte) {
+	mulAddGF256Scalar(dst, src, low, high)
+}
+
+func mulGF256Arch(dst, src []byte, low, high *[16]byte) {
+	mulGF256Scalar(dst, src, low, high)
+}
+
+func xorBytesArch(dst, a, b []byte) {
+	xorBytesScalar(dst, a, b)
+}
+
+func toLowerASCIIArch(dst, src []byte) {
+	toLowerASCIIScalar(dst, src)
+}
+
+func hasZeroByteArch(data []byte) bool {
+	return hasZeroByteScalar(data)
+}

@@ -5,23 +5,28 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/scriptk1d/packvector/internal/charset"
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/platform"
 	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/recovery"
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "integrate", "desktop-entry", "help":
+	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "protect", "repair", "simd", "integrate", "desktop-entry", "help":
 		return true
 	default:
 		return false
@@ -56,6 +61,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runAudit(ctx, args[1:], stdout, stderr)
 	case "hash":
 		return runHash(ctx, args[1:], stdout, stderr)
+	case "protect":
+		return runProtect(ctx, args[1:], stdout, stderr)
+	case "repair":
+		return runRepair(ctx, args[1:], stdout, stderr)
+	case "simd":
+		return runSIMD(args[1:], stdout, stderr)
 	case "integrate":
 		return runIntegrate(args[1:], stdout, stderr)
 	case "desktop-entry":
@@ -78,18 +89,56 @@ func printUsage(w io.Writer) {
 Usage:
   packvector [archive]                          Open interactive GPU Workbench
   packvector --hud <archive>                    Extract immediately with floating HUD capsule
-  packvector ls [-p pass] [-charset enc] <file> List entries without extracting
+  packvector ls [-i pat] [-x pat] <file|->      List entries without extracting
   packvector search [-regex] [-ext e] <q> <f>   Search archive entries recursively without extracting
-  packvector extract [-o dir] [-p pass] <file>  Extract archive safely via os.OpenRoot + SmartRoot
-  packvector pack -o <out> [-p pass] <inputs..> Create archive (.tar.zst, .zip, .tar.xz, .tar.gz, .cpio)
+  packvector extract [-o dir] [-i/-x] [-keep-broken] <file|->  Extract safely via os.OpenRoot + MotW + SmartRoot
+  packvector pack -o <out|-> [-i/-x] <inputs..> Create archive (.tar.zst, .zip, .tar.xz, .tar.gz, .cpio)
   packvector test [-p pass] <file>              Stream-verify decompression and CRC-32 integrity
-  packvector info [-p pass] [-sha256] <file>    Display archive container metadata, ratio, and posture
+  packvector info [-p pass] [-sha256] <file>    Display archive container metadata, ratio, SIMD, and posture
   packvector convert -o <out> [flags] <file>    Repack/encrypt/split any readable archive into target format
   packvector diff [-p pass] <fileA> <fileB>     Compare two archives in memory (added/removed/modified)
   packvector audit [-p pass] [-deep] <file>     Run static or deep YAML malware & sandbox security scan
   packvector hash [-p pass] <file>              Stream-verify CRC32 and compute SHA-256 in memory
+  packvector protect [-r 10] [-o rec] <file>    Generate SIMD Reed-Solomon (.pvrec) recovery record
+  packvector repair [-rec file] [-o out] <file> Verify & repair damaged archive via SIMD Reed-Solomon
+  packvector simd [-bench]                      Show active Go simd/archsimd capabilities & optional throughput test
   packvector integrate [status|install|uninstall]  Install or remove OS file-manager right-click menus
   packvector desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
+}
+
+func splitFilterPatterns(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func resolveArchiveArgOrStdin(arg string) (path string, cleanup func(), err error) {
+	if arg != "-" {
+		return arg, func() {}, nil
+	}
+	tmp, err := os.CreateTemp("", "packvector-stdin-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	tmpPath := tmp.Name()
+	if _, err := io.Copy(tmp, os.Stdin); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", func() {}, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", func() {}, err
+	}
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 }
 
 func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -97,20 +146,32 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	pwd := fs.String("p", "", "archive password")
 	enc := fs.String("charset", charset.EncodingAuto, "filename encoding override")
+	inc := fs.String("i", "", "comma-separated include glob patterns (e.g. '*.go,*.md')")
+	exc := fs.String("x", "", "comma-separated exclude glob patterns (e.g. '*.tmp,node_modules')")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector ls [-p password] [-charset enc] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector ls [-p password] [-charset enc] [-i pat] [-x pat] <archive|->")
 		return 2
 	}
 
+	targetPath, cleanup, err := resolveArchiveArgOrStdin(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector ls: stdin: %v\n", err)
+		return 1
+	}
+	defer cleanup()
+
 	sess := engine.NewSession()
 	defer sess.Close()
-	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
+	if err := sess.OpenRootFile(ctx, targetPath, vfs.StaticPassword(*pwd)); err != nil {
 		fmt.Fprintf(stderr, "packvector ls: %v\n", err)
 		return 1
 	}
 	if *enc != "" {
 		sess.SetCharset(*enc)
 	}
+	incPats := splitFilterPatterns(*inc)
+	excPats := splitFilterPatterns(*exc)
+
 	frame, caps, _, _ := sess.ActiveLayerSnapshot()
 	fmt.Fprintf(stdout, "Format: %s | Topology: %s | Charset: %s | Entries: %d\n",
 		caps.FormatID, caps.Topology.String(), frame.Charset, len(frame.Entries))
@@ -118,6 +179,9 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "MODE\tRAW SIZE\tCOMP SIZE\tMETHOD\tPATH")
 	for _, e := range frame.Entries {
+		if (len(incPats) > 0 || len(excPats) > 0) && !engine.MatchesPathFilters(e.Path, incPats, excPats) {
+			continue
+		}
 		p := e.Path
 		if e.LinkTarget != "" {
 			p += " -> " + e.LinkTarget
@@ -135,42 +199,59 @@ func runExtract(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	outDir := fs.String("o", ".", "destination base directory")
 	pwd := fs.String("p", "", "archive password")
 	enc := fs.String("charset", charset.EncodingAuto, "filename encoding override")
+	inc := fs.String("i", "", "comma-separated include glob patterns")
+	exc := fs.String("x", "", "comma-separated exclude glob patterns")
 	smart := fs.Bool("smart-root", true, "automatically wrap scattered top-level entries")
 	strict := fs.Bool("strict", false, "abort immediately on path traversal or escaping links")
+	keepBroken := fs.Bool("keep-broken", false, "salvage damaged/truncated archives and keep partially recovered files")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p password] [-smart-root=true] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p password] [-i pat] [-x pat] [-keep-broken] [-smart-root=true] <archive|->")
 		return 2
 	}
 
-	res, err := engine.ExecuteDirectFileExtract(ctx, fs.Arg(0), engine.DirectExtractJob{
+	targetPath, cleanup, err := resolveArchiveArgOrStdin(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector extract: stdin: %v\n", err)
+		return 1
+	}
+	defer cleanup()
+
+	res, err := engine.ExecuteDirectFileExtract(ctx, targetPath, engine.DirectExtractJob{
 		BaseDestDir:     *outDir,
 		UseSmartDir:     *smart,
 		CharsetOverride: *enc,
 		Password:        vfs.StaticPassword(*pwd),
+		IncludePatterns: splitFilterPatterns(*inc),
+		ExcludePatterns: splitFilterPatterns(*exc),
+		Salvage:         *keepBroken,
 		WriterOpts: security.RootWriterOptions{
 			StrictThreats: *strict,
 			FastOverwrite: true,
+			KeepBroken:    *keepBroken,
 		},
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector extract: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Extracted to %s (smart_wrapped=%v, blocked_threats=%d)\n",
-		res.FinalDestDir, res.WrappedInSub, res.SkippedThreats)
+	fmt.Fprintf(stdout, "Extracted to %s (smart_wrapped=%v, blocked_threats=%d, broken_kept=%d)\n",
+		res.FinalDestDir, res.WrappedInSub, res.SkippedThreats, res.BrokenFiles)
 	return 0
 }
 
 func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	outPath := fs.String("o", "", "output archive path")
+	outPath := fs.String("o", "", "output archive path (or '-' for stdout)")
+	formatID := fs.String("format", "", "explicit format when streaming to stdout (e.g. tar, zip, cpio)")
 	pwd := fs.String("p", "", "AES-256 encryption password (supported for .zip)")
 	codecID := fs.String("codec", "", "inner codec override (zstd, deflate, xz, gzip, lz4, bzip2, brotli)")
 	level := fs.Int("l", 5, "compression level (0..9)")
 	splitMB := fs.Int64("split-mb", 0, "split output into N MiB volume parts (.001, .002)")
+	inc := fs.String("i", "", "comma-separated include glob patterns")
+	exc := fs.String("x", "", "comma-separated exclude glob patterns")
 	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector pack -o <output> [-p password] [-codec zstd] [-l 5] <inputs...>")
+		fmt.Fprintln(stderr, "usage: packvector pack -o <output|-> [-format tar] [-p password] [-codec zstd] [-l 5] [-i pat] [-x pat] <inputs...>")
 		return 2
 	}
 
@@ -181,9 +262,12 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		pwdBytes = []byte(*pwd)
 	}
 
-	res, err := engine.ExecutePack(ctx, engine.PackJob{
-		OutputPath: *outPath,
-		Inputs:     fs.Args(),
+	job := engine.PackJob{
+		OutputPath:      *outPath,
+		FormatID:        *formatID,
+		Inputs:          fs.Args(),
+		IncludePatterns: splitFilterPatterns(*inc),
+		ExcludePatterns: splitFilterPatterns(*exc),
 		WriteOpts: vfs.WriteOptions{
 			CodecID:    *codecID,
 			Level:      *level,
@@ -191,13 +275,30 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			Password:   pwdBytes,
 			SplitBytes: *splitMB << 20,
 		},
-	})
+	}
+	if *outPath == "-" {
+		job.OutputWriter = stdout
+		if job.FormatID == "" {
+			job.FormatID = "tar"
+			if job.WriteOpts.CodecID == "" {
+				job.WriteOpts.CodecID = "zstd"
+			}
+		}
+		job.OutputPath = "stdout." + job.FormatID
+	}
+
+	res, err := engine.ExecutePack(ctx, job)
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector pack: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Packed %d entries (%d raw bytes) -> %v\n",
-		res.EntriesCount, res.RawBytes, res.OutputFiles)
+	if *outPath != "-" {
+		fmt.Fprintf(stdout, "Packed %d entries (%d raw bytes) -> %v\n",
+			res.EntriesCount, res.RawBytes, res.OutputFiles)
+	} else {
+		fmt.Fprintf(stderr, "Packed %d entries (%d raw bytes) -> stdout\n",
+			res.EntriesCount, res.RawBytes)
+	}
 	return 0
 }
 
@@ -355,6 +456,7 @@ func runInfo(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(tw, "Self-Extracting:\ttrue (SFX stub detected)\n")
 	}
 	fmt.Fprintf(tw, "Writable:\t%v\n", info.WritableInPlace)
+	fmt.Fprintf(tw, "SIMD Engine:\t%s\n", simd.Capabilities().Summary())
 	fmt.Fprintf(tw, "Security:\t%s (issues=%d)\n", meta.Audit.Level, len(meta.Audit.Issues))
 	if info.Comment != "" {
 		fmt.Fprintf(tw, "Comment:\t%s\n", info.Comment)
@@ -581,6 +683,120 @@ func runIntegrate(args []string, stdout, stderr io.Writer) int {
 	_ = tw.Flush()
 	for _, note := range rep.Notes {
 		fmt.Fprintf(stdout, "Note: %s\n", note)
+	}
+	return 0
+}
+
+func runProtect(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("protect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outRec := fs.String("o", "", "output recovery record path (default <archive>.pvrec)")
+	redundancy := fs.Int("r", 10, "Reed-Solomon redundancy percent (1..50)")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector protect [-r 10] [-o file.pvrec] <archive>")
+		return 2
+	}
+
+	rep, err := recovery.Create(ctx, fs.Arg(0), *outRec, recovery.CreateOptions{
+		RedundancyPercent: *redundancy,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector protect: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Protected %s -> %s (%d data + %d parity shards, %.1f%% redundancy, shard=%d B, SIMD=%s, SHA-256=%s) in %s\n",
+		rep.ArchivePath, rep.RecordPath, rep.DataShards, rep.ParityShards, rep.RedundancyPct,
+		rep.ShardSize, rep.SIMDUsed, hex.EncodeToString(rep.OriginalSHA256[:8]), rep.Elapsed.Round(1e5))
+	return 0
+}
+
+func runRepair(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("repair", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	recPath := fs.String("rec", "", "path to .pvrec recovery record (default <archive>.pvrec)")
+	outPath := fs.String("o", "", "repaired output path (default overwrites archive in-place)")
+	verifyOnly := fs.Bool("verify-only", false, "verify shard integrity without writing repaired output")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector repair [-rec file.pvrec] [-o repaired] [-verify-only] <archive>")
+		return 2
+	}
+
+	arcPath := fs.Arg(0)
+	rp := *recPath
+	if rp == "" {
+		rp = arcPath + ".pvrec"
+	}
+
+	vRep, err := recovery.Verify(ctx, arcPath, rp)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector repair: verify: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Shards: %d/%d data healthy, %d/%d parity healthy | Repairable: %v\n",
+		vRep.HealthyData, vRep.DataShards, vRep.HealthyParity, vRep.ParityShards, vRep.Repairable)
+	if *verifyOnly {
+		if len(vRep.DamagedData) > 0 {
+			return 1
+		}
+		return 0
+	}
+	if len(vRep.DamagedData) == 0 {
+		fmt.Fprintln(stdout, "Archive is 100% healthy — no repair needed.")
+		return 0
+	}
+
+	rRep, err := recovery.Repair(ctx, arcPath, rp, *outPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector repair: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Repaired %d damaged shard(s) -> %s (%d bytes verified, SIMD=%s, SHA-256=%s) in %s\n",
+		rRep.RecoveredCount, rRep.OutputPath, rRep.OriginalSize, rRep.SIMDUsed,
+		hex.EncodeToString(rRep.OriginalSHA256[:8]), rRep.Elapsed.Round(1e5))
+	return 0
+}
+
+func runSIMD(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("simd", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	runBench := fs.Bool("bench", false, "run quick 64 MiB SIMD throughput micro-check")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(stderr, "usage: packvector simd [-bench]")
+		return 2
+	}
+	caps := simd.Capabilities()
+	fmt.Fprintf(stdout, "Architecture: %s\nSIMD Backend: %s\nVector Width: %d bits\nCPU Features: %s\n",
+		caps.Arch, caps.PrimarySIMD, caps.VectorBits, strings.Join(caps.Features, ", "))
+	if *runBench {
+		const size = 64 << 10
+		const iters = 1024 // 64 MiB total
+		low, high := simd.BuildGF256Tables(0x53)
+		dst := make([]byte, size)
+		src := make([]byte, size)
+		for i := range src {
+			src[i] = byte(i*37 + 11)
+		}
+		t0 := time.Now()
+		for range iters {
+			simd.MulAddGF256(dst, src, &low, &high)
+		}
+		dGF := time.Since(t0)
+
+		t1 := time.Now()
+		for range iters {
+			simd.XorBytes(dst, dst, src)
+		}
+		dXor := time.Since(t1)
+
+		t2 := time.Now()
+		for range iters {
+			simd.ToLowerASCII(dst, src)
+		}
+		dLow := time.Since(t2)
+
+		totalMB := float64(size*iters) / (1 << 20)
+		fmt.Fprintf(stdout, "Throughput (64 MiB L2-hot):\n  GF(2^8) MulAdd: %.1f MiB/s\n  XOR Bytes:      %.1f MiB/s\n  ToLowerASCII:   %.1f MiB/s\n",
+			totalMB/dGF.Seconds(), totalMB/dXor.Seconds(), totalMB/dLow.Seconds())
 	}
 	return 0
 }

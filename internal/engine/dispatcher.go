@@ -39,13 +39,15 @@ var asyncPayloadBufPool = sync.Pool{
 
 // ExtractJob configures an extraction operation submitted to ExecuteExtract.
 type ExtractJob struct {
-	ArchiveName string
-	BaseDestDir string
-	UseSmartDir bool
-	Targets     []vfs.EntryID
-	Concurrency int
-	WriterOpts  security.RootWriterOptions
-	Telemetry   *Telemetry
+	ArchiveName     string
+	BaseDestDir     string
+	UseSmartDir     bool
+	Targets         []vfs.EntryID
+	IncludePatterns []string
+	ExcludePatterns []string
+	Concurrency     int
+	WriterOpts      security.RootWriterOptions
+	Telemetry       *Telemetry
 }
 
 // ExtractResult summarizes the completed extraction output location.
@@ -53,12 +55,70 @@ type ExtractResult struct {
 	FinalDestDir   string
 	WrappedInSub   bool
 	SkippedThreats int64
+	BrokenFiles    int64
+}
+
+// MatchesPathFilters evaluates optional glob include/exclude filters against an archive entry path.
+func MatchesPathFilters(entryPath string, includes, excludes []string) bool {
+	norm := strings.Trim(strings.ReplaceAll(entryPath, "\\", "/"), "/")
+	base := path.Base(norm)
+
+	if len(includes) > 0 {
+		matched := false
+		for _, pat := range includes {
+			pat = strings.TrimSpace(pat)
+			if pat == "" {
+				continue
+			}
+			if ok, _ := path.Match(pat, norm); ok {
+				matched = true
+				break
+			}
+			if ok, _ := path.Match(pat, base); ok {
+				matched = true
+				break
+			}
+			if strings.Contains(strings.ToLower(norm), strings.ToLower(pat)) && !strings.ContainsAny(pat, "*?[") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+
+	for _, pat := range excludes {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		if ok, _ := path.Match(pat, norm); ok {
+			return false
+		}
+		if ok, _ := path.Match(pat, base); ok {
+			return false
+		}
+		if strings.Contains(strings.ToLower(norm), strings.ToLower(pat)) && !strings.ContainsAny(pat, "*?[") {
+			return false
+		}
+	}
+	return true
 }
 
 // ExecuteExtract dispatches extraction across workers tailored to the archive's physical topology.
 func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (ExtractResult, error) {
 	allEntries := r.Entries()
 	selected := resolveTargetEntries(allEntries, job.Targets)
+	if len(job.IncludePatterns) > 0 || len(job.ExcludePatterns) > 0 {
+		filtered := make([]*vfs.Entry, 0, len(selected))
+		for _, e := range selected {
+			if MatchesPathFilters(e.Path, job.IncludePatterns, job.ExcludePatterns) {
+				filtered = append(filtered, e)
+			}
+		}
+		selected = filtered
+	}
 
 	destDir := job.BaseDestDir
 	var wrapped bool
@@ -127,6 +187,7 @@ func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (E
 		FinalDestDir:   destDir,
 		WrappedInSub:   wrapped,
 		SkippedThreats: writer.SkippedThreats(),
+		BrokenFiles:    writer.BrokenFiles(),
 	}, nil
 }
 
@@ -463,6 +524,9 @@ type DirectExtractJob struct {
 	UseSmartDir     bool
 	CharsetOverride string
 	Password        vfs.PasswordProvider
+	IncludePatterns []string
+	ExcludePatterns []string
+	Salvage         bool
 	Concurrency     int
 	WriterOpts      security.RootWriterOptions
 	Telemetry       *Telemetry
@@ -476,6 +540,10 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 		return ExtractResult{}, err
 	}
 	defer src.Close()
+
+	if job.WriterOpts.SourcePath == "" {
+		job.WriterOpts.SourcePath = filePath
+	}
 
 	baseName := src.LogicalName
 	totalSize := src.TotalSize
@@ -494,13 +562,14 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 		Password:    job.Password,
 		Volumes:     volOpener,
 		Concurrency: workers,
+		Salvage:     job.Salvage,
 	}
 
 	if dd, ok := vfs.DefaultRegistry.ResolveDirectExtract(ctx, src.Reader, openOpts); ok {
 		return executeSinglePassDirect(ctx, src.Reader, totalSize, baseName, dd, openOpts, job, workers)
 	}
 
-	// Fast-index or non-direct container (.zip, uncompressed .tar, .7z, .rar, .deb, .rpm):
+	// Fast-index or non-direct container (.zip, uncompressed .tar, .7z, .rar, .deb, .rpm, .iso, .squashfs):
 	// open directly without allocating unused GUI directory-tree structures.
 	ar, err := vfs.DefaultRegistry.Open(ctx, src.Reader, openOpts)
 	if err != nil {
@@ -517,12 +586,14 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 	}
 
 	return ExecuteExtract(ctx, ar, ExtractJob{
-		ArchiveName: baseName,
-		BaseDestDir: job.BaseDestDir,
-		UseSmartDir: job.UseSmartDir,
-		Concurrency: workers,
-		WriterOpts:  job.WriterOpts,
-		Telemetry:   job.Telemetry,
+		ArchiveName:     baseName,
+		BaseDestDir:     job.BaseDestDir,
+		UseSmartDir:     job.UseSmartDir,
+		IncludePatterns: job.IncludePatterns,
+		ExcludePatterns: job.ExcludePatterns,
+		Concurrency:     workers,
+		WriterOpts:      job.WriterOpts,
+		Telemetry:       job.Telemetry,
 	})
 }
 
@@ -580,6 +651,8 @@ type directExtractAdapterSink struct {
 	inner          vfs.EntrySink
 	charsetReq     string
 	applyCharset   bool
+	includes       []string
+	excludes       []string
 	trackSmartRoot bool
 	tracker        smartRootStreamTracker
 }
@@ -591,6 +664,12 @@ func (d *directExtractAdapterSink) ConsumeEntry(ctx context.Context, entry *vfs.
 		eCopy := *entry
 		eCopy.Path = charset.DecodeRawPath(entry.RawName, d.charsetReq)
 		entry = &eCopy
+	}
+	if (len(d.includes) > 0 || len(d.excludes) > 0) && !MatchesPathFilters(entry.Path, d.includes, d.excludes) {
+		if r != nil {
+			_, _ = io.Copy(io.Discard, r)
+		}
+		return nil
 	}
 	if d.trackSmartRoot {
 		d.tracker.observe(entry)
@@ -671,6 +750,8 @@ func executeSinglePassDirect(
 		inner:          innerSink,
 		charsetReq:     reqCharset,
 		applyCharset:   applyCharset,
+		includes:       job.IncludePatterns,
+		excludes:       job.ExcludePatterns,
 		trackSmartRoot: job.UseSmartDir,
 	}
 
@@ -704,11 +785,13 @@ func executeSinglePassDirect(
 	}
 
 	skipped := writer.SkippedThreats()
+	broken := writer.BrokenFiles()
 	if !job.UseSmartDir {
 		return ExtractResult{
 			FinalDestDir:   job.BaseDestDir,
 			WrappedInSub:   false,
 			SkippedThreats: skipped,
+			BrokenFiles:    broken,
 		}, nil
 	}
 
@@ -721,6 +804,7 @@ func executeSinglePassDirect(
 		FinalDestDir:   finalDir,
 		WrappedInSub:   wrapped,
 		SkippedThreats: skipped,
+		BrokenFiles:    broken,
 	}, nil
 }
 

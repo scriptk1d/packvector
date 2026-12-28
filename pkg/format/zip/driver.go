@@ -214,6 +214,9 @@ func hasZipExtension(name string, exts []string) bool {
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
 	zr, err := kpzip.NewReader(r, opts.Size)
 	if err != nil {
+		if opts.Salvage {
+			return OpenSalvage(r, opts.Size, opts)
+		}
 		return nil, err
 	}
 

@@ -675,5 +675,7 @@
   "ctx.preview.backdrop_neutral": "Backdrop: Slate",
   "ctx.preview.backdrop_light": "Backdrop: Light",
   "toast.pasted_hex.title": "Pasted Bytes",
-  "toast.pasted_hex.msg": "Patched %d byte(s) at 0x%04X"
+  "toast.pasted_hex.msg": "Patched %d byte(s) at 0x%04X",
+  "settings.simd.title": "Hardware SIMD Acceleration",
+  "settings.simd.desc": "Active Go simd/archsimd vector backend for Reed-Solomon recovery, AES-CTR, and security payload scanning"
 }

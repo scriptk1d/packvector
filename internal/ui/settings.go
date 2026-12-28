@@ -23,6 +23,7 @@ import (
 	"github.com/scriptk1d/packvector/internal/charset"
 	"github.com/scriptk1d/packvector/internal/i18n"
 	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/simd"
 )
 
 // UserSettings represents persistent user preferences stored as JSON in os.UserConfigDir()/packvector/settings.json.
@@ -468,6 +469,15 @@ func (wb *Workbench) renderSettingsView() {
 									}, wb.SettingBombRatio, func(_ string) {
 										wb.ApplyAndSaveSettings()
 									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.simd.title"), wb.tPeek("settings.simd.desc"), func() {
+									caps := simd.Capabilities()
+									tone := badge.ToneSuccess
+									if caps.VectorBits <= 64 {
+										tone = badge.ToneNeutral
+									}
+									badge.Pill(caps.Summary(), tone)
 								})
 							})
 						},

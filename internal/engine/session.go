@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/scriptk1d/packvector/internal/charset"
 	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -678,12 +680,31 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 	return li
 }
 
-// DrillIntoNested streams an inner archive entry into memory (<= 64 MiB) and pushes it onto the layer stack.
+type tempSpoolCloser struct {
+	file *os.File
+	path string
+}
+
+func (t *tempSpoolCloser) Close() error {
+	var err error
+	if t.file != nil {
+		err = t.file.Close()
+		t.file = nil
+	}
+	if t.path != "" {
+		_ = os.Remove(t.path)
+		t.path = ""
+	}
+	return err
+}
+
+// DrillIntoNested streams an inner archive entry (in-memory up to 64 MiB, or transparently
+// spooled to an auto-cleaned temporary file beyond 64 MiB) and pushes it onto the layer stack.
 func (s *Session) DrillIntoNested(ctx context.Context, id vfs.EntryID, pwd vfs.PasswordProvider) error {
 	return s.DrillIntoNestedWithProgress(ctx, id, pwd, nil)
 }
 
-// DrillIntoNestedWithProgress streams an inner archive entry into memory with live byte & indexing progress.
+// DrillIntoNestedWithProgress streams an inner archive entry with live byte & indexing progress.
 func (s *Session) DrillIntoNestedWithProgress(
 	ctx context.Context,
 	id vfs.EntryID,
@@ -704,17 +725,16 @@ func (s *Session) DrillIntoNestedWithProgress(
 	reader := cur.Reader
 	s.mu.RUnlock()
 
-	if entry.UncompressedSize > maxInMemoryNestedBytes {
-		return fmt.Errorf("engine: nested archive %q exceeds %d MiB in-memory mount limit",
-			entry.Path, maxInMemoryNestedBytes>>20)
-	}
-
 	baseName := path.Base(entry.Path)
 	expectedBytes := max(entry.UncompressedSize, 0)
 	if onProg != nil {
+		stage := "Streaming nested archive into memory..."
+		if expectedBytes > maxInMemoryNestedBytes {
+			stage = "Spooling large nested archive to temporary storage..."
+		}
 		onProg(LoadProgress{
 			ArchiveName: baseName,
-			Stage:       "Streaming nested archive into memory...",
+			Stage:       stage,
 			Percent:     5,
 			BytesTotal:  expectedBytes,
 		})
@@ -725,40 +745,90 @@ func (s *Session) DrillIntoNestedWithProgress(
 		return err
 	}
 
-	var rawBuf bytes.Buffer
-	if expectedBytes > 0 && expectedBytes <= maxInMemoryNestedBytes {
+	var (
+		rawBuf      bytes.Buffer
+		spoolFile   *os.File
+		spoolCloser *tempSpoolCloser
+		totalRead   int64
+	)
+	cleanupSpool := func() {
+		if spoolCloser != nil {
+			_ = spoolCloser.Close()
+			spoolCloser = nil
+			spoolFile = nil
+		}
+	}
+
+	if expectedBytes > maxInMemoryNestedBytes {
+		f, cErr := os.CreateTemp("", "packvector-nested-*")
+		if cErr != nil {
+			_ = rc.Close()
+			return cErr
+		}
+		spoolFile = f
+		spoolCloser = &tempSpoolCloser{file: f, path: f.Name()}
+	} else if expectedBytes > 0 {
 		rawBuf.Grow(int(expectedBytes))
 	}
+
 	chunk := vfs.GetLargeBuf()
 	var lastEmit int64
 	for {
 		if err := ctx.Err(); err != nil {
 			vfs.PutLargeBuf(chunk)
 			_ = rc.Close()
+			cleanupSpool()
 			return err
 		}
 		n, rErr := rc.Read(chunk)
 		if n > 0 {
-			rawBuf.Write(chunk[:n])
-			if rawBuf.Len() > maxInMemoryNestedBytes {
-				vfs.PutLargeBuf(chunk)
-				_ = rc.Close()
-				return fmt.Errorf("engine: nested archive %q exceeds %d MiB in-memory mount limit",
-					entry.Path, maxInMemoryNestedBytes>>20)
+			if spoolFile == nil && int64(rawBuf.Len()+n) > maxInMemoryNestedBytes {
+				f, cErr := os.CreateTemp("", "packvector-nested-*")
+				if cErr != nil {
+					vfs.PutLargeBuf(chunk)
+					_ = rc.Close()
+					return cErr
+				}
+				spoolFile = f
+				spoolCloser = &tempSpoolCloser{file: f, path: f.Name()}
+				if rawBuf.Len() > 0 {
+					if _, wErr := spoolFile.Write(rawBuf.Bytes()); wErr != nil {
+						vfs.PutLargeBuf(chunk)
+						_ = rc.Close()
+						cleanupSpool()
+						return wErr
+					}
+					rawBuf.Reset()
+				}
 			}
+			if spoolFile != nil {
+				if _, wErr := spoolFile.Write(chunk[:n]); wErr != nil {
+					vfs.PutLargeBuf(chunk)
+					_ = rc.Close()
+					cleanupSpool()
+					return wErr
+				}
+			} else {
+				rawBuf.Write(chunk[:n])
+			}
+			totalRead += int64(n)
 			if onProg != nil {
 				now := time.Now().UnixNano()
 				if now-lastEmit >= progressEmitIntervalNs {
 					lastEmit = now
 					pct := float32(25)
 					if expectedBytes > 0 {
-						pct = 5 + min(float32(rawBuf.Len())/float32(expectedBytes), 1)*45
+						pct = 5 + min(float32(totalRead)/float32(expectedBytes), 1)*45
+					}
+					stage := "Streaming nested archive into memory..."
+					if spoolFile != nil {
+						stage = "Spooling large nested archive to temporary storage..."
 					}
 					onProg(LoadProgress{
 						ArchiveName: baseName,
-						Stage:       "Streaming nested archive into memory...",
+						Stage:       stage,
 						Percent:     pct,
-						BytesRead:   int64(rawBuf.Len()),
+						BytesRead:   totalRead,
 						BytesTotal:  expectedBytes,
 					})
 				}
@@ -770,22 +840,35 @@ func (s *Session) DrillIntoNestedWithProgress(
 		if rErr != nil {
 			vfs.PutLargeBuf(chunk)
 			_ = rc.Close()
+			cleanupSpool()
 			return rErr
 		}
 	}
 	vfs.PutLargeBuf(chunk)
 	_ = rc.Close()
 
-	rawBytes := rawBuf.Bytes()
-	tracker := newTrackingReaderAt(ctx, bytes.NewReader(rawBytes), int64(len(rawBytes)), baseName, onProg)
+	var (
+		srcReaderAt io.ReaderAt
+		backing     io.Closer
+	)
+	if spoolFile != nil {
+		srcReaderAt = spoolFile
+		backing = spoolCloser
+	} else {
+		rawBytes := rawBuf.Bytes()
+		srcReaderAt = bytes.NewReader(rawBytes)
+	}
+
+	tracker := newTrackingReaderAt(ctx, srcReaderAt, totalRead, baseName, onProg)
 	subAr, err := vfs.DefaultRegistry.Open(ctx, tracker, vfs.OpenOptions{
 		Name:           baseName,
-		Size:           int64(len(rawBytes)),
+		Size:           totalRead,
 		Password:       pwd,
 		OnEntryIndexed: tracker.noteEntries,
 	})
 	tracker.stopTracking()
 	if err != nil {
+		cleanupSpool()
 		return err
 	}
 
@@ -796,9 +879,10 @@ func (s *Session) DrillIntoNestedWithProgress(
 	if autoScan {
 		activeRules = s.ruleEngine
 	}
-	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", int64(len(rawBytes)), subAr, nil, nil, activeRules, bombRatio, defCharset, onProg)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", totalRead, subAr, backing, nil, activeRules, bombRatio, defCharset, onProg)
 	if idxErr != nil {
 		_ = subAr.Close()
+		cleanupSpool()
 		return idxErr
 	}
 	s.mu.Lock()
@@ -1513,7 +1597,7 @@ func (s *Session) ReadEntryPreviewWithLimit(ctx context.Context, id vfs.EntryID,
 	if err != nil {
 		return nil, entry, false, err
 	}
-	isBin := bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)
+	isBin := simd.HasZeroByte(data) || !utf8.Valid(data)
 	return data, entry, isBin, nil
 }
 
@@ -1527,9 +1611,13 @@ func (s *Session) ExtractActive(ctx context.Context, destDir string, useSmartDir
 	cur := s.layers[len(s.layers)-1]
 	reader := cur.Reader
 	name := cur.Name
+	diskPath := cur.DiskPath
 	workers := s.workerThreads
 	if opts.MaxBombRatio <= 0 {
 		opts.MaxBombRatio = s.maxBombRatio
+	}
+	if opts.SourcePath == "" && diskPath != "" {
+		opts.SourcePath = diskPath
 	}
 	s.mu.RUnlock()
 

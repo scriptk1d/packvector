@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+// Package squashfs implements a pure-Go random-access SquashFS v4.0 VFS driver
+// supporting gzip, xz, lz4, and zstd compressed blocks and fragments.
+package squashfs
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
+	"github.com/scriptk1d/packvector/pkg/vfs"
+	uxz "github.com/ulikunitz/xz"
+)
+
+const (
+	sqfsMagicLE       uint32 = 0x73717368 // "hsqs"
+	sqfsSuperblockLen int64  = 96
+	metaBlockMaxSize  int    = 8192
+	maxDirDepth       int    = 64
+	maxEntriesLimit   int    = 1_000_000
+
+	compGzip uint16 = 1
+	compLZMA uint16 = 2
+	compLZO  uint16 = 3
+	compXZ   uint16 = 4
+	compLZ4  uint16 = 5
+	compZstd uint16 = 6
+
+	inodeBasicDir  uint16 = 1
+	inodeBasicFile uint16 = 2
+	inodeBasicSym  uint16 = 3
+	inodeExtDir    uint16 = 8
+	inodeExtFile   uint16 = 9
+	inodeExtSym    uint16 = 10
+
+	invalidFrag uint32 = 0xffffffff
+)
+
+func init() {
+	vfs.Register(Driver{})
+}
+
+// Driver implements read-only mounting, browsing, auditing, and extraction for SquashFS v4 images.
+type Driver struct{}
+
+func (Driver) ID() string { return "squashfs" }
+
+func (Driver) Extensions() []string {
+	return []string{".squashfs", ".sqfs", ".sfs", ".snap"}
+}
+
+func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
+	if len(p.Header) >= 32 {
+		magic := binary.LittleEndian.Uint32(p.Header[0:4])
+		major := binary.LittleEndian.Uint16(p.Header[28:30])
+		if magic == sqfsMagicLE && major == 4 {
+			return 100
+		}
+	}
+	lower := strings.ToLower(p.Name)
+	for _, ext := range []string{".squashfs", ".sqfs", ".sfs"} {
+		if strings.HasSuffix(lower, ext) {
+			return 30
+		}
+	}
+	return 0
+}
+
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+
+func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return nil, vfs.ErrReadOnlyFormat
+}
+
+type superblock struct {
+	inodeCount      uint32
+	modTime         uint32
+	blockSize       uint32
+	fragmentCount   uint32
+	compressionID   uint16
+	blockLog        uint16
+	flags           uint16
+	idCount         uint16
+	versionMajor    uint16
+	versionMinor    uint16
+	rootInodeRef    uint64
+	bytesUsed       uint64
+	idTableStart    uint64
+	xattrTableStart uint64
+	inodeTableStart uint64
+	dirTableStart   uint64
+	fragTableStart  uint64
+	exportStart     uint64
+}
+
+type fragEntry struct {
+	start uint64
+	size  uint32
+}
+
+type fileLoc struct {
+	blocksStart uint64
+	fileSize    uint64
+	fragIdx     uint32
+	fragOff     uint32
+	blockSizes  []uint32
+}
+
+type sqfsReader struct {
+	r       io.ReaderAt
+	size    int64
+	sb      superblock
+	entries []vfs.Entry
+	locs    []fileLoc
+	frags   []fragEntry
+
+	metaMu    sync.Mutex
+	metaCache map[uint64]metaBlock
+}
+
+type metaBlock struct {
+	data    []byte
+	nextOff uint64
+}
+
+func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	if opts.Size < sqfsSuperblockLen {
+		return nil, vfs.ErrCorruptArchive
+	}
+	var raw [sqfsSuperblockLen]byte
+	if _, err := r.ReadAt(raw[:], 0); err != nil {
+		return nil, err
+	}
+	sb := superblock{
+		inodeCount:      binary.LittleEndian.Uint32(raw[4:8]),
+		modTime:         binary.LittleEndian.Uint32(raw[8:12]),
+		blockSize:       binary.LittleEndian.Uint32(raw[12:16]),
+		fragmentCount:   binary.LittleEndian.Uint32(raw[16:20]),
+		compressionID:   binary.LittleEndian.Uint16(raw[20:22]),
+		blockLog:        binary.LittleEndian.Uint16(raw[22:24]),
+		flags:           binary.LittleEndian.Uint16(raw[24:26]),
+		idCount:         binary.LittleEndian.Uint16(raw[26:28]),
+		versionMajor:    binary.LittleEndian.Uint16(raw[28:30]),
+		versionMinor:    binary.LittleEndian.Uint16(raw[30:32]),
+		rootInodeRef:    binary.LittleEndian.Uint64(raw[32:40]),
+		bytesUsed:       binary.LittleEndian.Uint64(raw[40:48]),
+		idTableStart:    binary.LittleEndian.Uint64(raw[48:56]),
+		xattrTableStart: binary.LittleEndian.Uint64(raw[56:64]),
+		inodeTableStart: binary.LittleEndian.Uint64(raw[64:72]),
+		dirTableStart:   binary.LittleEndian.Uint64(raw[72:80]),
+		fragTableStart:  binary.LittleEndian.Uint64(raw[80:88]),
+		exportStart:     binary.LittleEndian.Uint64(raw[88:96]),
+	}
+	if binary.LittleEndian.Uint32(raw[0:4]) != sqfsMagicLE || sb.versionMajor != 4 {
+		return nil, vfs.ErrCorruptArchive
+	}
+	if sb.blockSize < 4096 || sb.blockSize > 1<<20 {
+		return nil, vfs.ErrCorruptArchive
+	}
+
+	sr := &sqfsReader{
+		r:         r,
+		size:      opts.Size,
+		sb:        sb,
+		metaCache: make(map[uint64]metaBlock, 64),
+	}
+
+	if err := sr.loadFragmentTable(); err != nil {
+		return nil, err
+	}
+
+	visited := make(map[uint64]bool)
+	if err := sr.walkInode("", sb.rootInodeRef, 0, visited, opts.OnEntryIndexed); err != nil {
+		return nil, err
+	}
+	return sr, nil
+}
+
+func (sr *sqfsReader) compName() string {
+	switch sr.sb.compressionID {
+	case compGzip:
+		return "SquashFS/Gzip"
+	case compXZ:
+		return "SquashFS/XZ"
+	case compLZ4:
+		return "SquashFS/LZ4"
+	case compZstd:
+		return "SquashFS/Zstd"
+	case compLZMA:
+		return "SquashFS/LZMA"
+	case compLZO:
+		return "SquashFS/LZO"
+	default:
+		return "SquashFS"
+	}
+}
+
+func (sr *sqfsReader) decompressBlock(raw []byte, maxOut int) ([]byte, error) {
+	switch sr.sb.compressionID {
+	case compGzip:
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer gr.Close()
+		return io.ReadAll(io.LimitReader(gr, int64(maxOut)+1))
+	case compZstd:
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, err
+		}
+		defer dec.Close()
+		return dec.DecodeAll(raw, nil)
+	case compXZ:
+		xr, err := uxz.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		return io.ReadAll(io.LimitReader(xr, int64(maxOut)+1))
+	case compLZ4:
+		out := make([]byte, maxOut)
+		n, err := lz4.UncompressBlock(raw, out)
+		if err != nil {
+			return nil, err
+		}
+		return out[:n], nil
+	default:
+		return nil, fmt.Errorf("squashfs: unsupported compression codec id %d", sr.sb.compressionID)
+	}
+}
+
+func (sr *sqfsReader) readMetaBlock(absOff uint64) (metaBlock, error) {
+	sr.metaMu.Lock()
+	if mb, ok := sr.metaCache[absOff]; ok {
+		sr.metaMu.Unlock()
+		return mb, nil
+	}
+	sr.metaMu.Unlock()
+
+	if int64(absOff)+2 > sr.size {
+		return metaBlock{}, vfs.ErrCorruptArchive
+	}
+	var hdr [2]byte
+	if _, err := sr.r.ReadAt(hdr[:], int64(absOff)); err != nil {
+		return metaBlock{}, err
+	}
+	word := binary.LittleEndian.Uint16(hdr[:])
+	uncompressed := (word & 0x8000) != 0
+	rawLen := int(word & 0x7fff)
+	if rawLen == 0 || int64(absOff)+2+int64(rawLen) > sr.size {
+		return metaBlock{}, vfs.ErrCorruptArchive
+	}
+
+	raw := make([]byte, rawLen)
+	if _, err := sr.r.ReadAt(raw, int64(absOff)+2); err != nil {
+		return metaBlock{}, err
+	}
+
+	var data []byte
+	if uncompressed {
+		data = raw
+	} else {
+		var err error
+		data, err = sr.decompressBlock(raw, metaBlockMaxSize)
+		if err != nil {
+			return metaBlock{}, err
+		}
+	}
+	mb := metaBlock{
+		data:    data,
+		nextOff: absOff + 2 + uint64(rawLen),
+	}
+
+	sr.metaMu.Lock()
+	sr.metaCache[absOff] = mb
+	sr.metaMu.Unlock()
+	return mb, nil
+}
+
+// metaCursor reads seamlessly across sequential 8 KiB metadata blocks.
+type metaCursor struct {
+	sr     *sqfsReader
+	blkOff uint64
+	pos    int
+}
+
+func (mc *metaCursor) read(n int) ([]byte, error) {
+	out := make([]byte, 0, n)
+	for len(out) < n {
+		mb, err := mc.sr.readMetaBlock(mc.blkOff)
+		if err != nil {
+			return nil, err
+		}
+		if mc.pos >= len(mb.data) {
+			mc.blkOff = mb.nextOff
+			mc.pos = 0
+			continue
+		}
+		take := min(n-len(out), len(mb.data)-mc.pos)
+		out = append(out, mb.data[mc.pos:mc.pos+take]...)
+		mc.pos += take
+		if mc.pos >= len(mb.data) {
+			mc.blkOff = mb.nextOff
+			mc.pos = 0
+		}
+	}
+	return out, nil
+}
+
+func (sr *sqfsReader) loadFragmentTable() error {
+	if sr.sb.fragmentCount == 0 || sr.sb.fragTableStart == ^uint64(0) {
+		return nil
+	}
+	if sr.sb.fragmentCount > 1<<20 {
+		return vfs.ErrCorruptArchive
+	}
+	// Each metadata block (8192B) holds 512 fragment entries (16B each).
+	blocks := int((sr.sb.fragmentCount + 511) / 512)
+	ptrBuf := make([]byte, blocks*8)
+	if _, err := sr.r.ReadAt(ptrBuf, int64(sr.sb.fragTableStart)); err != nil {
+		return err
+	}
+
+	sr.frags = make([]fragEntry, 0, sr.sb.fragmentCount)
+	for i := range blocks {
+		blkOff := binary.LittleEndian.Uint64(ptrBuf[i*8 : (i+1)*8])
+		mb, err := sr.readMetaBlock(blkOff)
+		if err != nil {
+			return err
+		}
+		for pos := 0; pos+16 <= len(mb.data) && uint32(len(sr.frags)) < sr.sb.fragmentCount; pos += 16 {
+			sr.frags = append(sr.frags, fragEntry{
+				start: binary.LittleEndian.Uint64(mb.data[pos : pos+8]),
+				size:  binary.LittleEndian.Uint32(mb.data[pos+8 : pos+12]),
+			})
+		}
+	}
+	return nil
+}
+
+func (sr *sqfsReader) walkInode(
+	entryPath string,
+	inodeRef uint64,
+	depth int,
+	visited map[uint64]bool,
+	onIndexed func(int),
+) error {
+	if depth > maxDirDepth || len(sr.entries) >= maxEntriesLimit {
+		return nil
+	}
+	if visited[inodeRef] {
+		return nil
+	}
+	visited[inodeRef] = true
+
+	blkRel := inodeRef >> 16
+	byteOff := int(inodeRef & 0xffff)
+	cur := &metaCursor{
+		sr:     sr,
+		blkOff: sr.sb.inodeTableStart + blkRel,
+		pos:    byteOff,
+	}
+
+	// Common 16-byte inode header.
+	hdr, err := cur.read(16)
+	if err != nil {
+		return err
+	}
+	iType := binary.LittleEndian.Uint16(hdr[0:2])
+	perm := fs.FileMode(binary.LittleEndian.Uint16(hdr[2:4]) & 0o777)
+	mtime := time.Unix(int64(binary.LittleEndian.Uint32(hdr[8:12])), 0).UTC()
+
+	switch iType {
+	case inodeBasicDir, inodeExtDir:
+		var dirBlkStart uint32
+		var dirFileSize uint32
+		var dirBlkOff uint16
+		if iType == inodeBasicDir {
+			body, err := cur.read(16)
+			if err != nil {
+				return err
+			}
+			dirBlkStart = binary.LittleEndian.Uint32(body[0:4])
+			dirFileSize = uint32(binary.LittleEndian.Uint16(body[8:10]))
+			dirBlkOff = binary.LittleEndian.Uint16(body[10:12])
+		} else {
+			body, err := cur.read(24)
+			if err != nil {
+				return err
+			}
+			dirFileSize = binary.LittleEndian.Uint32(body[4:8])
+			dirBlkStart = binary.LittleEndian.Uint32(body[8:12])
+			dirBlkOff = binary.LittleEndian.Uint16(body[18:20])
+		}
+
+		if entryPath != "" {
+			dirPath := entryPath
+			if !strings.HasSuffix(dirPath, "/") {
+				dirPath += "/"
+			}
+			sr.appendEntry(vfs.Entry{
+				RawName: []byte(dirPath),
+				Path:    dirPath,
+				Mode:    fs.ModeDir | perm,
+				ModTime: mtime,
+				Method:  sr.compName(),
+				Flags:   vfs.EntryFlagRawUTF8,
+			}, fileLoc{})
+			if onIndexed != nil && len(sr.entries)&0x3ff == 0 {
+				onIndexed(len(sr.entries))
+			}
+		}
+
+		// Directory entries payload length is dirFileSize - 3 (excludes "." and "..").
+		if dirFileSize <= 3 {
+			return nil
+		}
+		dirBytes := int(dirFileSize - 3)
+		dCur := &metaCursor{
+			sr:     sr,
+			blkOff: sr.sb.dirTableStart + uint64(dirBlkStart),
+			pos:    int(dirBlkOff),
+		}
+		consumed := 0
+		for consumed < dirBytes {
+			dh, err := dCur.read(12)
+			if err != nil {
+				return err
+			}
+			consumed += 12
+			count := int(binary.LittleEndian.Uint32(dh[0:4])) + 1
+			startBlk := binary.LittleEndian.Uint32(dh[4:8])
+			for range count {
+				if consumed >= dirBytes {
+					break
+				}
+				de, err := dCur.read(8)
+				if err != nil {
+					return err
+				}
+				consumed += 8
+				eOff := uint64(binary.LittleEndian.Uint16(de[0:2]))
+				nameLen := int(binary.LittleEndian.Uint16(de[6:8])) + 1
+				nameBytes, err := dCur.read(nameLen)
+				if err != nil {
+					return err
+				}
+				consumed += nameLen
+				childName := string(nameBytes)
+				if childName == "" || childName == "." || childName == ".." {
+					continue
+				}
+				childPath := childName
+				if entryPath != "" {
+					childPath = path.Join(entryPath, childName)
+				}
+				childRef := (uint64(startBlk) << 16) | eOff
+				if err := sr.walkInode(childPath, childRef, depth+1, visited, onIndexed); err != nil {
+					return err
+				}
+			}
+		}
+
+	case inodeBasicFile, inodeExtFile:
+		var loc fileLoc
+		if iType == inodeBasicFile {
+			body, err := cur.read(16)
+			if err != nil {
+				return err
+			}
+			loc.blocksStart = uint64(binary.LittleEndian.Uint32(body[0:4]))
+			loc.fragIdx = binary.LittleEndian.Uint32(body[4:8])
+			loc.fragOff = binary.LittleEndian.Uint32(body[8:12])
+			loc.fileSize = uint64(binary.LittleEndian.Uint32(body[12:16]))
+		} else {
+			body, err := cur.read(40)
+			if err != nil {
+				return err
+			}
+			loc.blocksStart = binary.LittleEndian.Uint64(body[0:8])
+			loc.fileSize = binary.LittleEndian.Uint64(body[8:16])
+			loc.fragIdx = binary.LittleEndian.Uint32(body[28:32])
+			loc.fragOff = binary.LittleEndian.Uint32(body[32:36])
+		}
+
+		blkSize := uint64(sr.sb.blockSize)
+		var numBlocks int
+		if loc.fragIdx == invalidFrag {
+			numBlocks = int((loc.fileSize + blkSize - 1) / blkSize)
+		} else {
+			numBlocks = int(loc.fileSize / blkSize)
+		}
+		if numBlocks > 0 {
+			bsRaw, err := cur.read(numBlocks * 4)
+			if err != nil {
+				return err
+			}
+			loc.blockSizes = make([]uint32, numBlocks)
+			for i := range numBlocks {
+				loc.blockSizes[i] = binary.LittleEndian.Uint32(bsRaw[i*4 : (i+1)*4])
+			}
+		}
+
+		var compTotal int64
+		for _, w := range loc.blockSizes {
+			compTotal += int64(w & 0x00ffffff)
+		}
+		if compTotal == 0 && loc.fileSize > 0 {
+			compTotal = int64(loc.fileSize)
+		}
+
+		flags := vfs.EntryFlagRawUTF8
+		if vfs.LooksLikeNestedArchive(entryPath) {
+			flags |= vfs.EntryFlagNestedHint
+		}
+		sr.appendEntry(vfs.Entry{
+			RawName:          []byte(entryPath),
+			Path:             entryPath,
+			UncompressedSize: int64(loc.fileSize),
+			CompressedSize:   compTotal,
+			PhysicalOffset:   int64(loc.blocksStart),
+			Mode:             perm,
+			ModTime:          mtime,
+			Method:           sr.compName(),
+			Flags:            flags,
+		}, loc)
+		if onIndexed != nil && len(sr.entries)&0x3ff == 0 {
+			onIndexed(len(sr.entries))
+		}
+
+	case inodeBasicSym, inodeExtSym:
+		body, err := cur.read(8)
+		if err != nil {
+			return err
+		}
+		targetLen := int(binary.LittleEndian.Uint32(body[4:8]))
+		if targetLen > 65536 {
+			return vfs.ErrCorruptArchive
+		}
+		targetBytes, err := cur.read(targetLen)
+		if err != nil {
+			return err
+		}
+		sr.appendEntry(vfs.Entry{
+			RawName:    []byte(entryPath),
+			Path:       entryPath,
+			Mode:       fs.ModeSymlink | perm,
+			ModTime:    mtime,
+			Method:     sr.compName(),
+			Flags:      vfs.EntryFlagRawUTF8,
+			LinkTarget: string(targetBytes),
+		}, fileLoc{})
+	}
+	return nil
+}
+
+func (sr *sqfsReader) appendEntry(e vfs.Entry, loc fileLoc) {
+	e.ID = vfs.EntryID(len(sr.entries))
+	e.StreamID = -1
+	sr.entries = append(sr.entries, e)
+	sr.locs = append(sr.locs, loc)
+}
+
+func (sr *sqfsReader) Caps() vfs.ReaderCaps {
+	return vfs.ReaderCaps{
+		FormatID:        "squashfs",
+		Topology:        vfs.TopologyRandomAccess,
+		SupportsFastIdx: true,
+	}
+}
+
+func (sr *sqfsReader) Comment() string { return "" }
+
+func (sr *sqfsReader) Open(name string) (fs.File, error) {
+	return vfs.OpenFSByPath(sr, name)
+}
+
+func (sr *sqfsReader) Entries() []vfs.Entry { return sr.entries }
+
+func (sr *sqfsReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser, error) {
+	if int(id) >= len(sr.entries) {
+		return nil, vfs.ErrEntryNotFound
+	}
+	e := &sr.entries[id]
+	if e.IsDir() || e.IsSymlink() {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return &sqfsFileStream{
+		sr:      sr,
+		loc:     sr.locs[id],
+		curOff:  sr.locs[id].blocksStart,
+		remSize: sr.locs[id].fileSize,
+	}, nil
+}
+
+type sqfsFileStream struct {
+	sr       *sqfsReader
+	loc      fileLoc
+	blkIdx   int
+	curOff   uint64
+	remSize  uint64
+	buf      []byte
+	bufPos   int
+	fragDone bool
+}
+
+func (f *sqfsFileStream) Read(p []byte) (int, error) {
+	if f.remSize == 0 {
+		return 0, io.EOF
+	}
+	for f.bufPos >= len(f.buf) {
+		if err := f.loadNextChunk(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, f.buf[f.bufPos:])
+	if uint64(n) > f.remSize {
+		n = int(f.remSize)
+	}
+	f.bufPos += n
+	f.remSize -= uint64(n)
+	return n, nil
+}
+
+func (f *sqfsFileStream) loadNextChunk() error {
+	blkSize := int(f.sr.sb.blockSize)
+	if f.blkIdx < len(f.loc.blockSizes) {
+		word := f.loc.blockSizes[f.blkIdx]
+		f.blkIdx++
+		rawLen := int(word & 0x00ffffff)
+		uncomp := (word & 0x01000000) != 0
+		if rawLen == 0 {
+			// Sparse zero block
+			want := int(min(uint64(blkSize), f.remSize))
+			f.buf = make([]byte, want)
+			f.bufPos = 0
+			return nil
+		}
+		raw := make([]byte, rawLen)
+		if _, err := f.sr.r.ReadAt(raw, int64(f.curOff)); err != nil {
+			return err
+		}
+		f.curOff += uint64(rawLen)
+		if uncomp {
+			f.buf = raw
+		} else {
+			dec, err := f.sr.decompressBlock(raw, blkSize)
+			if err != nil {
+				return err
+			}
+			f.buf = dec
+		}
+		f.bufPos = 0
+		return nil
+	}
+
+	if !f.fragDone && f.loc.fragIdx != invalidFrag {
+		f.fragDone = true
+		if int(f.loc.fragIdx) >= len(f.sr.frags) {
+			return vfs.ErrCorruptArchive
+		}
+		fe := f.sr.frags[f.loc.fragIdx]
+		rawLen := int(fe.size & 0x00ffffff)
+		uncomp := (fe.size & 0x01000000) != 0
+		raw := make([]byte, rawLen)
+		if _, err := f.sr.r.ReadAt(raw, int64(fe.start)); err != nil {
+			return err
+		}
+		var fragData []byte
+		if uncomp {
+			fragData = raw
+		} else {
+			var err error
+			fragData, err = f.sr.decompressBlock(raw, blkSize)
+			if err != nil {
+				return err
+			}
+		}
+		start := int(f.loc.fragOff)
+		if start > len(fragData) {
+			return vfs.ErrCorruptArchive
+		}
+		end := min(len(fragData), start+int(f.remSize))
+		f.buf = fragData[start:end]
+		f.bufPos = 0
+		return nil
+	}
+	return errors.New("squashfs: unexpected EOF in file block stream")
+}
+
+func (f *sqfsFileStream) Close() error { return nil }
+
+func (sr *sqfsReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if len(targets) == 0 {
+		targets = make([]vfs.EntryID, len(sr.entries))
+		for i := range sr.entries {
+			targets[i] = vfs.EntryID(i)
+		}
+	}
+	for _, id := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if int(id) >= len(sr.entries) {
+			continue
+		}
+		e := &sr.entries[id]
+		if e.IsDir() || e.IsSymlink() {
+			if err := sink.ConsumeEntry(ctx, e, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		rc, err := sr.OpenEntry(ctx, id)
+		if err != nil {
+			return err
+		}
+		cErr := sink.ConsumeEntry(ctx, e, rc)
+		_ = rc.Close()
+		if cErr != nil {
+			return cErr
+		}
+	}
+	return nil
+}
+
+func (sr *sqfsReader) Close() error { return nil }

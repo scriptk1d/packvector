@@ -675,5 +675,7 @@
   "ctx.preview.backdrop_neutral": "背景: グレー",
   "ctx.preview.backdrop_light": "背景: ライト",
   "toast.pasted_hex.title": "バイトを貼り付けました",
-  "toast.pasted_hex.msg": "0x%04X に %d バイトを書き込みました"
+  "toast.pasted_hex.msg": "0x%04X に %d バイトを書き込みました",
+  "settings.simd.title": "ハードウェア SIMD 加速",
+  "settings.simd.desc": "Reed-Solomon リカバリ、AES-CTR、セキュリティスキャン用の Go simd/archsimd ベクトルエンジン"
 }

@@ -38,25 +38,29 @@ jobs:
             echo "$UNFMT"
             exit 1
           fi
-      - name: Go Vet (CGO_ENABLED=0)
+      - name: Go Vet (CGO_ENABLED=0, GOEXPERIMENT=simd)
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: "simd"
         run: go vet ./...
-      - name: Go Build (CGO_ENABLED=0)
+      - name: Go Build (CGO_ENABLED=0, GOEXPERIMENT=simd)
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: "simd"
         run: go build ./...
       - name: Cross-Platform Pure-Go Compile Gate
         if: matrix.os == 'ubuntu-latest'
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: "simd"
         run: |
           GOOS=linux GOARCH=amd64 go build ./...
           GOOS=linux GOARCH=arm64 go build ./...
           GOOS=darwin GOARCH=arm64 go build ./...
           GOOS=darwin GOARCH=amd64 go build ./...
           GOOS=windows GOARCH=amd64 go build ./...
-      - name: Go Test (CGO_ENABLED=0)
+      - name: Go Test (CGO_ENABLED=0, GOEXPERIMENT=simd)
         env:
           CGO_ENABLED: "0"
+          GOEXPERIMENT: "simd"
         run: go test -count=1 -v ./...

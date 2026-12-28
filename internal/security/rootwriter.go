@@ -41,6 +41,8 @@ type RootWriterOptions struct {
 	MaxBombRatio  float64
 	StrictThreats bool
 	FastOverwrite bool
+	KeepBroken    bool
+	SourcePath    string // Optional source archive path for OS Mark-of-the-Web (MotW) propagation
 	OnConflict    ConflictResolver
 	OnProgress    func(bytesDelta, filesDelta int64)
 }
@@ -93,9 +95,12 @@ func (b *bombGuardReader) Read(p []byte) (int, error) {
 // RootWriter implements vfs.EntrySink backed by Go's kernel-confined os.Root handle.
 type RootWriter struct {
 	root         *os.Root
+	destBase     string
 	opts         RootWriterOptions
+	originStamp  OriginStamp
 	totalWritten atomic.Int64
 	skippedRisk  atomic.Int64
+	brokenFiles  atomic.Int64
 
 	dirCache sync.Map
 
@@ -121,10 +126,16 @@ func NewRootWriter(destDir string, opts RootWriterOptions) (*RootWriter, error) 
 	if err != nil {
 		return nil, err
 	}
+	var stamp OriginStamp
+	if opts.SourcePath != "" {
+		stamp = CaptureOriginStamp(opts.SourcePath)
+	}
 	return &RootWriter{
-		root: root,
-		opts: opts,
-		dirs: make(map[string]dirMeta, 128),
+		root:        root,
+		destBase:    destDir,
+		opts:        opts,
+		originStamp: stamp,
+		dirs:        make(map[string]dirMeta, 128),
 	}, nil
 }
 
@@ -132,6 +143,9 @@ func (w *RootWriter) ThreadSafe() bool { return true }
 
 // SkippedThreats returns the count of suspicious entries skipped in non-strict mode.
 func (w *RootWriter) SkippedThreats() int64 { return w.skippedRisk.Load() }
+
+// BrokenFiles returns the count of damaged entries preserved when KeepBroken is enabled.
+func (w *RootWriter) BrokenFiles() int64 { return w.brokenFiles.Load() }
 
 func (w *RootWriter) ensureParentDir(relDir string) error {
 	if relDir == "" || relDir == "." {
@@ -271,14 +285,27 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 		defer vfs.PutSmallBuf(buf)
 	}
 
-	_, copyErr := io.CopyBuffer(outFile, guarded, buf)
+	written, copyErr := io.CopyBuffer(outFile, guarded, buf)
 	closeErr := outFile.Close()
 	if copyErr != nil {
+		if w.opts.KeepBroken && written > 0 && !errors.Is(copyErr, ErrBombQuota) && !errors.Is(copyErr, ErrBombRatio) {
+			w.brokenFiles.Add(1)
+			if !w.originStamp.Empty() {
+				ApplyOriginStamp(filepath.Join(w.destBase, filepath.FromSlash(targetRel)), w.originStamp)
+			}
+			if w.opts.OnProgress != nil {
+				w.opts.OnProgress(0, 1)
+			}
+			return nil
+		}
 		_ = w.root.Remove(filepath.FromSlash(targetRel))
 		return copyErr
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if !w.originStamp.Empty() {
+		ApplyOriginStamp(filepath.Join(w.destBase, filepath.FromSlash(targetRel)), w.originStamp)
 	}
 	if !entry.ModTime.IsZero() {
 		_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
@@ -343,6 +370,9 @@ func (w *RootWriter) ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry,
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if !w.originStamp.Empty() {
+		ApplyOriginStamp(filepath.Join(w.destBase, filepath.FromSlash(targetRel)), w.originStamp)
 	}
 	if !entry.ModTime.IsZero() {
 		_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
