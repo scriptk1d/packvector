@@ -29,6 +29,9 @@ Unlike traditional graphical archivers that shell out to external CLI binaries (
 # Recommended: build with Go 1.27 official simd/archsimd acceleration
 GOEXPERIMENT=simd CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
 
+# Windows (GUI subsystem — no black console window on double-click; CLI auto-attaches to parent terminal)
+GOEXPERIMENT=simd CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o packvector.exe ./cmd/packvector
+
 # Standard build without GOEXPERIMENT=simd also compiles cleanly with scalar fallback
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
 
