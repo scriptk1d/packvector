@@ -175,16 +175,37 @@ func sanitizePerm(mode fs.FileMode, defaultPerm fs.FileMode) fs.FileMode {
 	return p
 }
 
+// validateEntryPath validates both entry.RawName (when present) and entry.Path so
+// driver-stripped leading slashes, drive letters, ADS colons, or NUL/BiDi characters cannot slip through.
+func validateEntryPath(entry *vfs.Entry) (string, error) {
+	if len(entry.RawName) > 0 {
+		rawStr := string(entry.RawName)
+		if _, err := SanitizeRelPath(rawStr); err != nil {
+			// If RawName failed only because of non-UTF8 legacy bytes decoded into Path,
+			// still reject any raw path containing NUL, leading slash/backslash, drive colon, or "..".
+			normRaw := strings.ReplaceAll(rawStr, "\\", "/")
+			if strings.IndexByte(rawStr, 0) >= 0 ||
+				strings.HasPrefix(normRaw, "/") ||
+				strings.ContainsRune(normRaw, ':') ||
+				strings.Contains(normRaw, "..") {
+				return "", err
+			}
+			// Check if entry.Path itself is valid after legacy charset decoding.
+			if cleanDecoded, dErr := SanitizeRelPath(entry.Path); dErr == nil {
+				return cleanDecoded, nil
+			}
+			return "", err
+		}
+	}
+	return SanitizeRelPath(entry.Path)
+}
+
 // ConsumeEntry validates, confines, and writes a single archive entry into the os.Root sandbox.
 func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rawCandidate := entry.Path
-	if len(entry.RawName) > 0 && strings.Contains(string(entry.RawName), "..") {
-		rawCandidate = string(entry.RawName)
-	}
-	relPath, err := SanitizeRelPath(rawCandidate)
+	relPath, err := validateEntryPath(entry)
 	if err != nil {
 		w.skippedRisk.Add(1)
 		if w.opts.StrictThreats {
@@ -335,11 +356,10 @@ func (w *RootWriter) ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rawCandidate := entry.Path
-	if len(entry.RawName) > 0 && strings.Contains(string(entry.RawName), "..") {
-		rawCandidate = string(entry.RawName)
+	if entry.IsHardlink() || entry.IsSymlink() {
+		return w.ConsumeEntry(ctx, entry, nil)
 	}
-	relPath, err := SanitizeRelPath(rawCandidate)
+	relPath, err := validateEntryPath(entry)
 	if err != nil {
 		w.skippedRisk.Add(1)
 		if w.opts.StrictThreats {
@@ -467,21 +487,45 @@ func (w *RootWriter) Finalize(ctx context.Context) error {
 		return err
 	}
 
-	for _, passHard := range []bool{false, true} {
+	// Materialize hardlinks BEFORE symlinks so a hardlink can never target an archive-created symlink,
+	// and verify every hardlink target is a real regular file strictly inside os.Root.
+	for _, passHard := range []bool{true, false} {
 		for _, lnk := range w.links {
 			if lnk.isHardlink != passHard {
 				continue
 			}
 			osRel := filepath.FromSlash(lnk.relPath)
-			_ = w.root.Remove(osRel)
 			var err error
 			if lnk.isHardlink {
-				err = w.root.Link(filepath.FromSlash(lnk.target), osRel)
+				targetOS := filepath.FromSlash(lnk.target)
+				info, lErr := w.root.Lstat(targetOS)
+				if lErr != nil || !info.Mode().IsRegular() {
+					w.skippedRisk.Add(1)
+					if w.opts.StrictThreats {
+						return fmt.Errorf("%w: hardlink target %q is missing or not a regular file", ErrSymlinkEscape, lnk.target)
+					}
+					continue
+				}
+				_ = w.root.Remove(osRel)
+				err = w.root.Link(targetOS, osRel)
 			} else {
+				// Prevent a malicious symlink from replacing an already-extracted directory or file chain.
+				if existing, sErr := w.root.Lstat(osRel); sErr == nil && existing.IsDir() {
+					w.skippedRisk.Add(1)
+					if w.opts.StrictThreats {
+						return fmt.Errorf("%w: symlink %q collides with directory", ErrSymlinkEscape, lnk.relPath)
+					}
+					continue
+				}
+				_ = w.root.Remove(osRel)
 				err = w.root.Symlink(filepath.FromSlash(lnk.target), osRel)
 			}
 			if err != nil {
-				return err
+				if w.opts.StrictThreats {
+					return err
+				}
+				w.skippedRisk.Add(1)
+				continue
 			}
 			if w.opts.OnProgress != nil {
 				w.opts.OnProgress(0, 1)

@@ -459,7 +459,7 @@ func (p *pipelinedDiskSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 		return err
 	}
 	// Directories, symlinks, hardlinks, and large files (> 1 MiB) bypass the small-file memory queue.
-	if !entry.Mode.IsRegular() || r == nil || entry.UncompressedSize < 0 || entry.UncompressedSize > sequentialAsyncMaxBytes {
+	if !entry.Mode.IsRegular() || entry.IsHardlink() || entry.IsSymlink() || r == nil || entry.UncompressedSize < 0 || entry.UncompressedSize > sequentialAsyncMaxBytes {
 		return p.writer.ConsumeEntry(ctx, entry, r)
 	}
 

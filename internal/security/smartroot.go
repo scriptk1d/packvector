@@ -22,10 +22,56 @@ var (
 	ErrBombQuota     = errors.New("security: total extracted bytes quota exceeded")
 )
 
+const (
+	maxRelPathDepth = 128
+	maxRelPathBytes = 4096
+)
+
+var windowsReservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+func isWindowsReservedSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	base := seg
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	base = strings.TrimRight(base, " ")
+	return windowsReservedNames[strings.ToUpper(base)]
+}
+
+func hasDangerousPathChars(s string) (string, bool) {
+	for _, r := range s {
+		if r == 0 {
+			return "NUL byte", true
+		}
+		if r < 0x20 || r == 0x7f {
+			return "ASCII control character", true
+		}
+		// Reject Unicode BiDi override/isolate spoofing characters (Trojan Source / RLO filename spoofing).
+		if (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			return "Unicode BiDi override character", true
+		}
+	}
+	return "", false
+}
+
 // SanitizeRelPath normalizes an archive member path into a root-confined slash-separated relative path.
+// It rejects NUL/control/BiDi characters, absolute/UNC/drive paths, NTFS ADS colons, dot-dot traversal,
+// Windows reserved DOS device names, trailing-dot/space Windows spoofing segments, and excessive depth.
 func SanitizeRelPath(raw string) (string, error) {
-	if strings.IndexByte(raw, 0) >= 0 {
-		return "", fmt.Errorf("%w: NUL byte in path", ErrPathTraversal)
+	if len(raw) > maxRelPathBytes {
+		return "", fmt.Errorf("%w: path length %d exceeds limit", ErrPathTraversal, len(raw))
+	}
+	if reason, bad := hasDangerousPathChars(raw); bad {
+		return "", fmt.Errorf("%w: %s in path", ErrPathTraversal, reason)
 	}
 	norm := strings.ReplaceAll(raw, "\\", "/")
 	if len(norm) >= 2 && norm[1] == ':' && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) {
@@ -34,9 +80,29 @@ func SanitizeRelPath(raw string) (string, error) {
 	if strings.HasPrefix(norm, "/") {
 		return "", fmt.Errorf("%w: absolute path %q", ErrPathTraversal, raw)
 	}
-	for _, seg := range strings.Split(norm, "/") {
+	if strings.ContainsRune(norm, ':') {
+		return "", fmt.Errorf("%w: colon / NTFS ADS stream in path %q", ErrPathTraversal, raw)
+	}
+
+	segs := strings.Split(norm, "/")
+	depth := 0
+	for _, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
 		if seg == ".." {
 			return "", fmt.Errorf("%w: dot-dot segment in %q", ErrPathTraversal, raw)
+		}
+		if isWindowsReservedSegment(seg) {
+			return "", fmt.Errorf("%w: reserved device name %q in %q", ErrPathTraversal, seg, raw)
+		}
+		// Reject trailing dots or spaces (Windows silently strips them, enabling extension/file spoofing).
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", fmt.Errorf("%w: trailing dot or space in segment %q", ErrPathTraversal, seg)
+		}
+		depth++
+		if depth > maxRelPathDepth {
+			return "", fmt.Errorf("%w: path depth %d exceeds limit %d", ErrPathTraversal, depth, maxRelPathDepth)
 		}
 	}
 	cleaned := path.Clean(norm)
@@ -51,21 +117,37 @@ func SanitizeRelPath(raw string) (string, error) {
 
 // ValidateLinkTarget verifies that a symbolic or hard link target remains strictly inside the extraction root.
 func ValidateLinkTarget(entryRelPath, target string, isHardlink bool) (string, error) {
-	if strings.IndexByte(target, 0) >= 0 {
-		return "", ErrSymlinkEscape
+	if target == "" {
+		return "", fmt.Errorf("%w: empty link target for %q", ErrSymlinkEscape, entryRelPath)
+	}
+	if reason, bad := hasDangerousPathChars(target); bad {
+		return "", fmt.Errorf("%w: %s in link target", ErrSymlinkEscape, reason)
 	}
 	normTarget := strings.ReplaceAll(target, "\\", "/")
+	if strings.HasPrefix(normTarget, "/") || strings.ContainsRune(normTarget, ':') {
+		return "", fmt.Errorf("%w: absolute or drive/ADS link target %q -> %q", ErrSymlinkEscape, entryRelPath, target)
+	}
 	if isHardlink {
-		cleanTarget, err := SanitizeRelPath(strings.TrimLeft(normTarget, "/"))
+		cleanTarget, err := SanitizeRelPath(normTarget)
 		if err != nil || cleanTarget == "" {
 			return "", fmt.Errorf("%w: hardlink %q -> %q", ErrSymlinkEscape, entryRelPath, target)
 		}
 		return cleanTarget, nil
 	}
-	if strings.HasPrefix(normTarget, "/") || (len(normTarget) >= 2 && normTarget[1] == ':') {
-		return "", fmt.Errorf("%w: absolute symlink %q -> %q", ErrSymlinkEscape, entryRelPath, target)
+	// Validate each segment of a relative symlink target (allowing safe internal ".." only if resolved path stays inside root).
+	for _, seg := range strings.Split(normTarget, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if isWindowsReservedSegment(seg) {
+			return "", fmt.Errorf("%w: reserved device name in symlink %q -> %q", ErrSymlinkEscape, entryRelPath, target)
+		}
 	}
-	resolved := path.Clean(path.Join(path.Dir(entryRelPath), normTarget))
+	cleanEntry, err := SanitizeRelPath(entryRelPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid link path %q", ErrSymlinkEscape, entryRelPath)
+	}
+	resolved := path.Clean(path.Join(path.Dir(cleanEntry), normTarget))
 	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
 		return "", fmt.Errorf("%w: relative symlink escape %q -> %q", ErrSymlinkEscape, entryRelPath, target)
 	}
@@ -130,6 +212,11 @@ func PlanSmartRoot(baseDestDir, archiveName string, entries []vfs.Entry) (SmartR
 // from the stripped archive stem.
 func ChooseSmartRootSubdir(baseDestDir, archiveName string) string {
 	stem := StripArchiveExtensions(filepath.Base(archiveName))
+	if cleanStem, err := SanitizeRelPath(stem); err != nil || cleanStem == "" || strings.Contains(cleanStem, "/") {
+		stem = "archive_extracted"
+	} else {
+		stem = cleanStem
+	}
 	candidate := filepath.Join(baseDestDir, stem)
 	for seq := 2; seq < 1000; seq++ {
 		info, err := os.Lstat(candidate)

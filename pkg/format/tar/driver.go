@@ -176,7 +176,7 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 
 		entry := tarHeaderToEntry(curID, hdr, method, int64(curID), -1)
 		var payload io.Reader
-		if entry.Mode.IsRegular() {
+		if entry.Mode.IsRegular() && !entry.IsHardlink() {
 			payload = tr
 		}
 		if err := sink.ConsumeEntry(ctx, &entry, payload); err != nil {
@@ -657,7 +657,7 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		if matched && int(curID) < len(r.entries) {
 			entry := r.entries[curID]
 			var payload io.Reader
-			if entry.Mode.IsRegular() {
+			if entry.Mode.IsRegular() && !entry.IsHardlink() {
 				payload = tr
 			}
 			if err := sink.ConsumeEntry(ctx, &entry, payload); err != nil {
