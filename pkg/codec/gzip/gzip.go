@@ -29,8 +29,11 @@ func (Driver) MatchMagic(header []byte) bool {
 }
 
 func (Driver) NewReader(r io.Reader, concurrency int) (io.ReadCloser, error) {
+	if concurrency <= 0 {
+		concurrency = max(runtime.GOMAXPROCS(0), 1)
+	}
 	if concurrency > 1 {
-		return pgzip.NewReader(r)
+		return pgzip.NewReaderN(r, 256<<10, min(concurrency, 8))
 	}
 	return kpgzip.NewReader(r)
 }

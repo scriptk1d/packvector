@@ -5,13 +5,14 @@ package tar
 
 import (
 	stdtar "archive/tar"
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"io/fs"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -20,6 +21,15 @@ import (
 func init() {
 	vfs.Register(Driver{})
 }
+
+var (
+	bufioReader1MPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 1<<20) },
+	}
+	bufioWriter1MPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, 1<<20) },
+	}
+)
 
 var compoundExtToCodec = []struct {
 	ext     string
@@ -57,7 +67,6 @@ func (Driver) Extensions() []string {
 }
 
 func hasTarMagic(header []byte) bool {
-	// POSIX ustar magic sits at byte offset 257 ("ustar\x00" or "ustar  \x00").
 	return len(header) >= 263 && string(header[257:262]) == "ustar"
 }
 
@@ -87,7 +96,6 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 		}
 		return 85
 	}
-	// Even without a .tar.* suffix, peek inside recognized compressed streams to check for an inner ustar block.
 	if c, ok := codec.DefaultRegistry.Detect(p.Header, "", false); ok && p.Source != nil && p.Size > 0 {
 		rc, err := c.NewReader(io.NewSectionReader(p.Source, 0, min(p.Size, 64<<10)), 1)
 		if err == nil {
@@ -130,6 +138,90 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	return ar, nil
 }
 
+// bufferedReadSeeker wraps io.ReaderAt with a 256 KiB read-ahead window while implementing io.ReadSeeker
+// and tracking the exact byte offset Pos() inside uncompressed .tar containers.
+// Small header reads hit RAM with zero syscalls, while large file skips jump in O(1) without reading payload bytes!
+type bufferedReadSeeker struct {
+	src    io.ReaderAt
+	size   int64
+	pos    int64
+	buf    []byte
+	bufOff int64
+	bufLen int
+}
+
+func newBufferedReadSeeker(src io.ReaderAt, size int64) *bufferedReadSeeker {
+	return &bufferedReadSeeker{
+		src:    src,
+		size:   size,
+		buf:    vfs.GetLargeBuf(), // 1 MiB pooled buffer
+		bufOff: -1,
+	}
+}
+
+func (b *bufferedReadSeeker) release() {
+	if b.buf != nil {
+		vfs.PutLargeBuf(b.buf)
+		b.buf = nil
+	}
+}
+
+func (b *bufferedReadSeeker) Pos() int64 { return b.pos }
+
+func (b *bufferedReadSeeker) Read(p []byte) (int, error) {
+	if b.pos >= b.size {
+		return 0, io.EOF
+	}
+	if b.bufOff >= 0 && b.pos >= b.bufOff && b.pos < b.bufOff+int64(b.bufLen) {
+		rel := int(b.pos - b.bufOff)
+		n := copy(p, b.buf[rel:b.bufLen])
+		b.pos += int64(n)
+		return n, nil
+	}
+	rem := b.size - b.pos
+	if int64(len(p)) >= int64(len(b.buf)) {
+		toRead := min(int64(len(p)), rem)
+		n, err := b.src.ReadAt(p[:toRead], b.pos)
+		b.pos += int64(n)
+		if n > 0 && errors.Is(err, io.EOF) && b.pos < b.size {
+			err = nil
+		}
+		return n, err
+	}
+	fillMax := min(int64(len(b.buf)), rem)
+	n, err := b.src.ReadAt(b.buf[:fillMax], b.pos)
+	if n > 0 {
+		b.bufOff = b.pos
+		b.bufLen = n
+		copied := copy(p, b.buf[:n])
+		b.pos += int64(copied)
+		return copied, nil
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	return 0, err
+}
+
+func (b *bufferedReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = b.pos + offset
+	case io.SeekEnd:
+		next = b.size + offset
+	default:
+		return b.pos, errors.New("tar: invalid seek whence")
+	}
+	if next < 0 {
+		return b.pos, errors.New("tar: negative seek offset")
+	}
+	b.pos = min(next, b.size)
+	return b.pos, nil
+}
+
 type archiveReader struct {
 	src         io.ReaderAt
 	size        int64
@@ -138,24 +230,53 @@ type archiveReader struct {
 	entries     []vfs.Entry
 }
 
-func (r *archiveReader) newTarStream() (*stdtar.Reader, io.Closer, error) {
-	sec := io.NewSectionReader(r.src, 0, r.size)
-	if r.streamCodec == nil {
-		return stdtar.NewReader(sec), io.NopCloser(sec), nil
+type pooledStreamCloser struct {
+	br     *bufio.Reader
+	closer io.Closer
+}
+
+func (p *pooledStreamCloser) Close() error {
+	err := p.closer.Close()
+	if p.br != nil {
+		p.br.Reset(nil)
+		bufioReader1MPool.Put(p.br)
+		p.br = nil
 	}
-	rc, err := r.streamCodec.NewReader(sec, r.concurrency)
+	return err
+}
+
+func (r *archiveReader) newCompressedTarStream() (*stdtar.Reader, io.Closer, error) {
+	sec := io.NewSectionReader(r.src, 0, r.size)
+	br := bufioReader1MPool.Get().(*bufio.Reader)
+	br.Reset(sec)
+	rc, err := r.streamCodec.NewReader(br, r.concurrency)
 	if err != nil {
+		br.Reset(nil)
+		bufioReader1MPool.Put(br)
 		return nil, nil, err
 	}
-	return stdtar.NewReader(rc), rc, nil
+	return stdtar.NewReader(rc), &pooledStreamCloser{br: br, closer: rc}, nil
 }
 
 func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) error {
-	tr, closer, err := r.newTarStream()
-	if err != nil {
-		return err
+	var (
+		tr    *stdtar.Reader
+		rawRS *bufferedReadSeeker
+		close func()
+	)
+	if r.streamCodec == nil {
+		rawRS = newBufferedReadSeeker(r.src, r.size)
+		tr = stdtar.NewReader(rawRS)
+		close = rawRS.release
+	} else {
+		ctr, closer, err := r.newCompressedTarStream()
+		if err != nil {
+			return err
+		}
+		tr = ctr
+		close = func() { _ = closer.Close() }
 	}
-	defer closer.Close()
+	defer close()
 
 	method := "Tar/Store"
 	if r.streamCodec != nil {
@@ -178,11 +299,18 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			continue
 		}
 
+		physOff := int64(len(list))
+		var compSize int64 = -1
+		if rawRS != nil {
+			// Exact payload byte offset inside uncompressed .tar for O(1) random-access parallel extraction!
+			physOff = rawRS.Pos()
+			compSize = hdr.Size
+		}
+
 		mode := hdr.FileInfo().Mode()
 		cleanName := strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
 		flags := vfs.EntryFlagRawUTF8
 		if hdr.Format == stdtar.FormatUSTAR || hdr.Format == stdtar.FormatGNU {
-			// Legacy GNU/USTAR headers might hold non-UTF8 bytes when PAX records are absent.
 			flags = 0
 		}
 		if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
@@ -208,8 +336,8 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			Path:             cleanName,
 			LinkTarget:       hdr.Linkname,
 			UncompressedSize: hdr.Size,
-			CompressedSize:   -1,
-			PhysicalOffset:   int64(len(list)),
+			CompressedSize:   compSize,
+			PhysicalOffset:   physOff,
 			ModTime:          hdr.ModTime,
 			Mode:             mode,
 			UID:              hdr.Uid,
@@ -230,12 +358,17 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 }
 
 func (r *archiveReader) Caps() vfs.ReaderCaps {
-	fid := "tar"
-	if r.streamCodec != nil {
-		fid = "tar." + r.streamCodec.ID()
+	if r.streamCodec == nil {
+		// Uncompressed .tar has exact PhysicalOffset per entry -> full multi-core random-access extraction & O(1) preview!
+		return vfs.ReaderCaps{
+			FormatID:        "tar",
+			Topology:        vfs.TopologyRandomAccess,
+			VolumeCount:     1,
+			SupportsFastIdx: true,
+		}
 	}
 	return vfs.ReaderCaps{
-		FormatID:        fid,
+		FormatID:        "tar." + r.streamCodec.ID(),
 		Topology:        vfs.TopologySequential,
 		VolumeCount:     1,
 		SupportsFastIdx: false,
@@ -254,7 +387,16 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	if int(id) >= len(r.entries) {
 		return nil, vfs.ErrEntryNotFound
 	}
-	tr, closer, err := r.newTarStream()
+	// O(1) direct random-access slice for uncompressed .tar!
+	if r.streamCodec == nil {
+		e := &r.entries[id]
+		if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
+			return io.NopCloser(strings.NewReader("")), nil
+		}
+		return io.NopCloser(io.NewSectionReader(r.src, e.PhysicalOffset, e.UncompressedSize)), nil
+	}
+
+	tr, closer, err := r.newCompressedTarStream()
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +430,38 @@ type tarEntryReadCloser struct {
 }
 
 func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	// Fast buffered sequential pass for uncompressed .tar when ExtractBatch is called directly
+	if r.streamCodec == nil {
+		if len(targets) == 0 {
+			targets = make([]vfs.EntryID, len(r.entries))
+			for i := range r.entries {
+				targets[i] = vfs.EntryID(i)
+			}
+		}
+		rs := newBufferedReadSeeker(r.src, r.size)
+		defer rs.release()
+		for _, id := range targets {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if int(id) >= len(r.entries) {
+				continue
+			}
+			e := r.entries[id]
+			if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
+				if err := sink.ConsumeEntry(ctx, &e, nil); err != nil {
+					return err
+				}
+				continue
+			}
+			_, _ = rs.Seek(e.PhysicalOffset, io.SeekStart)
+			if err := sink.ConsumeEntry(ctx, &e, io.LimitReader(rs, e.UncompressedSize)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	wantAll := len(targets) == 0
 	var sortedTargets []vfs.EntryID
 	if !wantAll {
@@ -295,7 +469,7 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		slices.Sort(sortedTargets)
 	}
 
-	tr, closer, err := r.newTarStream()
+	tr, closer, err := r.newCompressedTarStream()
 	if err != nil {
 		return err
 	}
@@ -362,32 +536,49 @@ func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
 }
 
 func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	outerBuf := bufioWriter1MPool.Get().(*bufio.Writer)
+	outerBuf.Reset(w)
+
 	var codecCloser io.WriteCloser
-	dst := w
+	var innerBuf *bufio.Writer
+	dst := io.Writer(outerBuf)
+
 	if opts.CodecID != "" && !strings.EqualFold(opts.CodecID, "store") && !strings.EqualFold(opts.CodecID, "none") {
 		c, ok := codec.Get(strings.ToLower(opts.CodecID))
 		if !ok {
+			outerBuf.Reset(nil)
+			bufioWriter1MPool.Put(outerBuf)
 			return nil, vfs.ErrUnsupportedFormat
 		}
-		cw, err := c.NewWriter(w, codec.Options{
+		cw, err := c.NewWriter(outerBuf, codec.Options{
 			Level:       opts.Level,
 			Concurrency: opts.Concurrency,
 		})
 		if err != nil {
+			outerBuf.Reset(nil)
+			bufioWriter1MPool.Put(outerBuf)
 			return nil, err
 		}
 		codecCloser = cw
-		dst = cw
+		// Coalesce 512-byte TAR headers into 1 MiB blocks before feeding the stream compressor!
+		innerBuf = bufioWriter1MPool.Get().(*bufio.Writer)
+		innerBuf.Reset(cw)
+		dst = innerBuf
 	}
+
 	return &archiveWriter{
 		tw:          stdtar.NewWriter(dst),
+		innerBuf:    innerBuf,
 		codecCloser: codecCloser,
+		outerBuf:    outerBuf,
 	}, nil
 }
 
 type archiveWriter struct {
 	tw          *stdtar.Writer
+	innerBuf    *bufio.Writer
 	codecCloser io.WriteCloser
+	outerBuf    *bufio.Writer
 }
 
 func (w *archiveWriter) SetComment(_ string) error { return nil }
@@ -437,14 +628,30 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 
 func (w *archiveWriter) Close() error {
 	err1 := w.tw.Close()
-	var err2 error
+	var errInner error
+	if w.innerBuf != nil {
+		errInner = w.innerBuf.Flush()
+		w.innerBuf.Reset(nil)
+		bufioWriter1MPool.Put(w.innerBuf)
+		w.innerBuf = nil
+	}
+	var errCodec error
 	if w.codecCloser != nil {
-		err2 = w.codecCloser.Close()
+		errCodec = w.codecCloser.Close()
 	}
-	if err1 != nil {
-		return err1
+	var errOuter error
+	if w.outerBuf != nil {
+		errOuter = w.outerBuf.Flush()
+		w.outerBuf.Reset(nil)
+		bufioWriter1MPool.Put(w.outerBuf)
+		w.outerBuf = nil
 	}
-	return err2
+	for _, err := range []error{err1, errInner, errCodec, errOuter} {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type nopTarEntryCloser struct{ io.Writer }
@@ -452,5 +659,3 @@ type nopTarEntryCloser struct{ io.Writer }
 func (nopTarEntryCloser) Close() error {
 	return nil
 }
-
-var _ = bytes.MinRead

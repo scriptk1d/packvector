@@ -66,7 +66,7 @@ func (t *Telemetry) EndTask() {
 	t.seq.Add(1)
 }
 
-// Add increments processed byte and file counters without locking.
+// Add increments processed byte and file counters without unnecessary cache-line contention.
 func (t *Telemetry) Add(bytesDelta, filesDelta int64) {
 	if bytesDelta > 0 {
 		t.bytesDone.Add(bytesDelta)
@@ -74,7 +74,6 @@ func (t *Telemetry) Add(bytesDelta, filesDelta int64) {
 	if filesDelta > 0 {
 		t.filesDone.Add(filesDelta)
 	}
-	t.seq.Add(1)
 }
 
 // Snapshot computes an EWMA-smoothed throughput and progress sample.

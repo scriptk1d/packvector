@@ -40,6 +40,7 @@ type RootWriterOptions struct {
 	MaxTotalBytes int64
 	MaxBombRatio  float64
 	StrictThreats bool
+	FastOverwrite bool
 	OnConflict    ConflictResolver
 	OnProgress    func(bytesDelta, filesDelta int64)
 }
@@ -139,10 +140,15 @@ func (w *RootWriter) ensureParentDir(relDir string) error {
 	if _, ok := w.dirCache.Load(relDir); ok {
 		return nil
 	}
-	if err := w.root.MkdirAll(filepath.FromSlash(relDir), 0o700); err != nil {
+	if err := w.root.MkdirAll(filepath.FromSlash(relDir), 0o755); err != nil {
 		return err
 	}
-	w.dirCache.Store(relDir, struct{}{})
+	for cur := relDir; cur != "" && cur != "."; cur = path.Dir(cur) {
+		w.dirCache.Store(cur, struct{}{})
+		if !strings.Contains(cur, "/") {
+			break
+		}
+	}
 	return nil
 }
 
@@ -224,6 +230,20 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 		return err
 	}
 
+	if entry.UncompressedSize == 0 && r == nil {
+		closeErr := outFile.Close()
+		if closeErr != nil {
+			return closeErr
+		}
+		if !entry.ModTime.IsZero() {
+			_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
+		}
+		if w.opts.OnProgress != nil {
+			w.opts.OnProgress(0, 1)
+		}
+		return nil
+	}
+
 	compFloor := entry.CompressedSize
 	if compFloor <= 0 && entry.UncompressedSize > 0 {
 		compFloor = max(entry.UncompressedSize/16, 1)
@@ -269,8 +289,84 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 	return nil
 }
 
+// ConsumeBufferedEntry writes an in-memory pre-decompressed regular file payload in a single write syscall,
+// enabling multi-core parallel disk extraction for sequential .tar.zst / .tar.gz streams.
+func (w *RootWriter) ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rawCandidate := entry.Path
+	if len(entry.RawName) > 0 && strings.Contains(string(entry.RawName), "..") {
+		rawCandidate = string(entry.RawName)
+	}
+	relPath, err := SanitizeRelPath(rawCandidate)
+	if err != nil {
+		w.skippedRisk.Add(1)
+		if w.opts.StrictThreats {
+			return err
+		}
+		return nil
+	}
+	if relPath == "" || !entry.Mode.IsRegular() {
+		return nil
+	}
+
+	delta := int64(len(payload))
+	if delta > 0 {
+		globalTotal := w.totalWritten.Add(delta)
+		if globalTotal > w.opts.MaxTotalBytes {
+			return ErrBombQuota
+		}
+		compFloor := entry.CompressedSize
+		if compFloor > 0 && delta > bombGraceBytes && float64(delta)/float64(compFloor) > w.opts.MaxBombRatio {
+			return ErrBombRatio
+		}
+	}
+
+	if err := w.ensureParentDir(path.Dir(relPath)); err != nil {
+		return err
+	}
+	perm := sanitizePerm(entry.Mode, 0o644)
+	targetRel, outFile, skipped, err := w.openTargetFile(ctx, relPath, perm)
+	if err != nil || skipped {
+		return err
+	}
+
+	var writeErr error
+	if len(payload) > 0 {
+		_, writeErr = outFile.Write(payload)
+	}
+	closeErr := outFile.Close()
+	if writeErr != nil {
+		_ = w.root.Remove(filepath.FromSlash(targetRel))
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if !entry.ModTime.IsZero() {
+		_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
+	}
+	if w.opts.OnProgress != nil {
+		w.opts.OnProgress(delta, 1)
+	}
+	return nil
+}
+
 func (w *RootWriter) openTargetFile(ctx context.Context, relPath string, perm fs.FileMode) (string, *os.File, bool, error) {
 	osPath := filepath.FromSlash(relPath)
+	// Single-syscall overwrite fast path when no custom conflict callback is registered or FastOverwrite is active.
+	if w.opts.OnConflict == nil || w.opts.FastOverwrite {
+		f, err := w.root.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+		if err == nil {
+			return relPath, f, false, nil
+		}
+		// Fallback to remove + create if an existing read-only file or symlink blocked O_TRUNC.
+		_ = w.root.Remove(osPath)
+		f, err = w.root.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		return relPath, f, false, err
+	}
+
 	f, err := w.root.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err == nil {
 		return relPath, f, false, nil

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -168,8 +169,15 @@ func executeHUDJob(
 		return
 	}
 
+	var lastHUDPostNs atomic.Int64
 	res, err := sess.ExtractActive(ctx, hud.DestDir, true, nil, security.RootWriterOptions{
+		FastOverwrite: true,
 		OnProgress: func(_, _ int64) {
+			now := time.Now().UnixNano()
+			prev := lastHUDPostNs.Load()
+			if now-prev < int64(40*time.Millisecond) || !lastHUDPostNs.CompareAndSwap(prev, now) {
+				return
+			}
 			snap := sess.Telemetry().Snapshot()
 			c.Post(func() {
 				hud.Percent.Set(float32(snap.ProgressRatio * 100.0))

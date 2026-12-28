@@ -4,6 +4,7 @@
 package zip
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -46,7 +47,75 @@ var (
 			return enc
 		},
 	}
+
+	flateDecPool    sync.Pool
+	flateEncPools   [10]sync.Pool
+	zipOutBuf1MPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, 1<<20) },
+	}
 )
+
+type pooledFlateReader struct {
+	rc io.ReadCloser
+}
+
+func (p *pooledFlateReader) Read(b []byte) (int, error) {
+	return p.rc.Read(b)
+}
+
+func (p *pooledFlateReader) Close() error {
+	var err error
+	if p.rc != nil {
+		err = p.rc.Close()
+		flateDecPool.Put(p.rc)
+		p.rc = nil
+	}
+	return err
+}
+
+func acquireFlateWriter(dst io.Writer, lvl int) (*flate.Writer, int, error) {
+	if lvl < flate.HuffmanOnly || lvl > flate.BestCompression {
+		lvl = flate.DefaultCompression
+	}
+	idx := max(lvl, 0)
+	if idx < len(flateEncPools) {
+		if fw, _ := flateEncPools[idx].Get().(*flate.Writer); fw != nil {
+			fw.Reset(dst)
+			return fw, idx, nil
+		}
+	}
+	fw, err := flate.NewWriter(dst, lvl)
+	return fw, idx, err
+}
+
+func releaseFlateWriter(fw *flate.Writer, idx int) {
+	if fw == nil {
+		return
+	}
+	fw.Reset(io.Discard)
+	if idx >= 0 && idx < len(flateEncPools) {
+		flateEncPools[idx].Put(fw)
+	}
+}
+
+type pooledFlateWriteCloser struct {
+	fw  *flate.Writer
+	idx int
+}
+
+func (p *pooledFlateWriteCloser) Write(b []byte) (int, error) {
+	return p.fw.Write(b)
+}
+
+func (p *pooledFlateWriteCloser) Close() error {
+	if p.fw == nil {
+		return nil
+	}
+	err := p.fw.Close()
+	releaseFlateWriter(p.fw, p.idx)
+	p.fw = nil
+	return err
+}
 
 type pooledZstdReader struct {
 	dec *zstd.Decoder
@@ -403,13 +472,19 @@ func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
 }
 
 func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	zw := kpzip.NewWriter(w)
+	bw := zipOutBuf1MPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	zw := kpzip.NewWriter(bw)
 	lvl := opts.Level
 	if lvl < flate.HuffmanOnly || lvl > flate.BestCompression {
 		lvl = flate.DefaultCompression
 	}
 	zw.RegisterCompressor(MethodDeflate, func(out io.Writer) (io.WriteCloser, error) {
-		return flate.NewWriter(out, lvl)
+		fw, idx, err := acquireFlateWriter(out, lvl)
+		if err != nil {
+			return nil, err
+		}
+		return &pooledFlateWriteCloser{fw: fw, idx: idx}, nil
 	})
 	zw.RegisterCompressor(MethodZstd, func(out io.Writer) (io.WriteCloser, error) {
 		encLvl := zstd.SpeedDefault
@@ -418,7 +493,11 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 		} else if lvl > 0 && lvl <= 2 {
 			encLvl = zstd.SpeedFastest
 		}
-		return zstd.NewWriter(out, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(1))
+		encWorkers := opts.Concurrency
+		if encWorkers <= 0 {
+			encWorkers = max(runtime.GOMAXPROCS(0), 1)
+		}
+		return zstd.NewWriter(out, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(encWorkers))
 	})
 
 	method := MethodDeflate
@@ -430,6 +509,7 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 
 	return &archiveWriter{
 		zw:     zw,
+		bw:     bw,
 		opts:   opts,
 		method: method,
 		level:  lvl,
@@ -439,6 +519,7 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 
 type archiveWriter struct {
 	zw     *kpzip.Writer
+	bw     *bufio.Writer
 	opts   vfs.WriteOptions
 	method uint16
 	level  int
@@ -504,7 +585,18 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 
 func (w *archiveWriter) Close() error {
 	clear(w.pwd)
-	return w.zw.Close()
+	err1 := w.zw.Close()
+	var err2 error
+	if w.bw != nil {
+		err2 = w.bw.Flush()
+		w.bw.Reset(nil)
+		zipOutBuf1MPool.Put(w.bw)
+		w.bw = nil
+	}
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 type compressedBatchSlot struct {
@@ -684,16 +776,18 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 		}
 
 	default:
-		fw, err := flate.NewWriter(&compBuf, w.level)
+		fw, idx, err := acquireFlateWriter(&compBuf, w.level)
 		if err != nil {
 			return compressedBatchSlot{item: it, err: err}
 		}
-		if _, err := fw.Write(rawBytes); err != nil {
-			_ = fw.Close()
-			return compressedBatchSlot{item: it, err: err}
+		_, wErr := fw.Write(rawBytes)
+		cErr := fw.Close()
+		releaseFlateWriter(fw, idx)
+		if wErr != nil {
+			return compressedBatchSlot{item: it, err: wErr}
 		}
-		if err := fw.Close(); err != nil {
-			return compressedBatchSlot{item: it, err: err}
+		if cErr != nil {
+			return compressedBatchSlot{item: it, err: cErr}
 		}
 	}
 

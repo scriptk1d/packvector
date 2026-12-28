@@ -4,16 +4,28 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
+
+const prefetchSmallFileMaxBytes = 1 << 20
+
+var packPrefetchBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64<<10)
+		return &b
+	},
+}
 
 // PackJob describes an archive creation task over one or more local files or directories.
 type PackJob struct {
@@ -78,7 +90,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		if fErr != nil {
 			return PackResult{}, fErr
 		}
-		rawOut = f
+		rawOut = newBufferedFileWriteCloser(f, 1<<20)
 		outputList = []string{job.OutputPath}
 	}
 
@@ -93,7 +105,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 
 	var writtenRaw int64
 
-	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && wOpts.Encryption == vfs.EncryptNone && len(items) > 1 {
+	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && wOpts.Encryption == vfs.EncryptNone && len(items) >= 1 {
 		batchCh := make(chan vfs.BatchItem, min(len(items), 128))
 		go func() {
 			defer close(batchCh)
@@ -128,50 +140,12 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 			return PackResult{}, bErr
 		}
 	} else {
-		buf := vfs.GetLargeBuf()
-		defer vfs.PutLargeBuf(buf)
-
-		for _, item := range items {
-			if err := ctx.Err(); err != nil {
-				_ = aw.Close()
-				_ = rawOut.Close()
-				return PackResult{}, err
-			}
-			ew, cErr := aw.CreateEntry(ctx, item.hdr)
-			if cErr != nil {
-				_ = aw.Close()
-				_ = rawOut.Close()
-				return PackResult{}, cErr
-			}
-			if item.hdr.Mode.IsRegular() {
-				sf, oErr := os.Open(item.diskPath)
-				if oErr != nil {
-					_ = ew.Close()
-					_ = aw.Close()
-					_ = rawOut.Close()
-					return PackResult{}, oErr
-				}
-				n, cpErr := io.CopyBuffer(&telemetryWriter{
-					dst: ew,
-					tel: job.Telemetry,
-				}, sf, buf)
-				_ = sf.Close()
-				writtenRaw += n
-				if cpErr != nil {
-					_ = ew.Close()
-					_ = aw.Close()
-					_ = rawOut.Close()
-					return PackResult{}, cpErr
-				}
-			}
-			if err := ew.Close(); err != nil {
-				_ = aw.Close()
-				_ = rawOut.Close()
-				return PackResult{}, err
-			}
-			if job.Telemetry != nil {
-				job.Telemetry.Add(0, 1)
-			}
+		nWritten, sErr := writeSequentialPrefetched(ctx, aw, items, job.Telemetry, wOpts.Concurrency)
+		writtenRaw += nWritten
+		if sErr != nil {
+			_ = aw.Close()
+			_ = rawOut.Close()
+			return PackResult{}, sErr
 		}
 	}
 
@@ -191,6 +165,221 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		EntriesCount: len(items),
 		RawBytes:     writtenRaw,
 	}, nil
+}
+
+type bufferedFileWriteCloser struct {
+	bw *bufio.Writer
+	f  io.Closer
+}
+
+func newBufferedFileWriteCloser(w io.WriteCloser, size int) io.WriteCloser {
+	return &bufferedFileWriteCloser{
+		bw: bufio.NewWriterSize(w, size),
+		f:  w,
+	}
+}
+
+func (b *bufferedFileWriteCloser) Write(p []byte) (int, error) {
+	return b.bw.Write(p)
+}
+
+func (b *bufferedFileWriteCloser) Close() error {
+	err1 := b.bw.Flush()
+	err2 := b.f.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+type prefetchedSourceSlot struct {
+	item     sourceFileItem
+	inMemory bool
+	bufPtr   *[]byte
+	data     []byte
+	err      error
+}
+
+// writeSequentialPrefetched overlaps multi-core disk file open/read across GOMAXPROCS workers
+// while feeding ArchiveWriter (e.g. .tar.zst, .tar.gz, .tar) in deterministic entry order!
+func writeSequentialPrefetched(
+	ctx context.Context,
+	aw vfs.ArchiveWriter,
+	items []sourceFileItem,
+	tel *Telemetry,
+	concurrency int,
+) (int64, error) {
+	workers := concurrency
+	if workers <= 0 {
+		workers = max(runtime.GOMAXPROCS(0), 1)
+	}
+
+	window := max(workers*4, 8)
+	type readTask struct {
+		item  sourceFileItem
+		resCh chan prefetchedSourceSlot
+	}
+	taskCh := make(chan readTask, window)
+	ordered := make(chan (<-chan prefetchedSourceSlot), window)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	go func() {
+		defer close(taskCh)
+		defer close(ordered)
+		for _, it := range items {
+			resCh := make(chan prefetchedSourceSlot, 1)
+			select {
+			case <-runCtx.Done():
+				return
+			case ordered <- resCh:
+			}
+			select {
+			case <-runCtx.Done():
+				return
+			case taskCh <- readTask{item: it, resCh: resCh}:
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for task := range taskCh {
+				if runCtx.Err() != nil {
+					return
+				}
+				it := task.item
+				if !it.hdr.Mode.IsRegular() || it.hdr.UncompressedSize < 0 || it.hdr.UncompressedSize > prefetchSmallFileMaxBytes {
+					task.resCh <- prefetchedSourceSlot{item: it}
+					continue
+				}
+				sz := int(it.hdr.UncompressedSize)
+				if sz == 0 {
+					task.resCh <- prefetchedSourceSlot{item: it, inMemory: true}
+					continue
+				}
+				f, err := os.Open(it.diskPath)
+				if err != nil {
+					task.resCh <- prefetchedSourceSlot{item: it, err: err}
+					continue
+				}
+				bufPtr := packPrefetchBufPool.Get().(*[]byte)
+				buf := *bufPtr
+				if cap(buf) < sz {
+					buf = make([]byte, sz)
+				} else {
+					buf = buf[:sz]
+				}
+				n, rErr := io.ReadFull(f, buf)
+				_ = f.Close()
+				if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+					*bufPtr = buf[:0]
+					packPrefetchBufPool.Put(bufPtr)
+					task.resCh <- prefetchedSourceSlot{item: it, err: rErr}
+					continue
+				}
+				*bufPtr = buf[:n]
+				it.hdr.UncompressedSize = int64(n)
+				task.resCh <- prefetchedSourceSlot{
+					item:     it,
+					inMemory: true,
+					bufPtr:   bufPtr,
+					data:     buf[:n],
+				}
+			}
+		}()
+	}
+
+	largeBuf := vfs.GetLargeBuf()
+	defer vfs.PutLargeBuf(largeBuf)
+
+	var writtenRaw int64
+	var commitErr error
+
+	for resCh := range ordered {
+		var slot prefetchedSourceSlot
+		select {
+		case <-runCtx.Done():
+			commitErr = runCtx.Err()
+		case slot = <-resCh:
+		}
+		recycle := func() {
+			if slot.bufPtr != nil && cap(*slot.bufPtr) <= prefetchSmallFileMaxBytes {
+				*slot.bufPtr = (*slot.bufPtr)[:0]
+				packPrefetchBufPool.Put(slot.bufPtr)
+			}
+		}
+		if commitErr != nil {
+			recycle()
+			break
+		}
+		if slot.err != nil {
+			recycle()
+			commitErr = slot.err
+			cancel()
+			break
+		}
+
+		ew, cErr := aw.CreateEntry(runCtx, slot.item.hdr)
+		if cErr != nil {
+			recycle()
+			commitErr = cErr
+			cancel()
+			break
+		}
+
+		if slot.inMemory {
+			if len(slot.data) > 0 {
+				n, wErr := ew.Write(slot.data)
+				writtenRaw += int64(n)
+				if tel != nil {
+					tel.Add(int64(n), 0)
+				}
+				if wErr != nil {
+					_ = ew.Close()
+					recycle()
+					commitErr = wErr
+					cancel()
+					break
+				}
+			}
+			recycle()
+		} else if slot.item.hdr.Mode.IsRegular() {
+			sf, oErr := os.Open(slot.item.diskPath)
+			if oErr != nil {
+				_ = ew.Close()
+				commitErr = oErr
+				cancel()
+				break
+			}
+			n, cpErr := io.CopyBuffer(&telemetryWriter{dst: ew, tel: tel}, sf, largeBuf)
+			_ = sf.Close()
+			writtenRaw += n
+			if cpErr != nil {
+				_ = ew.Close()
+				commitErr = cpErr
+				cancel()
+				break
+			}
+		}
+
+		if err := ew.Close(); err != nil {
+			commitErr = err
+			cancel()
+			break
+		}
+		if tel != nil {
+			tel.Add(0, 1)
+		}
+	}
+
+	cancel()
+	wg.Wait()
+	return writtenRaw, commitErr
 }
 
 type telemetryWriter struct {

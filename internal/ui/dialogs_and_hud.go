@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -471,7 +472,11 @@ func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []str
 	}
 	smart := wb.ExtractSmartRoot.Peek()
 	strict := wb.SettingStrictThreats.Peek()
-	conflictFn := wb.buildConflictResolver()
+	fastOverwrite := wb.SettingConflictPolicy.Peek() == "overwrite"
+	var conflictFn security.ConflictResolver
+	if !fastOverwrite {
+		conflictFn = wb.buildConflictResolver()
+	}
 	meta, _, _, ok := wb.Session.ActiveLayerMeta()
 	if !ok {
 		return
@@ -497,12 +502,20 @@ func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []str
 	})
 	wb.StatusText.Set(fmt.Sprintf("Extracting %s -> %s ...", meta.Name, dest))
 
+	var lastUIEmitNs atomic.Int64
 	run := func() {
 		start := time.Now()
 		res, err := wb.Session.ExtractActive(context.Background(), dest, smart, targets, security.RootWriterOptions{
 			StrictThreats: strict,
+			FastOverwrite: fastOverwrite,
 			OnConflict:    conflictFn,
 			OnProgress: func(_, _ int64) {
+				// Strict 40ms (~25 FPS) atomic throttle eliminates 100,000+ cross-thread UI event posts!
+				now := time.Now().UnixNano()
+				prev := lastUIEmitNs.Load()
+				if now-prev < int64(40*time.Millisecond) || !lastUIEmitNs.CompareAndSwap(prev, now) {
+					return
+				}
 				snap := wb.Session.Telemetry().Snapshot()
 				wb.postUI(func() {
 					wb.XferQueue.UpdateProgress(jobID, snap.BytesDone, int64(snap.MBPerSec*1024*1024))
@@ -633,7 +646,30 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 		}
 
 		splitBytes := parseSplitVolumeBytes(wb.SettingDefaultSplit.Peek())
-		res, pErr := engine.ExecutePack(context.Background(), engine.PackJob{
+		packCtx, seq := wb.beginLoadOperation("Packing "+filepath.Base(outPath), "Compressing across all CPU cores...")
+		stopTicker := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(45 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopTicker:
+					return
+				case <-ticker.C:
+					snap := wb.Session.Telemetry().Snapshot()
+					wb.updateLoadProgress(seq, engine.LoadProgress{
+						ArchiveName:  filepath.Base(outPath),
+						Stage:        fmt.Sprintf("Compressing at %.1f MB/s...", snap.MBPerSec),
+						Percent:      float32(snap.ProgressRatio * 96.0),
+						BytesRead:    snap.BytesDone,
+						BytesTotal:   snap.BytesTotal,
+						EntriesFound: int(snap.FilesDone),
+					})
+				}
+			}
+		}()
+
+		res, pErr := engine.ExecutePack(packCtx, engine.PackJob{
 			OutputPath: outPath,
 			FormatID:   formatID,
 			Inputs:     inputs,
@@ -646,6 +682,8 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			},
 			Telemetry: wb.Session.Telemetry(),
 		})
+		close(stopTicker)
+		_ = wb.finishLoadOperation(seq)
 
 		wb.postUI(func() {
 			if pErr != nil {

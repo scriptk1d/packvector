@@ -6,18 +6,28 @@ package engine
 import (
 	"cmp"
 	"context"
+	"io"
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 const (
-	largeEntryThreshold = 4 << 20
-	smallBatchSize      = 64
+	largeEntryThreshold     = 4 << 20
+	smallBatchSize          = 64
+	sequentialAsyncMaxBytes = 1 << 20
 )
+
+var asyncPayloadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64<<10)
+		return &b
+	},
+}
 
 // ExtractJob configures an extraction operation submitted to ExecuteExtract.
 type ExtractJob struct {
@@ -95,7 +105,7 @@ func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (E
 	case vfs.TopologySolidStream:
 		execErr = dispatchSolidStreams(runCtx, cancel, r, selected, writer, workers)
 	default:
-		execErr = dispatchSequential(runCtx, r, selected, writer)
+		execErr = dispatchSequentialPipelined(runCtx, cancel, r, selected, writer, workers)
 	}
 
 	if execErr != nil {
@@ -158,13 +168,8 @@ func dispatchRandomAccess(
 		return nil
 	}
 
-	workCh := make(chan []*vfs.Entry, min(len(workUnits), workers*2))
-	for _, u := range workUnits {
-		workCh <- u
-	}
-	close(workCh)
-
 	var (
+		nextUnit atomic.Int64
 		wg       sync.WaitGroup
 		errOnce  sync.Once
 		firstErr error
@@ -181,11 +186,18 @@ func dispatchRandomAccess(
 	for range workerCount {
 		go func() {
 			defer wg.Done()
-			for batch := range workCh {
+			for {
 				if ctx.Err() != nil {
 					return
 				}
-				for _, entry := range batch {
+				idx := int(nextUnit.Add(1) - 1)
+				if idx >= len(workUnits) {
+					return
+				}
+				for _, entry := range workUnits[idx] {
+					if ctx.Err() != nil {
+						return
+					}
 					rc, err := r.OpenEntry(ctx, entry.ID)
 					if err != nil {
 						recordErr(err)
@@ -249,27 +261,26 @@ func dispatchSolidStreams(
 		return r.ExtractBatch(ctx, streamGroups[0], sink)
 	}
 
-	groupCh := make(chan []vfs.EntryID, len(streamGroups))
-	for _, g := range streamGroups {
-		groupCh <- g
-	}
-	close(groupCh)
-
 	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
+		nextGroup atomic.Int64
+		wg        sync.WaitGroup
+		errOnce   sync.Once
+		firstErr  error
 	)
 	workerCount := min(workers, len(streamGroups))
 	wg.Add(workerCount)
 	for range workerCount {
 		go func() {
 			defer wg.Done()
-			for ids := range groupCh {
+			for {
 				if ctx.Err() != nil {
 					return
 				}
-				if err := r.ExtractBatch(ctx, ids, sink); err != nil {
+				idx := int(nextGroup.Add(1) - 1)
+				if idx >= len(streamGroups) {
+					return
+				}
+				if err := r.ExtractBatch(ctx, streamGroups[idx], sink); err != nil {
 					errOnce.Do(func() {
 						firstErr = err
 						cancel(err)
@@ -283,7 +294,22 @@ func dispatchSolidStreams(
 	return firstErr
 }
 
-func dispatchSequential(ctx context.Context, r vfs.ArchiveReader, entries []*vfs.Entry, sink vfs.EntrySink) error {
+type asyncDiskItem struct {
+	entry  vfs.Entry
+	bufPtr *[]byte
+	data   []byte
+}
+
+// dispatchSequentialPipelined overlaps sequential stream decompression (.tar.zst, .tar.gz, .tar.xz, .rar)
+// with a multi-core disk-writer worker pool so filesystem open/write/close/utimensat syscalls run in parallel!
+func dispatchSequentialPipelined(
+	ctx context.Context,
+	cancel context.CancelCauseFunc,
+	r vfs.ArchiveReader,
+	entries []*vfs.Entry,
+	writer *security.RootWriter,
+	workers int,
+) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -292,7 +318,116 @@ func dispatchSequential(ctx context.Context, r vfs.ArchiveReader, entries []*vfs
 		ids[i] = e.ID
 	}
 	slices.Sort(ids)
-	return r.ExtractBatch(ctx, ids, sink)
+
+	if workers <= 1 {
+		return r.ExtractBatch(ctx, ids, writer)
+	}
+
+	pipe := &pipelinedDiskSink{
+		ctx:    ctx,
+		cancel: cancel,
+		writer: writer,
+		ch:     make(chan asyncDiskItem, workers*8),
+	}
+	pipe.startWorkers(workers)
+
+	batchErr := r.ExtractBatch(ctx, ids, pipe)
+	close(pipe.ch)
+	pipe.wg.Wait()
+
+	if pipe.firstErr != nil {
+		return pipe.firstErr
+	}
+	return batchErr
+}
+
+type pipelinedDiskSink struct {
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	writer   *security.RootWriter
+	ch       chan asyncDiskItem
+	wg       sync.WaitGroup
+	errOnce  sync.Once
+	firstErr error
+}
+
+func (p *pipelinedDiskSink) ThreadSafe() bool { return false }
+
+func (p *pipelinedDiskSink) recordErr(err error) {
+	p.errOnce.Do(func() {
+		p.firstErr = err
+		p.cancel(err)
+	})
+}
+
+func (p *pipelinedDiskSink) startWorkers(workers int) {
+	p.wg.Add(workers)
+	for range workers {
+		go func() {
+			defer p.wg.Done()
+			for item := range p.ch {
+				if p.ctx.Err() == nil {
+					if err := p.writer.ConsumeBufferedEntry(p.ctx, &item.entry, item.data); err != nil {
+						p.recordErr(err)
+					}
+				}
+				if item.bufPtr != nil {
+					if cap(*item.bufPtr) <= sequentialAsyncMaxBytes {
+						*item.bufPtr = (*item.bufPtr)[:0]
+						asyncPayloadBufPool.Put(item.bufPtr)
+					}
+				}
+			}
+		}()
+	}
+}
+
+func (p *pipelinedDiskSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Directories, symlinks, hardlinks, and large files (> 1 MiB) bypass the small-file memory queue.
+	if !entry.Mode.IsRegular() || r == nil || entry.UncompressedSize < 0 || entry.UncompressedSize > sequentialAsyncMaxBytes {
+		return p.writer.ConsumeEntry(ctx, entry, r)
+	}
+
+	sz := int(entry.UncompressedSize)
+	if sz == 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case p.ch <- asyncDiskItem{entry: *entry}:
+			return nil
+		}
+	}
+
+	bufPtr := asyncPayloadBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < sz {
+		buf = make([]byte, sz)
+	} else {
+		buf = buf[:sz]
+	}
+	n, err := io.ReadFull(r, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		*bufPtr = buf[:0]
+		asyncPayloadBufPool.Put(bufPtr)
+		return err
+	}
+	*bufPtr = buf[:n]
+
+	select {
+	case <-ctx.Done():
+		*bufPtr = buf[:0]
+		asyncPayloadBufPool.Put(bufPtr)
+		return ctx.Err()
+	case p.ch <- asyncDiskItem{
+		entry:  *entry,
+		bufPtr: bufPtr,
+		data:   buf[:n],
+	}:
+		return nil
+	}
 }
 
 func resolveTargetEntries(all []vfs.Entry, targets []vfs.EntryID) []*vfs.Entry {

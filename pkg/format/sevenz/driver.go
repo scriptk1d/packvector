@@ -298,18 +298,8 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			targets[i] = vfs.EntryID(i)
 		}
 	}
-	// Create a dedicated sevenzip.Reader per solid stream batch so concurrent StreamID goroutines
-	// never contend on internal stream state.
+	// Reuse r.sz directly since sevenzip.Reader maintains per-folder thread-safe solid stream pools.
 	batchReader := r.sz
-	if r.activePwd != "" {
-		if dup, err := sevenzip.NewReaderWithPassword(r.src, r.size, r.activePwd); err == nil {
-			batchReader = dup
-		}
-	} else {
-		if dup, err := sevenzip.NewReader(r.src, r.size); err == nil {
-			batchReader = dup
-		}
-	}
 
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {

@@ -470,7 +470,7 @@ func (s *Session) ConvertOrEncryptActive(
 		if err != nil {
 			return PackResult{}, err
 		}
-		rawOut = f
+		rawOut = newBufferedFileWriteCloser(f, 1<<20)
 		outputList = []string{job.OutputPath}
 	}
 
@@ -499,6 +499,52 @@ func (s *Session) ConvertOrEncryptActive(
 		tel:        s.telemetry,
 		onProg:     onProg,
 	}
+	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && wOpts.Encryption == vfs.EncryptNone && reader.Caps().Topology == vfs.TopologyRandomAccess {
+		batchCh := make(chan vfs.BatchItem, min(len(entries), 128))
+		go func() {
+			defer close(batchCh)
+			for i := range entries {
+				eCopy := entries[i]
+				hdr := hdrByID[eCopy.ID]
+				var openFn func(context.Context) (io.ReadCloser, error)
+				if eCopy.Mode.IsRegular() {
+					openFn = func(c context.Context) (io.ReadCloser, error) {
+						return reader.OpenEntry(c, eCopy.ID)
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case batchCh <- vfs.BatchItem{Header: hdr, Open: openFn}:
+				}
+			}
+		}()
+		var writtenRaw atomic.Int64
+		if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
+			writtenRaw.Add(rawDelta)
+			sink.addProgress(rawDelta, 1, "Compressing across CPU cores...")
+		}); err != nil {
+			_ = aw.Close()
+			_ = rawOut.Close()
+			return PackResult{}, err
+		}
+		if err := aw.Close(); err != nil {
+			_ = rawOut.Close()
+			return PackResult{}, err
+		}
+		if err := rawOut.Close(); err != nil {
+			return PackResult{}, err
+		}
+		if splitW != nil {
+			outputList = splitW.CreatedVolumes()
+		}
+		return PackResult{
+			OutputFiles:  outputList,
+			EntriesCount: len(entries),
+			RawBytes:     writtenRaw.Load(),
+		}, nil
+	}
+
 	if err := reader.ExtractBatch(ctx, allIDs, sink); err != nil {
 		_ = aw.Close()
 		_ = rawOut.Close()
@@ -903,22 +949,24 @@ func (s *Session) TestActiveIntegrity(
 			}
 			return cmp.Compare(a.ID, b.ID)
 		})
-		ch := make(chan *vfs.Entry, min(len(ordered), workers*4))
-		for _, e := range ordered {
-			ch <- e
-		}
-		close(ch)
-
-		var wg sync.WaitGroup
+		var (
+			nextIdx atomic.Int64
+			wg      sync.WaitGroup
+		)
 		wCount := min(workers, len(ordered))
 		wg.Add(wCount)
 		for range wCount {
 			go func() {
 				defer wg.Done()
-				for e := range ch {
+				for {
 					if ctx.Err() != nil {
 						return
 					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(ordered) {
+						return
+					}
+					e := ordered[idx]
 					rc, err := reader.OpenEntry(ctx, e.ID)
 					if err != nil {
 						sink.recordFailure(fmt.Sprintf("%s (open error: %v)", e.Path, err))

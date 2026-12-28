@@ -359,12 +359,7 @@ func auditRandomAccessParallel(
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	ch := make(chan *vfs.Entry, min(len(ordered), workers*4))
-	for _, e := range ordered {
-		ch <- e
-	}
-	close(ch)
-
+	var nextIdx atomic.Int64
 	workerCount := min(workers, len(ordered))
 	var (
 		wg       sync.WaitGroup
@@ -375,10 +370,15 @@ func auditRandomAccessParallel(
 	for range workerCount {
 		go func() {
 			defer wg.Done()
-			for e := range ch {
+			for {
 				if runCtx.Err() != nil {
 					return
 				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(ordered) {
+					return
+				}
+				e := ordered[idx]
 				rc, err := r.OpenEntry(runCtx, e.ID)
 				if err != nil {
 					errOnce.Do(func() {
