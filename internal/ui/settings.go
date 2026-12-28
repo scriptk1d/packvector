@@ -24,6 +24,7 @@ import (
 	"github.com/scriptk1d/packvector/internal/i18n"
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/simd"
+	"github.com/scriptk1d/packvector/pkg/updater"
 )
 
 // UserSettings represents persistent user preferences stored as JSON in os.UserConfigDir()/packvector/settings.json.
@@ -48,6 +49,7 @@ type UserSettings struct {
 	AutoScanYAML   bool   `json:"auto_scan_yaml"`
 	StrictThreats  bool   `json:"strict_threats"`
 	DeepAuditLimit int    `json:"deep_audit_limit"`
+	UpdateChannel  string `json:"update_channel"`
 }
 
 // DefaultUserSettings returns clean out-of-the-box defaults for PackVector.
@@ -70,6 +72,7 @@ func DefaultUserSettings() UserSettings {
 		AutoScanYAML:   true,
 		StrictThreats:  false,
 		DeepAuditLimit: 2000,
+		UpdateChannel:  string(updater.ChannelStable),
 	}
 }
 
@@ -120,6 +123,7 @@ func LoadSettingsFromFile(filePath string) UserSettings {
 	if cfg.DefaultCharset == "" {
 		cfg.DefaultCharset = charset.EncodingAuto
 	}
+	cfg.UpdateChannel = string(updater.NormalizeChannel(cfg.UpdateChannel))
 	return cfg
 }
 
@@ -168,6 +172,7 @@ func (wb *Workbench) SnapshotUserSettings() UserSettings {
 		AutoScanYAML:   wb.SettingAutoScanYAML.Peek(),
 		StrictThreats:  wb.SettingStrictThreats.Peek(),
 		DeepAuditLimit: max(auditLim, 0),
+		UpdateChannel:  string(wb.EffectiveUpdateChannel()),
 	}
 }
 
@@ -208,6 +213,9 @@ func (wb *Workbench) ApplyLoadedSettings(cfg UserSettings) {
 	wb.SettingAutoScanYAML.Set(cfg.AutoScanYAML)
 	wb.SettingStrictThreats.Set(cfg.StrictThreats)
 	wb.SettingDeepAuditLimit.Set(strconv.Itoa(max(cfg.DeepAuditLimit, 0)))
+	if wb.SettingUpdateChannel != nil {
+		wb.SettingUpdateChannel.Set(string(updater.NormalizeChannel(cfg.UpdateChannel)))
+	}
 
 	wb.syncEngineFromSettings()
 }
@@ -633,6 +641,42 @@ func (wb *Workbench) renderSettingsView() {
 										})
 									}
 								})
+							})
+						},
+						s.Width(s.Fill),
+					)
+
+					// 6. Software Updates & About
+					renderSquareSectionCard(
+						wb.tPeek("settings.sec6.title"),
+						wb.tPeek("settings.sec6.desc"),
+						icons.Shield,
+						func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+								renderSquareToolbarButton(wb.tPeek("upd.btn_check"), updater.DefaultReleasesURL, icons.Refresh, true, func() {
+									wb.CheckForUpdatesAsync(true)
+								})
+								renderSquareToolbarButton(wb.tPeek("menu.help.about"), wb.tPeek("about.dialog_title"), icons.Shield, false, func() {
+									wb.OpenAboutModal(false)
+								})
+							})
+						},
+						func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+								renderSettingControlRow(
+									wb.tPeek("settings.sec6.channel_title"),
+									wb.tPeek("settings.sec6.channel_desc"),
+									func() {
+										renderSquareSegmented([]input.SegmentOption{
+											{Key: string(updater.ChannelStable), Label: wb.tPeek("upd.channel_stable")},
+											{Key: string(updater.ChannelPrerelease), Label: wb.tPeek("upd.channel_prerelease")},
+										}, wb.SettingUpdateChannel, func(v string) {
+											wb.SetUpdateChannel(updater.NormalizeChannel(v), false)
+										})
+									},
+								)
+								ui.Text(wb.tPeek("settings.sec6.version_line", updater.AppVersion, updater.AppGitHubRepoSlug)).
+									Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 							})
 						},
 						s.Width(s.Fill),

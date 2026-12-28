@@ -33,6 +33,7 @@ import (
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/i18n"
 	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/updater"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -283,7 +284,7 @@ func (wb *Workbench) RenderRootView() {
 				window.RenderTitleBar(window.TitleBarConfig{
 					BrandIcon:     svgPackVectorTitleGlyph,
 					BrandTitle:    "packvector",
-					VersionBadge:  "v0.5.1",
+					VersionBadge:  "v" + updater.AppVersion,
 					EnableOSDrag:  true,
 					ShowWinChrome: runtime.GOOS != "darwin",
 					Menus: []window.MenuSpec{
@@ -413,6 +414,18 @@ func (wb *Workbench) RenderRootView() {
 								})
 							}
 						}},
+						{Label: wb.tPeek("menu.help"), Populate: func(m *ui.Menu) {
+							m.Item(wb.tPeek("menu.help.check_updates")).OnClick(func() {
+								wb.CheckForUpdatesAsync(true)
+							})
+							m.Item(wb.tPeek("menu.help.about")).OnClick(func() {
+								wb.OpenAboutModal(false)
+							})
+							m.Separator()
+							m.Item(wb.tPeek("menu.help.github")).OnClick(func() {
+								wb.OpenExternalURL(updater.AppGitHubRepoURL)
+							})
+						}},
 					},
 					Controls: window.WindowControlsConfig{
 						Window:    wb.MainWin,
@@ -506,6 +519,18 @@ func (wb *Workbench) handleEscapeKey() bool {
 	if wb.BenchModal.Peek() {
 		if !wb.BenchRunning.Peek() {
 			wb.BenchModal.Set(false)
+		}
+		return true
+	}
+	if wb.Updater.RestartModalOpen.Peek() {
+		if !wb.Updater.Applying.Peek() {
+			wb.Updater.RestartModalOpen.Set(false)
+		}
+		return true
+	}
+	if wb.AboutModal.Peek() {
+		if !wb.Updater.Downloading.Peek() && !wb.Updater.Applying.Peek() {
+			wb.AboutModal.Set(false)
 		}
 		return true
 	}

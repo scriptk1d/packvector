@@ -23,10 +23,13 @@ import (
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/security"
 	pvui "github.com/scriptk1d/packvector/internal/ui"
+	"github.com/scriptk1d/packvector/pkg/updater"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 func main() {
+	updater.CleanupStaleUpdateArtifacts()
+
 	if len(os.Args) > 1 && (cli.IsSubcommand(os.Args[1]) || os.Args[1] == "-h" || os.Args[1] == "--help") {
 		attachParentConsoleForCLI()
 		if os.Args[1] == "-h" || os.Args[1] == "--help" {

@@ -315,6 +315,10 @@ type Workbench struct {
 	BenchRunning *ui.Signal[bool]
 	BenchRows    *ui.Signal[[]BenchRow]
 
+	// About & Online Updater modal signals
+	AboutModal *ui.Signal[bool]
+	Updater    *UpdaterUIState
+
 	// Storage view sub-tab & Duplicate File Analyzer signals
 	StorageSubTab *ui.Signal[string]
 	DedupRunning  *ui.Signal[bool]
@@ -354,6 +358,7 @@ type Workbench struct {
 	SettingAutoScanYAML   *ui.Signal[bool]
 	SettingStrictThreats  *ui.Signal[bool]
 	SettingDeepAuditLimit *ui.Signal[string]
+	SettingUpdateChannel  *ui.Signal[string]
 
 	// Status bar & telemetry signals
 	DrawerOpen   *ui.Signal[bool]
@@ -601,6 +606,9 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		BenchRunning: ui.NewSignal(false),
 		BenchRows:    ui.NewSignalFunc([]BenchRow(nil), nil),
 
+		AboutModal: ui.NewSignal(false),
+		Updater:    newUpdaterUIState(),
+
 		StorageSubTab: ui.NewSignal("largest"),
 		DedupRunning:  ui.NewSignal(false),
 		DedupEpoch:    ui.NewSignal[uint64](0),
@@ -632,6 +640,7 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		SettingAutoScanYAML:   ui.NewSignal(defCfg.AutoScanYAML),
 		SettingStrictThreats:  ui.NewSignal(defCfg.StrictThreats),
 		SettingDeepAuditLimit: ui.NewSignal(strconv.Itoa(defCfg.DeepAuditLimit)),
+		SettingUpdateChannel:  ui.NewSignal(defCfg.UpdateChannel),
 
 		DrawerOpen:   ui.NewSignal(false),
 		StatusText:   ui.NewSignal(i18n.T(defCfg.Language, "status.ready")),
@@ -676,6 +685,8 @@ func (wb *Workbench) AnyModalOpen() bool {
 		wb.DiffModal.Peek() ||
 		wb.RecoveryModal.Peek() ||
 		wb.BenchModal.Peek() ||
+		wb.AboutModal.Peek() ||
+		wb.Updater.RestartModalOpen.Peek() ||
 		wb.LoadingActive.Peek()
 }
 

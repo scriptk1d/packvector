@@ -6,7 +6,13 @@ package ui_test
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +25,7 @@ import (
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/i18n"
 	pvui "github.com/scriptk1d/packvector/internal/ui"
+	"github.com/scriptk1d/packvector/pkg/updater"
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/brotli"
 	_ "github.com/scriptk1d/packvector/pkg/codec/bzip2"
@@ -1299,5 +1306,106 @@ func TestGlobalShortcutsMouseBackForwardSaveUndoRedoSelectAllZoom(t *testing.T) 
 
 	if bad := tester.OwnedWrites(); len(bad) > 0 {
 		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
+
+func TestAboutModalAndOnlineUpdaterFlow(t *testing.T) {
+	var tgzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tgzBuf)
+	tw := tar.NewWriter(gzw)
+	binPayload := []byte("MOCK_PACKVECTOR_V9_9_9")
+	_ = tw.WriteHeader(&tar.Header{Name: "packvector", Mode: 0o755, Size: int64(len(binPayload))})
+	_, _ = tw.Write(binPayload)
+	_ = tw.Close()
+	_ = gzw.Close()
+	tgzBytes := tgzBuf.Bytes()
+	sum := sha256.Sum256(tgzBytes)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":     "v9.9.9",
+					"name":         "PackVector v9.9.9",
+					"html_url":     "https://github.com/scriptk1d/packvector/releases/tag/v9.9.9",
+					"published_at": "2026-12-29T00:00:00Z",
+					"body":         "## Highlights\n- **About & Auto-Update**: Verified SHA-256 in-app updates.\n",
+					"assets": []map[string]any{
+						{"name": "packvector-v9.9.9-linux-amd64.tar.gz", "browser_download_url": srv.URL + "/pkg.tar.gz", "size": len(tgzBytes)},
+						{"name": "SHA256SUMS.txt", "browser_download_url": srv.URL + "/sums.txt", "size": 120},
+					},
+				},
+			})
+		case "/pkg.tar.gz":
+			_, _ = w.Write(tgzBytes)
+		case "/sums.txt":
+			_, _ = w.Write([]byte(fmt.Sprintf("%s  packvector-v9.9.9-linux-amd64.tar.gz\n", hex.EncodeToString(sum[:]))))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	wb.Updater.CheckConfigOverride = &updater.Config{
+		APIReleasesURL: srv.URL + "/releases",
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		Client:         srv.Client(),
+	}
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	wb.OpenAboutModal(true)
+	tester.Frame()
+	tester.Frame()
+
+	wantHeadline := fmt.Sprintf("New version v9.9.9 available (current v%s) · 2026-12-29", updater.AppVersion)
+	for _, want := range []string{"About PackVector", "scriptk1d", "github.com/scriptk1d/packvector", wantHeadline, "About & Auto-Update"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("About modal missing expected text %q", want)
+		}
+	}
+
+	wb.StartUpdateDownload()
+	tester.Frame()
+	tester.Frame()
+
+	if !wb.Updater.RestartModalOpen.Peek() {
+		t.Fatalf("expected Restart & Install confirmation modal to open after verified download")
+	}
+	if dl := wb.Updater.Downloaded.Peek(); dl == nil || !dl.SHA256Verified {
+		t.Fatalf("expected SHA256Verified download, got %+v", dl)
+	}
+	if _, ok := tester.Find("Install Update & Restart PackVector"); !ok {
+		t.Errorf("expected Restart confirmation modal title")
+	}
+
+	applied := false
+	relaunched := false
+	wb.Updater.ApplyUpdateOverride = func(dl updater.DownloadedUpdate) (updater.ApplyResult, error) {
+		applied = true
+		return updater.ApplyResult{RelaunchBin: "/tmp/packvector-new"}, nil
+	}
+	wb.Updater.RelaunchOverride = func(binPath string, args []string) error {
+		relaunched = binPath == "/tmp/packvector-new"
+		return nil
+	}
+	wb.ConfirmApplyAndRestartUpdate()
+	tester.Frame()
+
+	if !applied || !relaunched {
+		t.Fatalf("expected apply=%v relaunch=%v both true", applied, relaunched)
+	}
+	if wb.AboutModal.Peek() || wb.Updater.RestartModalOpen.Peek() {
+		t.Fatalf("expected About and Restart modals to close after apply")
 	}
 }

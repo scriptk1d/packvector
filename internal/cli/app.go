@@ -20,13 +20,14 @@ import (
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/recovery"
 	"github.com/scriptk1d/packvector/pkg/simd"
+	"github.com/scriptk1d/packvector/pkg/updater"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "dedup", "checksum", "protect", "repair", "simd", "bench", "integrate", "desktop-entry", "help":
+	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "dedup", "checksum", "protect", "repair", "simd", "bench", "update", "version", "integrate", "desktop-entry", "help":
 		return true
 	default:
 		return false
@@ -73,6 +74,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runSIMD(args[1:], stdout, stderr)
 	case "bench":
 		return runBench(ctx, args[1:], stdout, stderr)
+	case "update":
+		return runUpdate(ctx, args[1:], stdout, stderr)
+	case "version":
+		fmt.Fprintf(stdout, "%s v%s (%s)\n", updater.AppName, updater.AppVersion, simd.Capabilities().Summary())
+		return 0
 	case "integrate":
 		return runIntegrate(args[1:], stdout, stderr)
 	case "desktop-entry":
@@ -111,6 +117,8 @@ Usage:
   packvector repair [-rec file] [-o out] <file> Verify & repair damaged archive via SIMD Reed-Solomon
   packvector simd [-bench] [-json]              Show active Go simd/archsimd capabilities & optional throughput test
   packvector bench [-mb 16] [-json]             Run built-in multi-core archive, Reed-Solomon & SIMD benchmark
+  packvector update [-channel stable|beta] [-apply] [-json]  Check or apply verified GitHub Release update
+  packvector version                            Display PackVector version and active SIMD capabilities
   packvector integrate [status|install|uninstall]  Install or remove OS file-manager right-click menus
   packvector desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
 }
@@ -902,4 +910,59 @@ func runSIMD(args []string, stdout, stderr io.Writer) int {
 		return writeJSON(stdout, caps)
 	}
 	return 0
+}
+
+func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ch := fs.String("channel", "stable", "update channel: stable or prerelease")
+	apply := fs.Bool("apply", false, "download, verify SHA-256, and replace current binary")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(stderr, "usage: packvector update [-channel stable|prerelease] [-apply] [-json]")
+		return 2
+	}
+
+	res := updater.CheckLatestWithConfig(ctx, updater.AppVersion, updater.Config{
+		Channel: updater.NormalizeChannel(*ch),
+	})
+	if *asJSON && !*apply {
+		return writeJSON(stdout, res)
+	}
+	switch res.Status {
+	case updater.StatusUpToDate:
+		fmt.Fprintf(stdout, "PackVector v%s is up to date (channel=%s).\n", res.CurrentVersion, res.Channel)
+		return 0
+	case updater.StatusNoReleaseYet:
+		fmt.Fprintf(stdout, "No published release found yet on %s.\n", res.HTMLURL)
+		return 0
+	case updater.StatusError:
+		fmt.Fprintf(stderr, "packvector update: %s\n", res.ErrorMessage)
+		return 1
+	case updater.StatusUpdateAvailable:
+		fmt.Fprintf(stdout, "Update available: v%s -> v%s (%s)\n", res.CurrentVersion, res.LatestVersion, res.HTMLURL)
+		if !*apply {
+			if res.AssetName != "" {
+				fmt.Fprintf(stdout, "Matched asset: %s (%d bytes)\nRun `packvector update -apply` to download, verify SHA-256, and install.\n", res.AssetName, res.AssetSize)
+			}
+			return 0
+		}
+		dl, err := updater.DownloadAndVerifyAsset(ctx, nil, res.LatestVersion, res.AssetName, res.DownloadURL, res.AssetSize, res.ChecksumsURL, nil)
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector update download failed: %v\n", err)
+			return 1
+		}
+		ar, err := updater.ApplyUpdate(dl, "")
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector update apply failed: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return writeJSON(stdout, ar)
+		}
+		fmt.Fprintf(stdout, "%s (SHA-256 verified: %s)\n", ar.Summary, dl.SHA256Hex[:16])
+		return 0
+	default:
+		return 1
+	}
 }
