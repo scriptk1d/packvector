@@ -663,6 +663,11 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 	if err := tmpOut.Close(); err != nil {
 		return RepairReport{}, err
 	}
+	// Close open source handles before atomic rename so Windows allows in-place replacement.
+	if arcFile != nil {
+		_ = arcFile.Close()
+	}
+	_ = recFile.Close()
 	if err := os.Rename(tmpPath, outputPath); err != nil {
 		return RepairReport{}, err
 	}

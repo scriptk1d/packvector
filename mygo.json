@@ -1,0 +1,39 @@
+{
+  "name": "PackVector",
+  "slug": "packvector",
+  "identifier": "io.github.scriptk1d.packvector",
+  "version": "0.5.3",
+  "publisher": "scriptk1d",
+  "copyright": "Copyright (c) 2026 scriptk1d. All rights reserved.",
+  "license": "MIT AND LicenseRef-MITNC-1.0",
+  "main": "./cmd/packvector",
+  "out": "dist",
+  "icon": "assets/icon.png",
+  "linux": {
+    "maintainer": "scriptk1d <https://github.com/scriptk1d>",
+    "comment": "Pure-Go Zero-Wrapper Cross-Platform GPU & CLI Archive Manager",
+    "categories": [
+      "Utility",
+      "Archiving",
+      "Compression",
+      "FileTools"
+    ],
+    "webview": false,
+    "command": "packvector",
+    "formats": [
+      "deb",
+      "rpm",
+      "pkgbuild"
+    ]
+  },
+  "windows": {
+    "displayName": "PackVector",
+    "installDirName": "PackVector",
+    "icon": "assets/icon.ico"
+  },
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "dmgTitle": "PackVector",
+    "icon": "assets/icon.icns"
+  }
+}
