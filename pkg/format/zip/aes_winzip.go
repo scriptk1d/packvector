@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/subtle"
@@ -148,14 +149,22 @@ func AppendWinZipExtra(extra []byte, info WinZipExtra) []byte {
 	return append(out, block[:]...)
 }
 
-// deriveWinZipKeys computes RFC 8018 PBKDF2-HMAC-SHA1 (1000 rounds) directly over crypto/hmac
-// so legacy WinZip archives remain readable even under strict FIPS-140 runtime flags.
+// deriveWinZipKeys computes RFC 8018 PBKDF2-HMAC-SHA1 (1000 rounds) using Go's optimized
+// crypto/pbkdf2.Key (with an automatic HMAC-SHA1 fallback if FIPS-140 restricts SHA-1 PBKDF2).
 func deriveWinZipKeys(password, salt []byte, strength AESStrength) (aesKey, hmacKey []byte, pwv [2]byte, err error) {
 	keyLen, err := strength.KeyLen()
 	if err != nil {
 		return nil, nil, pwv, err
 	}
 	totalLen := 2*keyLen + pwvLen
+
+	if derived, kErr := pbkdf2.Key(sha1.New, string(password), salt, pbkdf2IterCount, totalLen); kErr == nil && len(derived) == totalLen {
+		aesKey = bytes.Clone(derived[:keyLen])
+		hmacKey = bytes.Clone(derived[keyLen : 2*keyLen])
+		copy(pwv[:], derived[2*keyLen:2*keyLen+pwvLen])
+		clear(derived)
+		return aesKey, hmacKey, pwv, nil
+	}
 
 	prf := hmac.New(sha1.New, password)
 	hashLen := prf.Size()

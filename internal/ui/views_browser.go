@@ -338,6 +338,9 @@ func (wb *Workbench) RenderRootView() {
 							m.Item(wb.tPeek("menu.tools.storage")).OnClick(func() {
 								wb.ApplyWorkspacePreset(ViewStructure)
 							})
+							m.Item(wb.tPeek("menu.tools.benchmark")).OnClick(func() {
+								wb.OpenBenchModal()
+							})
 							m.Separator()
 							m.Item(wb.tPeek("menu.test_integrity")).Disabled(!hasArc).OnClick(func() {
 								wb.TriggerTestIntegrity(nil)
@@ -497,6 +500,12 @@ func (wb *Workbench) handleEscapeKey() bool {
 	if wb.RecoveryModal.Peek() {
 		if !wb.RecoveryBusy.Peek() {
 			wb.RecoveryModal.Set(false)
+		}
+		return true
+	}
+	if wb.BenchModal.Peek() {
+		if !wb.BenchRunning.Peek() {
+			wb.BenchModal.Set(false)
 		}
 		return true
 	}
@@ -2694,6 +2703,12 @@ func (wb *Workbench) mountCommandPalette() {
 				Keywords: "diff compare version changes unified ctrl+d",
 				Shortcut: command.Shortcut{Mods: ui.Ctrl, Key: ui.KeyD},
 				OnSelect: func() { wb.TriggerCompareWithArchive() },
+			},
+			{
+				ID:       "tools.benchmark_simd",
+				Title:    "Tools: Built-in Multi-Core & SIMD Benchmark...",
+				Keywords: "benchmark speed throughput simd avx2 neon cpu",
+				OnSelect: func() { wb.OpenBenchModal() },
 			},
 			{
 				ID:       "archive.recovery_record",

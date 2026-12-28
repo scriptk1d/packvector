@@ -12,6 +12,7 @@ import (
 	"github.com/scriptk1d/packvector/pkg/format/ar"
 	"github.com/scriptk1d/packvector/pkg/format/cab"
 	"github.com/scriptk1d/packvector/pkg/format/cpio"
+	"github.com/scriptk1d/packvector/pkg/format/fat"
 	"github.com/scriptk1d/packvector/pkg/format/iso"
 	"github.com/scriptk1d/packvector/pkg/format/squashfs"
 	"github.com/scriptk1d/packvector/pkg/format/tar"
@@ -62,3 +63,4 @@ func FuzzCPIOOpen(f *testing.F)     { fuzzDriver(f, cpio.Driver{}, "fuzz.cpio", 
 func FuzzArOpen(f *testing.F)       { fuzzDriver(f, ar.Driver{}, "fuzz.a", false) }
 func FuzzCABOpen(f *testing.F)      { fuzzDriver(f, cab.Driver{}, "fuzz.cab", false) }
 func FuzzXAROpen(f *testing.F)      { fuzzDriver(f, xar.Driver{}, "fuzz.xar", false) }
+func FuzzFATOpen(f *testing.F)      { fuzzDriver(f, fat.Driver{}, "fuzz.img", false) }

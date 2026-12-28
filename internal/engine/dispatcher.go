@@ -217,14 +217,17 @@ func dispatchRandomAccess(
 		return cmp.Compare(a.ID, b.ID)
 	})
 
+	// Scale batch size dynamically so archives with dozens or hundreds of files saturate all CPU cores,
+	// and always dispatch encrypted entries individually since each entry performs PBKDF2/AES decryption.
+	dynamicBatch := min(smallBatchSize, max(1, len(regular)/(workers*4)))
 	var workUnits [][]*vfs.Entry
 	var smallBuf []*vfs.Entry
 	for _, e := range regular {
-		if e.UncompressedSize >= largeEntryThreshold || e.UncompressedSize < 0 {
+		if e.UncompressedSize >= largeEntryThreshold || e.UncompressedSize < 0 || e.Flags&vfs.EntryFlagEncrypted != 0 {
 			workUnits = append(workUnits, []*vfs.Entry{e})
 		} else {
 			smallBuf = append(smallBuf, e)
-			if len(smallBuf) == smallBatchSize {
+			if len(smallBuf) == dynamicBatch {
 				workUnits = append(workUnits, smallBuf)
 				smallBuf = nil
 			}

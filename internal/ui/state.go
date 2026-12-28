@@ -310,6 +310,11 @@ type Workbench struct {
 	RecoverySummary    *ui.Signal[string]
 	RecoveryCanRepair  *ui.Signal[bool]
 
+	// Built-in Benchmark & SIMD Diagnostics modal signals
+	BenchModal   *ui.Signal[bool]
+	BenchRunning *ui.Signal[bool]
+	BenchRows    *ui.Signal[[]BenchRow]
+
 	// Zero-path-input Pack workflow signals
 	PackModal      *ui.Signal[bool]
 	PackSources    *ui.Signal[[]PackSourceItem]
@@ -368,7 +373,7 @@ var archiveDialogFilters = []mygo.FileFilter{
 			"zip", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz", "bz2", "tbz2",
 			"lz4", "br", "s2", "sz", "7z", "rar", "deb", "udeb", "ipk", "rpm",
 			"cpio", "ar", "a", "jar", "whl", "apk", "ipa", "xpi", "nupkg",
-			"iso", "squashfs", "sqfs", "sfs", "cab", "xar", "pkg",
+			"iso", "squashfs", "sqfs", "sfs", "cab", "xar", "pkg", "img", "fat", "vfat", "ima", "z",
 			"001", "z01", "exe", "sfx",
 		},
 	},
@@ -586,6 +591,10 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		RecoverySummary:    ui.NewSignal(""),
 		RecoveryCanRepair:  ui.NewSignal(false),
 
+		BenchModal:   ui.NewSignal(false),
+		BenchRunning: ui.NewSignal(false),
+		BenchRows:    ui.NewSignalFunc([]BenchRow(nil), nil),
+
 		PackModal:      ui.NewSignal(false),
 		PackSources:    ui.NewSignalFunc([]PackSourceItem(nil), nil),
 		PackPreset:     ui.NewSignal(defCfg.DefaultFormat),
@@ -655,6 +664,7 @@ func (wb *Workbench) AnyModalOpen() bool {
 		wb.SearchModal.Peek() ||
 		wb.DiffModal.Peek() ||
 		wb.RecoveryModal.Peek() ||
+		wb.BenchModal.Peek() ||
 		wb.LoadingActive.Peek()
 }
 

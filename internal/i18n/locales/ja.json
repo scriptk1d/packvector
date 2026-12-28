@@ -694,5 +694,15 @@
   "modal.recovery.repaired_msg": "破損シャード %d 個を完全復元しました（SIMD=%s、所要 %s）！",
   "modal.recovery.btn_verify": "シャード検証",
   "modal.recovery.btn_repair": "アーカイブ修復",
-  "modal.recovery.btn_create": "リカバリレコード作成 (.pvrec)"
+  "modal.recovery.btn_create": "リカバリレコード作成 (.pvrec)",
+  "menu.tools.benchmark": "ベンチマーク & SIMD 診断...",
+  "modal.bench.title": "マルチコア & ハードウェア SIMD ベンチマーク",
+  "modal.bench.subtitle": "Go simd/archsimd・Zstd・Deflate・Reed-Solomon リカバリの実測スループット",
+  "modal.bench.col_workload": "ワークロード",
+  "modal.bench.col_pack": "圧縮 / 速度",
+  "modal.bench.col_extract": "展開速度",
+  "modal.bench.col_ratio": "圧縮比",
+  "modal.bench.col_time": "所要時間",
+  "modal.bench.running": "マルチコア & SIMD ベンチマークを実行中...",
+  "modal.bench.btn_rerun": "再計測"
 }

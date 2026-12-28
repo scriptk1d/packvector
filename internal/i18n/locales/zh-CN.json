@@ -694,5 +694,15 @@
   "modal.recovery.repaired_msg": "已逐字节无损修复 %d 个损坏分片（SIMD=%s），耗时 %s！",
   "modal.recovery.btn_verify": "校验分片",
   "modal.recovery.btn_repair": "一键修复",
-  "modal.recovery.btn_create": "生成恢复记录 (.pvrec)"
+  "modal.recovery.btn_create": "生成恢复记录 (.pvrec)",
+  "menu.tools.benchmark": "性能基准测试与 SIMD 诊断...",
+  "modal.bench.title": "多核与硬件 SIMD 性能基准测试",
+  "modal.bench.subtitle": "实测 Go simd/archsimd 向量内核、Zstd、Deflate 与 Reed-Solomon 恢复记录吞吐量",
+  "modal.bench.col_workload": "测试项",
+  "modal.bench.col_pack": "打包 / 吞吐",
+  "modal.bench.col_extract": "解压速度",
+  "modal.bench.col_ratio": "体积比",
+  "modal.bench.col_time": "耗时",
+  "modal.bench.running": "正在运行多核与 SIMD 基准测试...",
+  "modal.bench.btn_rerun": "重新测试"
 }

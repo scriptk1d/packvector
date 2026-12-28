@@ -205,7 +205,7 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 		return ProtectReport{}, err
 	}
 
-	// Compute original file SHA-256 and per-data-shard SHA-256s in one pass.
+	// Compute original file SHA-256 concurrently while encoding parity shards across all CPU cores!
 	dataHashers := make([]*sha256State, k)
 	for i := range k {
 		dataHashers[i] = newSHA256State()
@@ -215,13 +215,23 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 		parityHashers[i] = newSHA256State()
 	}
 
-	// First pass: sequential original file hash (fast HW SHA-256).
-	if origSize > 0 {
+	var (
+		origSHA  [32]byte
+		origErr  error
+		origDone = make(chan struct{})
+	)
+	go func() {
+		defer close(origDone)
+		if origSize <= 0 {
+			copy(origSHA[:], origHasher.Sum(nil))
+			return
+		}
 		buf := make([]byte, 256<<10)
 		var pos int64
 		for pos < origSize {
 			if err := ctx.Err(); err != nil {
-				return ProtectReport{}, err
+				origErr = err
+				return
 			}
 			n, rErr := inFile.ReadAt(buf, pos)
 			if n > 0 {
@@ -232,41 +242,71 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 				break
 			}
 			if rErr != nil {
-				return ProtectReport{}, rErr
+				origErr = rErr
+				return
 			}
 		}
-	}
-	var origSHA [32]byte
-	copy(origSHA[:], origHasher.Sum(nil))
+		copy(origSHA[:], origHasher.Sum(nil))
+	}()
 
-	// Striped SIMD encoding: process stripeChunkSize bytes of all K data shards -> M parity stripes in parallel!
+	// Pre-allocate reusable stripe buffers once (zero per-stripe heap allocations).
+	maxStripe := int(min(int64(stripeChunkSize), shardSize))
+	dataStripes := make([][]byte, k)
+	for s := range k {
+		dataStripes[s] = make([]byte, maxStripe)
+	}
+	parityStripes := make([][]byte, m)
+	for p := range m {
+		parityStripes[p] = make([]byte, maxStripe)
+	}
+
+	// Striped SIMD encoding: read & hash K data shards in parallel, then compute M parity stripes via AVX2/NEON MulAddGF256!
 	for stripeOff := int64(0); stripeOff < shardSize; stripeOff += int64(stripeChunkSize) {
 		if err := ctx.Err(); err != nil {
+			<-origDone
 			return ProtectReport{}, err
 		}
 		stripeLen := int(min(int64(stripeChunkSize), shardSize-stripeOff))
 
-		dataStripes := make([][]byte, k)
+		var (
+			readWG  sync.WaitGroup
+			readErr error
+			errOnce sync.Once
+		)
+		sCh := make(chan int, k)
 		for s := range k {
-			buf := make([]byte, stripeLen)
-			fileOff := int64(s)*shardSize + stripeOff
-			if fileOff < origSize {
-				toRead := int(min(int64(stripeLen), origSize-fileOff))
-				n, rErr := inFile.ReadAt(buf[:toRead], fileOff)
-				if rErr != nil && !errors.Is(rErr, io.EOF) {
-					return ProtectReport{}, rErr
-				}
-				if n < toRead {
-					clear(buf[n:])
-				}
-			}
-			dataHashers[s].Write(buf)
-			dataStripes[s] = buf
+			sCh <- s
 		}
-
-		parityStripes := make([][]byte, m)
-		for p := range m {
-			parityStripes[p] = make([]byte, stripeLen)
+		close(sCh)
+		rWorkers := min(workers, k)
+		readWG.Add(rWorkers)
+		for range rWorkers {
+			go func() {
+				defer readWG.Done()
+				for s := range sCh {
+					buf := dataStripes[s][:stripeLen]
+					fileOff := int64(s)*shardSize + stripeOff
+					if fileOff < origSize {
+						toRead := int(min(int64(stripeLen), origSize-fileOff))
+						n, rErr := inFile.ReadAt(buf[:toRead], fileOff)
+						if rErr != nil && !errors.Is(rErr, io.EOF) {
+							errOnce.Do(func() { readErr = rErr })
+							return
+						}
+						if n < stripeLen {
+							clear(buf[n:])
+						}
+					} else {
+						clear(buf)
+					}
+					dataHashers[s].Write(buf)
+				}
+			}()
+		}
+		readWG.Wait()
+		if readErr != nil {
+			<-origDone
+			return ProtectReport{}, readErr
 		}
 
 		// Fan out parity row computation across CPU cores; each core drives AVX2/NEON MulAddGF256!
@@ -284,9 +324,10 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 				defer wg.Done()
 				for p := range pCh {
 					row := mat[k+p]
-					dst := parityStripes[p]
+					dst := parityStripes[p][:stripeLen]
+					clear(dst)
 					for s := range k {
-						gfMulAddSlice(dst, dataStripes[s], row[s])
+						gfMulAddSlice(dst, dataStripes[s][:stripeLen], row[s])
 					}
 					parityHashers[p].Write(dst)
 				}
@@ -296,10 +337,16 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 
 		for p := range m {
 			outOff := headerLen + int64(p)*shardSize + stripeOff
-			if _, err := tmpRec.WriteAt(parityStripes[p], outOff); err != nil {
+			if _, err := tmpRec.WriteAt(parityStripes[p][:stripeLen], outOff); err != nil {
+				<-origDone
 				return ProtectReport{}, err
 			}
 		}
+	}
+
+	<-origDone
+	if origErr != nil {
+		return ProtectReport{}, origErr
 	}
 
 	for s := range k {

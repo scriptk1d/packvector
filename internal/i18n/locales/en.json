@@ -694,5 +694,15 @@
   "modal.recovery.repaired_msg": "Repaired %d damaged shard(s) byte-for-byte (SIMD=%s) in %s!",
   "modal.recovery.btn_verify": "Verify Shards",
   "modal.recovery.btn_repair": "Repair Archive",
-  "modal.recovery.btn_create": "Protect Archive (.pvrec)"
+  "modal.recovery.btn_create": "Protect Archive (.pvrec)",
+  "menu.tools.benchmark": "Benchmark & SIMD...",
+  "modal.bench.title": "Multi-Core & Hardware SIMD Benchmark",
+  "modal.bench.subtitle": "Real-time throughput test across Go simd/archsimd kernels, Zstd, Deflate, and Reed-Solomon recovery",
+  "modal.bench.col_workload": "WORKLOAD",
+  "modal.bench.col_pack": "PACK / SPEED",
+  "modal.bench.col_extract": "EXTRACT",
+  "modal.bench.col_ratio": "RATIO",
+  "modal.bench.col_time": "ELAPSED",
+  "modal.bench.running": "Running multi-core & SIMD benchmark...",
+  "modal.bench.btn_rerun": "Run Again"
 }

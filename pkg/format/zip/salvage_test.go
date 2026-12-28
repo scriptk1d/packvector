@@ -84,3 +84,29 @@ func TestOpenSalvageTruncatedZipWithoutEOCD(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkAES256Encrypt4MiB(b *testing.B) {
+	payload := make([]byte, 4<<20)
+	for i := range payload {
+		payload[i] = byte(i * 31)
+	}
+	pwd := []byte("PackVectorBench!")
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		if _, err := encryptWinZipAESPayload(payload, pwd, AES256); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWinZipCTR4MiB(b *testing.B) {
+	key := make([]byte, 32)
+	ctr, _ := newWinZipCTR(key)
+	buf := make([]byte, 4<<20)
+	b.SetBytes(int64(len(buf)))
+	b.ResetTimer()
+	for range b.N {
+		ctr.XORKeyStream(buf, buf)
+	}
+}

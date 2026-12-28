@@ -58,6 +58,8 @@ var compoundExtToCodec = []struct {
 	{".tar.br", "brotli"},
 	{".tar.s2", "s2"},
 	{".tar.sz", "s2"},
+	{".tar.z", "compress"},
+	{".taz", "compress"},
 }
 
 // Driver implements POSIX/PAX/GNU TAR containers optionally wrapped in any registered StreamCodec.
