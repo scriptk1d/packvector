@@ -155,6 +155,15 @@ func IsValidASCII(data []byte) bool {
 	return isValidASCIIArch(data)
 }
 
+// HasControlOrNonASCII reports whether any byte in data is outside printable ASCII [0x20, 0x7E]
+// (i.e. control characters < 0x20, DEL 0x7F, or high bytes >= 0x80) using hardware SIMD vectors.
+func HasControlOrNonASCII(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	return hasControlOrNonASCIIArch(data)
+}
+
 // ContainsFoldASCII reports whether haystack contains lowerNeedle using ASCII case-insensitive
 // matching with zero heap allocations. lowerNeedle must already be ASCII-lowercased.
 func ContainsFoldASCII(haystack, lowerNeedle []byte) bool {
@@ -219,6 +228,15 @@ func isValidASCIIScalar(data []byte) bool {
 	return true
 }
 
+func hasControlOrNonASCIIScalar(data []byte) bool {
+	for _, b := range data {
+		if b-0x20 > 0x5e {
+			return true
+		}
+	}
+	return false
+}
+
 func containsFoldASCIIScalar(haystack, lowerNeedle []byte) bool {
 	m := len(lowerNeedle)
 	limit := len(haystack) - m
@@ -240,7 +258,7 @@ func containsFoldASCIIScalar(haystack, lowerNeedle []byte) bool {
 
 var _ = bits.TrailingZeros32
 
-// IsLikelyBinary inspects up to 8 KiB of data using SIMD NUL detection and control-byte density.
+// IsLikelyBinary inspects up to 8 KiB of data using SIMD printable-ASCII & NUL detection.
 func IsLikelyBinary(data []byte) bool {
 	if len(data) == 0 {
 		return false
@@ -248,6 +266,9 @@ func IsLikelyBinary(data []byte) bool {
 	sample := data
 	if len(sample) > 8192 {
 		sample = sample[:8192]
+	}
+	if !HasControlOrNonASCII(sample) {
+		return false
 	}
 	if HasZeroByte(sample) {
 		return true

@@ -50,3 +50,7 @@ func equalPrefixLenArch(a, b []byte) int {
 func isValidASCIIArch(data []byte) bool {
 	return isValidASCIIScalar(data)
 }
+
+func hasControlOrNonASCIIArch(data []byte) bool {
+	return hasControlOrNonASCIIScalar(data)
+}

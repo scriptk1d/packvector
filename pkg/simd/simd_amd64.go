@@ -546,3 +546,43 @@ func isValidASCIIArch(data []byte) bool {
 	}
 	return isValidASCIIScalar(data[i:])
 }
+
+func hasControlOrNonASCIIArch(data []byte) bool {
+	n := len(data)
+	i := 0
+	if hasAVX512 && n >= 64 {
+		v20 := archsimd.BroadcastUint8x64(0x20)
+		v5E := archsimd.BroadcastUint8x64(0x5e)
+		for ; i+64 <= n; i += 64 {
+			if archsimd.LoadUint8x64(data[i:]).Sub(v20).Greater(v5E).ToBits() != 0 {
+				return true
+			}
+		}
+	}
+	if hasAVX2 && n-i >= 32 {
+		v20 := archsimd.BroadcastUint8x32(0x20)
+		v5E := archsimd.BroadcastUint8x32(0x5e)
+		for ; i+64 <= n; i += 64 {
+			d0 := archsimd.LoadUint8x32(data[i:]).Sub(v20)
+			d1 := archsimd.LoadUint8x32(data[i+32:]).Sub(v20)
+			if d0.Max(d1).Greater(v5E).ToBits() != 0 {
+				return true
+			}
+		}
+		for ; i+32 <= n; i += 32 {
+			if archsimd.LoadUint8x32(data[i:]).Sub(v20).Greater(v5E).ToBits() != 0 {
+				return true
+			}
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		v20 := archsimd.BroadcastUint8x16(0x20)
+		v5E := archsimd.BroadcastUint8x16(0x5e)
+		for ; i+16 <= n; i += 16 {
+			if archsimd.LoadUint8x16(data[i:]).Sub(v20).Greater(v5E).ToBits() != 0 {
+				return true
+			}
+		}
+	}
+	return hasControlOrNonASCIIScalar(data[i:])
+}

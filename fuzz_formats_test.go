@@ -17,6 +17,7 @@ import (
 	"github.com/scriptk1d/packvector/pkg/format/ext4"
 	"github.com/scriptk1d/packvector/pkg/format/fat"
 	"github.com/scriptk1d/packvector/pkg/format/iso"
+	"github.com/scriptk1d/packvector/pkg/format/ntfs"
 	"github.com/scriptk1d/packvector/pkg/format/squashfs"
 	"github.com/scriptk1d/packvector/pkg/format/tar"
 	"github.com/scriptk1d/packvector/pkg/format/xar"
@@ -69,6 +70,7 @@ func FuzzXAROpen(f *testing.F)      { fuzzDriver(f, xar.Driver{}, "fuzz.xar", fa
 func FuzzFATOpen(f *testing.F)      { fuzzDriver(f, fat.Driver{}, "fuzz.img", false) }
 func FuzzEXT4Open(f *testing.F)     { fuzzDriver(f, ext4.Driver{}, "fuzz.ext4", false) }
 func FuzzEROFSOpen(f *testing.F)    { fuzzDriver(f, erofs.Driver{}, "fuzz.erofs", false) }
+func FuzzNTFSOpen(f *testing.F)     { fuzzDriver(f, ntfs.Driver{}, "fuzz.ntfs", false) }
 func FuzzCFBOpen(f *testing.F)      { fuzzDriver(f, cfb.Driver{}, "fuzz.msi", false) }
 
 func FuzzVHD(f *testing.F) {
@@ -98,6 +100,21 @@ func FuzzQCOW2(f *testing.F) {
 		_, _ = qr.ReadAt(buf[:], 0)
 		if vSize > 4096 {
 			_, _ = qr.ReadAt(buf[:], 4096)
+		}
+	})
+}
+
+func FuzzDMG(f *testing.F) {
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dr, vSize, err := vfs.OpenDMGReaderAt(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return
+		}
+		var buf [4096]byte
+		_, _ = dr.ReadAt(buf[:], 0)
+		if vSize > 4096 {
+			_, _ = dr.ReadAt(buf[:], 4096)
 		}
 	})
 }

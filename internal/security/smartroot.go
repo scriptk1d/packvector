@@ -48,6 +48,17 @@ func isWindowsReservedSegment(seg string) bool {
 }
 
 func hasDangerousPathChars(s string) (string, bool) {
+	// Zero-allocation ASCII fast path: skip UTF-8 rune decoding when all bytes are printable ASCII [0x20..0x7E].
+	allPrintable := true
+	for i := 0; i < len(s); i++ {
+		if s[i]-0x20 > 0x5e {
+			allPrintable = false
+			break
+		}
+	}
+	if allPrintable {
+		return "", false
+	}
 	for _, r := range s {
 		if r == 0 {
 			return "NUL byte", true

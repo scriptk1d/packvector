@@ -261,3 +261,24 @@ func isValidASCIIArch(data []byte) bool {
 	}
 	return isValidASCIIScalar(data[i:])
 }
+
+func hasControlOrNonASCIIArch(data []byte) bool {
+	n := len(data)
+	i := 0
+	if n >= 16 {
+		v20 := archsimd.BroadcastUint8x16(0x20)
+		for ; i+32 <= n; i += 32 {
+			d0 := archsimd.LoadUint8x16(data[i:]).Sub(v20)
+			d1 := archsimd.LoadUint8x16(data[i+16:]).Sub(v20)
+			if d0.Max(d1).ReduceMax() > 0x5e {
+				return true
+			}
+		}
+		for ; i+16 <= n; i += 16 {
+			if archsimd.LoadUint8x16(data[i:]).Sub(v20).ReduceMax() > 0x5e {
+				return true
+			}
+		}
+	}
+	return hasControlOrNonASCIIScalar(data[i:])
+}

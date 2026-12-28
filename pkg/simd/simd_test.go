@@ -411,3 +411,35 @@ func BenchmarkIsValidASCII_SIMD_64K(b *testing.B) {
 		}
 	}
 }
+
+func TestHasControlOrNonASCIIDifferential(t *testing.T) {
+	for _, n := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 1025} {
+		buf := bytes.Repeat([]byte("PackVector/path/file_0123456789.go "), (n/35)+1)[:n]
+		if HasControlOrNonASCII(buf) {
+			t.Fatalf("expected false for printable ASCII len=%d", n)
+		}
+		if n > 0 {
+			for _, bad := range []byte{0x00, 0x09, 0x1f, 0x7f, 0x80, 0xe2} {
+				for _, pos := range []int{0, n / 2, n - 1} {
+					orig := buf[pos]
+					buf[pos] = bad
+					if !HasControlOrNonASCII(buf) {
+						t.Fatalf("expected true for byte 0x%02x at len=%d pos=%d", bad, n, pos)
+					}
+					buf[pos] = orig
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkHasControlOrNonASCII_SIMD_64K(b *testing.B) {
+	data := bytes.Repeat([]byte("PackVector/path/to/clean/source_file_0123456789.go "), 1300)[:64<<10]
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for range b.N {
+		if HasControlOrNonASCII(data) {
+			b.Fatal("unexpected non-printable byte")
+		}
+	}
+}

@@ -38,14 +38,20 @@ type Driver struct{}
 
 func (Driver) ID() string { return "iso" }
 
-func (Driver) Extensions() []string { return []string{".iso", ".udf"} }
+func (Driver) Extensions() []string { return []string{".iso", ".udf", ".dmg"} }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
-	if p.Source != nil && p.Size >= pvdStartOffset+defaultSectorSize {
-		var sig [8]byte
-		if n, _ := p.Source.ReadAt(sig[:], pvdStartOffset); n >= 6 {
-			if bytes.Equal(sig[1:6], cd001Magic) && (sig[0] <= 2 || sig[0] == 255) {
-				return 100
+	if p.Source != nil {
+		src, sz, wrapped := vfs.UnwrapDiskContainer(p.Source, p.Size, p.Header)
+		if sz >= pvdStartOffset+defaultSectorSize {
+			var sig [8]byte
+			if n, _ := src.ReadAt(sig[:], pvdStartOffset); n >= 6 {
+				if bytes.Equal(sig[1:6], cd001Magic) && (sig[0] <= 2 || sig[0] == 255) {
+					if wrapped != "" {
+						return 99
+					}
+					return 100
+				}
 			}
 		}
 	}
@@ -91,6 +97,11 @@ type isoExtent struct {
 }
 
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	if opts.Size >= 28 {
+		var lead [28]byte
+		n, _ := r.ReadAt(lead[:], 0)
+		r, opts.Size, _ = vfs.UnwrapDiskContainer(r, opts.Size, lead[:n])
+	}
 	if opts.Size < pvdStartOffset+defaultSectorSize {
 		return nil, vfs.ErrCorruptArchive
 	}

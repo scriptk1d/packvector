@@ -25,6 +25,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/ext4"
 	_ "github.com/scriptk1d/packvector/pkg/format/fat"
 	_ "github.com/scriptk1d/packvector/pkg/format/iso"
+	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/rar"
 	_ "github.com/scriptk1d/packvector/pkg/format/rawstream"
 	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
