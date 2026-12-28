@@ -6,6 +6,7 @@ package tar
 import (
 	stdtar "archive/tar"
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -16,6 +17,12 @@ import (
 
 	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
+)
+
+const (
+	tarArenaCacheMaxTotal = 32 << 20 // 32 MiB contiguous preview arena for compressed .tar.* streams
+	tarArenaCacheMaxEntry = 256 << 10
+	tarLastEntryCacheMax  = 8 << 20
 )
 
 func init() {
@@ -326,6 +333,16 @@ type archiveReader struct {
 	streamCodec codec.StreamCodec
 	concurrency int
 	entries     []vfs.Entry
+
+	// Contiguous arena cache populated during indexEntries for compressed .tar.* archives
+	// so GUI preview & random reads of small files hit RAM in O(1) instead of re-decompressing from byte 0.
+	cacheArena []byte
+	cacheSpans map[vfs.EntryID][2]int
+
+	lastMu      sync.Mutex
+	lastID      vfs.EntryID
+	lastValid   bool
+	lastPayload []byte
 }
 
 type pooledStreamCloser struct {
@@ -412,7 +429,32 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			compSize = hdr.Size
 		}
 
-		list = append(list, tarHeaderToEntry(vfs.EntryID(len(list)), hdr, method, physOff, compSize))
+		id := vfs.EntryID(len(list))
+		entry := tarHeaderToEntry(id, hdr, method, physOff, compSize)
+		list = append(list, entry)
+
+		// Capture small regular files into our contiguous 32 MiB arena during the initial compressed scan
+		// (tr.Next() would otherwise decompress and discard these exact bytes!).
+		if r.streamCodec != nil && entry.Mode.IsRegular() && hdr.Size >= 0 && hdr.Size <= tarArenaCacheMaxEntry {
+			need := int(hdr.Size)
+			if len(r.cacheArena)+need <= tarArenaCacheMaxTotal {
+				if r.cacheSpans == nil {
+					r.cacheSpans = make(map[vfs.EntryID][2]int, 256)
+				}
+				start := len(r.cacheArena)
+				if need > 0 {
+					r.cacheArena = append(r.cacheArena, make([]byte, need)...)
+					if n, rErr := io.ReadFull(tr, r.cacheArena[start:start+need]); rErr == nil && n == need {
+						r.cacheSpans[id] = [2]int{start, need}
+					} else {
+						r.cacheArena = r.cacheArena[:start]
+					}
+				} else {
+					r.cacheSpans[id] = [2]int{start, 0}
+				}
+			}
+		}
+
 		if onIndexed != nil && len(list)&255 == 0 {
 			onIndexed(len(list))
 		}
@@ -444,7 +486,15 @@ func (r *archiveReader) Caps() vfs.ReaderCaps {
 
 func (r *archiveReader) Comment() string      { return "" }
 func (r *archiveReader) Entries() []vfs.Entry { return r.entries }
-func (r *archiveReader) Close() error         { return nil }
+func (r *archiveReader) Close() error {
+	r.cacheArena = nil
+	r.cacheSpans = nil
+	r.lastMu.Lock()
+	r.lastPayload = nil
+	r.lastValid = false
+	r.lastMu.Unlock()
+	return nil
+}
 
 func (r *archiveReader) Open(name string) (fs.File, error) {
 	return vfs.OpenFSByPath(r, name)
@@ -462,6 +512,20 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 		}
 		return io.NopCloser(io.NewSectionReader(r.src, e.PhysicalOffset, e.UncompressedSize)), nil
 	}
+
+	// O(1) contiguous RAM hit for small files cached during initial stream indexing!
+	if span, ok := r.cacheSpans[id]; ok {
+		return io.NopCloser(bytes.NewReader(r.cacheArena[span[0] : span[0]+span[1]])), nil
+	}
+
+	// 1-slot LRU hit for recently previewed larger files (e.g. toggling Text <-> Hex).
+	r.lastMu.Lock()
+	if r.lastValid && r.lastID == id {
+		data := r.lastPayload
+		r.lastMu.Unlock()
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	r.lastMu.Unlock()
 
 	tr, closer, err := r.newCompressedTarStream()
 	if err != nil {
@@ -485,6 +549,19 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 			continue
 		}
 		if cur == id {
+			if hdr.Size >= 0 && hdr.Size <= tarLastEntryCacheMax {
+				data, rErr := io.ReadAll(tr)
+				_ = closer.Close()
+				if rErr != nil {
+					return nil, rErr
+				}
+				r.lastMu.Lock()
+				r.lastID = id
+				r.lastValid = true
+				r.lastPayload = data
+				r.lastMu.Unlock()
+				return io.NopCloser(bytes.NewReader(data)), nil
+			}
 			return &tarEntryReadCloser{Reader: tr, Closer: closer}, nil
 		}
 		cur++

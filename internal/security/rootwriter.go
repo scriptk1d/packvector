@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -285,7 +286,15 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 		defer vfs.PutSmallBuf(buf)
 	}
 
-	written, copyErr := io.CopyBuffer(outFile, guarded, buf)
+	var (
+		written int64
+		copyErr error
+	)
+	if useLarge {
+		written, copyErr = copyWithSparseHoles(outFile, guarded, buf)
+	} else {
+		written, copyErr = io.CopyBuffer(outFile, guarded, buf)
+	}
 	closeErr := outFile.Close()
 	if copyErr != nil {
 		if w.opts.KeepBroken && written > 0 && !errors.Is(copyErr, ErrBombQuota) && !errors.Is(copyErr, ErrBombRatio) {
@@ -304,8 +313,12 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 	if closeErr != nil {
 		return closeErr
 	}
+	dstFull := filepath.Join(w.destBase, filepath.FromSlash(targetRel))
+	if len(entry.Xattrs) > 0 {
+		RestoreSafeUserXattrs(dstFull, entry.Xattrs)
+	}
 	if !w.originStamp.Empty() {
-		ApplyOriginStamp(filepath.Join(w.destBase, filepath.FromSlash(targetRel)), w.originStamp)
+		ApplyOriginStamp(dstFull, w.originStamp)
 	}
 	if !entry.ModTime.IsZero() {
 		_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
@@ -371,8 +384,12 @@ func (w *RootWriter) ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry,
 	if closeErr != nil {
 		return closeErr
 	}
+	dstFull := filepath.Join(w.destBase, filepath.FromSlash(targetRel))
+	if len(entry.Xattrs) > 0 {
+		RestoreSafeUserXattrs(dstFull, entry.Xattrs)
+	}
 	if !w.originStamp.Empty() {
-		ApplyOriginStamp(filepath.Join(w.destBase, filepath.FromSlash(targetRel)), w.originStamp)
+		ApplyOriginStamp(dstFull, w.originStamp)
 	}
 	if !entry.ModTime.IsZero() {
 		_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
@@ -493,4 +510,48 @@ func (w *RootWriter) Finalize(ctx context.Context) error {
 		_ = w.root.Chmod(osDir, dm.perm)
 	}
 	return nil
+}
+
+// copyWithSparseHoles copies src to dst while using SIMD IsAllZero to detect large
+// all-zero regions (>= 32 KiB) and skip them via Seek, creating true OS sparse files
+// without allocating physical blocks for zero holes.
+func copyWithSparseHoles(dst *os.File, src io.Reader, buf []byte) (int64, error) {
+	const sparseChunkMin = 32 << 10
+	var (
+		total        int64
+		pendingZeros int64
+	)
+	for {
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if n >= sparseChunkMin && simd.IsAllZero(chunk) {
+				pendingZeros += int64(n)
+				total += int64(n)
+			} else {
+				if pendingZeros > 0 {
+					if _, sErr := dst.Seek(pendingZeros, io.SeekCurrent); sErr != nil {
+						return total, sErr
+					}
+					pendingZeros = 0
+				}
+				if _, wErr := dst.Write(chunk); wErr != nil {
+					return total, wErr
+				}
+				total += int64(n)
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return total, rErr
+		}
+	}
+	if pendingZeros > 0 {
+		if err := dst.Truncate(total); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }

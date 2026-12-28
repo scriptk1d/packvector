@@ -6,6 +6,7 @@
 package simd
 
 import (
+	"math/bits"
 	"runtime"
 	"simd/archsimd"
 
@@ -319,4 +320,129 @@ func hasZeroByteArch(data []byte) bool {
 		}
 	}
 	return hasZeroByteScalar(data[i:])
+}
+
+func isAllZeroArch(data []byte) bool {
+	n := len(data)
+	i := 0
+	if hasAVX512 && n >= 64 {
+		zero := archsimd.BroadcastUint8x64(0)
+		for ; i+64 <= n; i += 64 {
+			if archsimd.LoadUint8x64(data[i:]).Equal(zero).ToBits() != ^uint64(0) {
+				return false
+			}
+		}
+	}
+	if hasAVX2 && n-i >= 32 {
+		for ; i+64 <= n; i += 64 {
+			v0 := archsimd.LoadUint8x32(data[i:])
+			v1 := archsimd.LoadUint8x32(data[i+32:])
+			if !v0.Or(v1).IsZero() {
+				return false
+			}
+		}
+		for ; i+32 <= n; i += 32 {
+			if !archsimd.LoadUint8x32(data[i:]).IsZero() {
+				return false
+			}
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		for ; i+16 <= n; i += 16 {
+			if !archsimd.LoadUint8x16(data[i:]).IsZero() {
+				return false
+			}
+		}
+	}
+	return isAllZeroScalar(data[i:])
+}
+
+func indexByteArch(data []byte, c byte) int {
+	n := len(data)
+	i := 0
+	if hasAVX512 && n >= 64 {
+		needle := archsimd.BroadcastUint8x64(c)
+		for ; i+64 <= n; i += 64 {
+			if mask := archsimd.LoadUint8x64(data[i:]).Equal(needle).ToBits(); mask != 0 {
+				return i + bits.TrailingZeros64(mask)
+			}
+		}
+	}
+	if hasAVX2 && n-i >= 32 {
+		needle := archsimd.BroadcastUint8x32(c)
+		for ; i+32 <= n; i += 32 {
+			if mask := archsimd.LoadUint8x32(data[i:]).Equal(needle).ToBits(); mask != 0 {
+				return i + bits.TrailingZeros32(mask)
+			}
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		needle := archsimd.BroadcastUint8x16(c)
+		for ; i+16 <= n; i += 16 {
+			if mask := archsimd.LoadUint8x16(data[i:]).Equal(needle).ToBits(); mask != 0 {
+				return i + bits.TrailingZeros16(mask)
+			}
+		}
+	}
+	if idx := indexByteScalar(data[i:], c); idx >= 0 {
+		return i + idx
+	}
+	return -1
+}
+
+func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
+	m := len(lowerNeedle)
+	limit := len(haystack) - m + 1
+	firstLo := lowerNeedle[0]
+	isLetter := firstLo >= 'a' && firstLo <= 'z'
+	firstHi := firstLo
+	if isLetter {
+		firstHi = firstLo - 0x20
+	}
+
+	i := 0
+	if hasAVX512 && limit >= 64 {
+		vLo := archsimd.BroadcastUint8x64(firstLo)
+		vHi := archsimd.BroadcastUint8x64(firstHi)
+		for ; i+64 <= limit; i += 64 {
+			v := archsimd.LoadUint8x64(haystack[i:])
+			eq := v.Equal(vLo)
+			if isLetter {
+				eq = eq.Or(v.Equal(vHi))
+			}
+			mask := eq.ToBits()
+			for mask != 0 {
+				tz := bits.TrailingZeros64(mask)
+				pos := i + tz
+				if m == 1 || equalFoldASCIIScalar(haystack[pos+1:pos+m], lowerNeedle[1:]) {
+					return true
+				}
+				mask &= mask - 1
+			}
+		}
+	}
+	if hasAVX2 && limit-i >= 32 {
+		vLo := archsimd.BroadcastUint8x32(firstLo)
+		vHi := archsimd.BroadcastUint8x32(firstHi)
+		for ; i+32 <= limit; i += 32 {
+			v := archsimd.LoadUint8x32(haystack[i:])
+			eq := v.Equal(vLo)
+			if isLetter {
+				eq = eq.Or(v.Equal(vHi))
+			}
+			mask := eq.ToBits()
+			for mask != 0 {
+				tz := bits.TrailingZeros32(mask)
+				pos := i + tz
+				if m == 1 || equalFoldASCIIScalar(haystack[pos+1:pos+m], lowerNeedle[1:]) {
+					return true
+				}
+				mask &= mask - 1
+			}
+		}
+	}
+	if i < limit {
+		return containsFoldASCIIScalar(haystack[i:], lowerNeedle)
+	}
+	return false
 }

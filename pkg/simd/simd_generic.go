@@ -26,3 +26,15 @@ func toLowerASCIIArch(dst, src []byte) {
 func hasZeroByteArch(data []byte) bool {
 	return hasZeroByteScalar(data)
 }
+
+func isAllZeroArch(data []byte) bool {
+	return isAllZeroScalar(data)
+}
+
+func indexByteArch(data []byte, c byte) int {
+	return indexByteScalar(data, c)
+}
+
+func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
+	return containsFoldASCIIScalar(haystack, lowerNeedle)
+}

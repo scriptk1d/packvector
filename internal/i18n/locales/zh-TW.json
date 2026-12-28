@@ -677,5 +677,22 @@
   "toast.pasted_hex.title": "已貼上位元組",
   "toast.pasted_hex.msg": "已於偏移 0x%04X 處寫入 %d 位元組",
   "settings.simd.title": "硬體 SIMD 向量加速",
-  "settings.simd.desc": "目前啟用的 Go simd/archsimd 向量後端，用於 Reed-Solomon 恢復記錄、AES-CTR 與安全掃描加速"
+  "settings.simd.desc": "目前啟用的 Go simd/archsimd 向量後端，用於 Reed-Solomon 恢復記錄、AES-CTR 與安全掃描加速",
+  "menu.recovery_record": "恢復記錄保護與修復 (.pvrec)...",
+  "modal.recovery.title": "SIMD 恢復記錄保護與修復 (.pvrec)",
+  "modal.recovery.subtitle": "產生 Reed-Solomon 糾刪碼校驗分片，抵禦磁碟靜默損壞、傳輸錯誤或檔案截斷",
+  "modal.recovery.no_disk": "建立恢復記錄需要本機磁碟上的壓縮檔。",
+  "modal.recovery.missing_hint": "尚未找到對應的恢復記錄檔 (%s)。請選擇冗餘比例後點擊「建立恢復記錄」。",
+  "modal.recovery.redundancy": "冗餘比例（REED-SOLOMON 容錯額度）",
+  "modal.recovery.working": "正在透過 SIMD 計算 Reed-Solomon 糾刪碼分片...",
+  "modal.recovery.verifying": "正在逐片驗證資料分片與冗餘分片 SHA-256...",
+  "modal.recovery.repairing": "正在透過 SIMD GF(2^8) 重建損壞分片...",
+  "modal.recovery.created_msg": "已建立 %s（%d 資料分片 + %d 冗餘分片，SIMD=%s），耗時 %s",
+  "modal.recovery.healthy_msg": "驗證 100%% 完好：%d/%d 資料分片與 %d/%d 冗餘分片皆通過 SHA-256（%s...）。",
+  "modal.recovery.repairable_msg": "偵測到損壞：%d/%d 個資料分片異常，%d/%d 個冗餘分片健康，可一鍵無損修復！",
+  "modal.recovery.unrepairable_msg": "損壞程度超出冗餘額度（%d 個損壞資料分片 > %d 個冗餘分片）。",
+  "modal.recovery.repaired_msg": "已逐位元組無損修復 %d 個損壞分片（SIMD=%s），耗時 %s！",
+  "modal.recovery.btn_verify": "驗證分片",
+  "modal.recovery.btn_repair": "一鍵修復",
+  "modal.recovery.btn_create": "建立恢復記錄 (.pvrec)"
 }

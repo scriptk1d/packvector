@@ -140,3 +140,77 @@ func hasZeroByteArch(data []byte) bool {
 	}
 	return hasZeroByteScalar(data[i:])
 }
+
+func isAllZeroArch(data []byte) bool {
+	n := len(data)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		v0 := archsimd.LoadUint8x16(data[i:])
+		v1 := archsimd.LoadUint8x16(data[i+16:])
+		if v0.Or(v1).ReduceMax() != 0 {
+			return false
+		}
+	}
+	for ; i+16 <= n; i += 16 {
+		if archsimd.LoadUint8x16(data[i:]).ReduceMax() != 0 {
+			return false
+		}
+	}
+	return isAllZeroScalar(data[i:])
+}
+
+func indexByteArch(data []byte, c byte) int {
+	n := len(data)
+	i := 0
+	if n >= 16 {
+		needle := archsimd.BroadcastUint8x16(c)
+		for ; i+16 <= n; i += 16 {
+			if archsimd.LoadUint8x16(data[i:]).Xor(needle).ReduceMin() == 0 {
+				return i + indexByteScalar(data[i:i+16], c)
+			}
+		}
+	}
+	if idx := indexByteScalar(data[i:], c); idx >= 0 {
+		return i + idx
+	}
+	return -1
+}
+
+func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
+	m := len(lowerNeedle)
+	limit := len(haystack) - m + 1
+	firstLo := lowerNeedle[0]
+	isLetter := firstLo >= 'a' && firstLo <= 'z'
+	firstHi := firstLo
+	if isLetter {
+		firstHi = firstLo - 0x20
+	}
+
+	i := 0
+	if limit >= 16 {
+		vLo := archsimd.BroadcastUint8x16(firstLo)
+		vHi := archsimd.BroadcastUint8x16(firstHi)
+		for ; i+16 <= limit; i += 16 {
+			v := archsimd.LoadUint8x16(haystack[i:])
+			d0 := v.Xor(vLo)
+			if isLetter {
+				d0 = d0.Min(v.Xor(vHi))
+			}
+			if d0.ReduceMin() == 0 {
+				for j := range 16 {
+					pos := i + j
+					c := haystack[pos]
+					if c == firstLo || c == firstHi {
+						if m == 1 || equalFoldASCIIScalar(haystack[pos+1:pos+m], lowerNeedle[1:]) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	if i < limit {
+		return containsFoldASCIIScalar(haystack[i:], lowerNeedle)
+	}
+	return false
+}

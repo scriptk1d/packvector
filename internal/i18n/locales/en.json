@@ -677,5 +677,22 @@
   "toast.pasted_hex.title": "Pasted Bytes",
   "toast.pasted_hex.msg": "Patched %d byte(s) at 0x%04X",
   "settings.simd.title": "Hardware SIMD Acceleration",
-  "settings.simd.desc": "Active Go simd/archsimd vector backend for Reed-Solomon recovery, AES-CTR, and security payload scanning"
+  "settings.simd.desc": "Active Go simd/archsimd vector backend for Reed-Solomon recovery, AES-CTR, and security payload scanning",
+  "menu.recovery_record": "Protect & Repair (.pvrec)...",
+  "modal.recovery.title": "SIMD Recovery Record & Repair (.pvrec)",
+  "modal.recovery.subtitle": "Generate Reed-Solomon parity shards to protect archives from bit-rot, corruption, or truncation",
+  "modal.recovery.no_disk": "Recovery records require a local archive file on disk.",
+  "modal.recovery.missing_hint": "No sidecar recovery record (%s) found yet. Choose a redundancy level and click Protect Archive.",
+  "modal.recovery.redundancy": "REDUNDANCY LEVEL (REED-SOLOMON PARITY BUDGET)",
+  "modal.recovery.working": "Computing SIMD Reed-Solomon parity shards...",
+  "modal.recovery.verifying": "Verifying data and parity shard SHA-256 digests...",
+  "modal.recovery.repairing": "Reconstructing damaged shards via SIMD GF(2^8)...",
+  "modal.recovery.created_msg": "Saved %s (%d data + %d parity shards, SIMD=%s) in %s",
+  "modal.recovery.healthy_msg": "100%% healthy: %d/%d data shards and %d/%d parity shards verified (SHA-256 %s...).",
+  "modal.recovery.repairable_msg": "Corruption detected: %d/%d data shard(s) damaged, %d/%d parity shards healthy. Ready to repair!",
+  "modal.recovery.unrepairable_msg": "Damage exceeds parity budget (%d damaged data shards > %d parity shards).",
+  "modal.recovery.repaired_msg": "Repaired %d damaged shard(s) byte-for-byte (SIMD=%s) in %s!",
+  "modal.recovery.btn_verify": "Verify Shards",
+  "modal.recovery.btn_repair": "Repair Archive",
+  "modal.recovery.btn_create": "Protect Archive (.pvrec)"
 }

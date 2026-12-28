@@ -46,6 +46,7 @@ func (wb *Workbench) renderWinRARAndSecurityModals() {
 	wb.renderRuleEditorModal()
 	wb.renderGlobalSearchModal()
 	wb.renderArchiveDiffModal()
+	wb.renderRecoveryModal()
 }
 
 // 1. Set Password (AES-256) / Convert Archive Format / Split Volumes Modal (Zero manual path typing!)

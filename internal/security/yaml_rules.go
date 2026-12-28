@@ -523,15 +523,6 @@ func matchPayloadRulesSlice(rules []CompiledRule, entry *vfs.Entry, sample []byt
 	lowerP := strings.ToLower(cleanP)
 	ext := strings.ToLower(path.Ext(cleanP))
 
-	var lowerSample []byte
-	getLowerSample := func() []byte {
-		if lowerSample == nil {
-			lowerSample = make([]byte, len(sample))
-			simd.ToLowerASCII(lowerSample, sample)
-		}
-		return lowerSample
-	}
-
 	var issues []ThreatIssue
 	for i := range rules {
 		r := &rules[i]
@@ -582,20 +573,19 @@ func matchPayloadRulesSlice(rules []CompiledRule, entry *vfs.Entry, sample []byt
 
 		if len(r.Words) > 0 {
 			checks++
-			haystack := buf
-			if r.CaseInsensitive {
-				haystack = getLowerSample()
-				if int64(len(haystack)) > int64(len(buf)) {
-					haystack = haystack[:len(buf)]
-				}
-			}
 			wordMatches := 0
 			var firstWord string
 			for _, w := range r.Words {
 				if len(w) == 0 {
 					continue
 				}
-				if bytes.Contains(haystack, w) {
+				var hit bool
+				if r.CaseInsensitive {
+					hit = simd.ContainsFoldASCII(buf, w)
+				} else {
+					hit = bytes.Contains(buf, w)
+				}
+				if hit {
 					wordMatches++
 					if firstWord == "" {
 						firstWord = string(w)

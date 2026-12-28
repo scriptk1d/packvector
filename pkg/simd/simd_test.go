@@ -140,6 +140,24 @@ func TestShannonEntropy(t *testing.T) {
 	}
 }
 
+func TestIsAllZeroDifferential(t *testing.T) {
+	for _, n := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 4096} {
+		buf := make([]byte, n)
+		if !IsAllZero(buf) {
+			t.Fatalf("expected IsAllZero=true at len=%d", n)
+		}
+		if n > 0 {
+			for _, pos := range []int{0, n / 2, n - 1} {
+				buf[pos] = 0x01
+				if IsAllZero(buf) {
+					t.Fatalf("expected IsAllZero=false at len=%d pos=%d", n, pos)
+				}
+				buf[pos] = 0
+			}
+		}
+	}
+}
+
 func BenchmarkMulAddGF256_SIMD_64K(b *testing.B) {
 	low, high := BuildGF256Tables(0x53)
 	dst := make([]byte, 64<<10)
@@ -250,5 +268,62 @@ func BenchmarkShannonEntropy_64K(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		_ = ShannonEntropy(data)
+	}
+}
+
+func TestIndexByteAndContainsFoldASCIIDifferential(t *testing.T) {
+	for _, n := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 1025} {
+		buf := bytes.Repeat([]byte("abc123"), (n/6)+1)[:n]
+		if got := IndexByte(buf, 'Z'); got != -1 {
+			t.Fatalf("expected -1 for missing byte at len=%d, got %d", n, got)
+		}
+		if n > 0 {
+			for _, pos := range []int{0, n / 2, n - 1} {
+				orig := buf[pos]
+				buf[pos] = 'Z'
+				if got := IndexByte(buf, 'Z'); got != pos {
+					t.Fatalf("IndexByte mismatch at len=%d pos=%d: got %d", n, pos, got)
+				}
+				buf[pos] = orig
+			}
+		}
+	}
+
+	haystack := bytes.Repeat([]byte("normal-clean-source-code-0123456789\n"), 200)
+	if ContainsFoldASCII(haystack, []byte("powershell")) {
+		t.Fatalf("false positive on clean haystack")
+	}
+	for _, pos := range []int{0, 15, 31, 32, 63, 64, 511, len(haystack) - 10} {
+		sample := bytes.Clone(haystack)
+		copy(sample[pos:], "PoWeRsHeLl")
+		if !ContainsFoldASCII(sample, []byte("powershell")) {
+			t.Fatalf("false negative ContainsFoldASCII at pos=%d", pos)
+		}
+	}
+}
+
+func BenchmarkContainsFoldASCII_SIMD_64K(b *testing.B) {
+	haystack := bytes.Repeat([]byte("The quick brown fox jumps over the lazy dog 0123456789.\n"), 1200)[:64<<10]
+	needle := []byte("powershell")
+	b.SetBytes(int64(len(haystack)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if ContainsFoldASCII(haystack, needle) {
+			b.Fatal("unexpected match")
+		}
+	}
+}
+
+func BenchmarkContainsFoldASCII_ToLowerThenContains_64K(b *testing.B) {
+	haystack := bytes.Repeat([]byte("The quick brown fox jumps over the lazy dog 0123456789.\n"), 1200)[:64<<10]
+	needle := []byte("powershell")
+	b.SetBytes(int64(len(haystack)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if bytes.Contains(bytes.ToLower(haystack), needle) {
+			b.Fatal("unexpected match")
+		}
 	}
 }

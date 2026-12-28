@@ -112,4 +112,20 @@ func TestCLIProtectRepairSIMDAndFilters(t *testing.T) {
 		t.Fatalf("simd failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
 	t.Logf("CLI simd -bench output:\n%s", out.String())
+
+	// 7. JSON outputs for ls, info, audit, simd & built-in bench
+	for _, argv := range [][]string{
+		{"ls", "-json", arcPath},
+		{"info", "-json", arcPath},
+		{"audit", "-json", arcPath},
+		{"simd", "-json"},
+		{"bench", "-mb", "1", "-json"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code = cli.Run(ctx, argv, &out, &errBuf)
+		if code != 0 || !strings.HasPrefix(strings.TrimSpace(out.String()), "{") {
+			t.Fatalf("cli %v failed (%d): out=%q err=%q", argv, code, out.String(), errBuf.String())
+		}
+	}
 }

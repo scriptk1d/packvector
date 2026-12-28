@@ -677,5 +677,22 @@
   "toast.pasted_hex.title": "バイトを貼り付けました",
   "toast.pasted_hex.msg": "0x%04X に %d バイトを書き込みました",
   "settings.simd.title": "ハードウェア SIMD 加速",
-  "settings.simd.desc": "Reed-Solomon リカバリ、AES-CTR、セキュリティスキャン用の Go simd/archsimd ベクトルエンジン"
+  "settings.simd.desc": "Reed-Solomon リカバリ、AES-CTR、セキュリティスキャン用の Go simd/archsimd ベクトルエンジン",
+  "menu.recovery_record": "リカバリレコード保護と修復 (.pvrec)...",
+  "modal.recovery.title": "SIMD リカバリレコード保護・修復 (.pvrec)",
+  "modal.recovery.subtitle": "Reed-Solomon パリティシャードを生成し、ビット腐敗・破損・切り詰めからアーカイブを保護します",
+  "modal.recovery.no_disk": "リカバリレコードの作成にはローカルディスク上のアーカイブが必要です。",
+  "modal.recovery.missing_hint": "リカバリレコード (%s) がまだありません。冗長率を選んで「リカバリレコード作成」を押してください。",
+  "modal.recovery.redundancy": "冗長率（REED-SOLOMON 修復許容度）",
+  "modal.recovery.working": "SIMD で Reed-Solomon パリティシャードを生成中...",
+  "modal.recovery.verifying": "全シャードの SHA-256 ダイジェストを検証中...",
+  "modal.recovery.repairing": "SIMD GF(2^8) で破損シャードを復元中...",
+  "modal.recovery.created_msg": "%s を生成しました（データ %d + パリティ %d、SIMD=%s、所要 %s）",
+  "modal.recovery.healthy_msg": "100%% 正常: データ %d/%d・パリティ %d/%d すべて SHA-256 検証済（%s...）",
+  "modal.recovery.repairable_msg": "破損を検出: データ %d/%d 破損、パリティ %d/%d 正常。修復可能です！",
+  "modal.recovery.unrepairable_msg": "破損数がパリティ上限を超えています（破損 %d > パリティ %d）。",
+  "modal.recovery.repaired_msg": "破損シャード %d 個を完全復元しました（SIMD=%s、所要 %s）！",
+  "modal.recovery.btn_verify": "シャード検証",
+  "modal.recovery.btn_repair": "アーカイブ修復",
+  "modal.recovery.btn_create": "リカバリレコード作成 (.pvrec)"
 }

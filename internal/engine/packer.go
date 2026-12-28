@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -513,6 +514,7 @@ func collectPackItemsWithPrefix(inputs []string, archivePrefix string) ([]source
 				hdr.LinkTarget = filepath.ToSlash(target)
 			} else if info.Mode().IsRegular() {
 				hdr.UncompressedSize = info.Size()
+				hdr.Xattrs = security.ReadSafeUserXattrs(curPath)
 				totalBytes += info.Size()
 			} else if !info.IsDir() {
 				return nil

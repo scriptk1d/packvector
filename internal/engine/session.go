@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -329,13 +330,23 @@ func (s *Session) OpenRootFileWithProgress(
 		volOpener = vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)}
 	}
 	tracker := newTrackingReaderAt(ctx, src.Reader, totalSize, displayName, onProg)
-	ar, err := vfs.DefaultRegistry.Open(ctx, tracker, vfs.OpenOptions{
+	openOpts := vfs.OpenOptions{
 		Name:           src.LogicalName,
 		Size:           totalSize,
 		Password:       pwd,
 		Volumes:        volOpener,
 		OnEntryIndexed: tracker.noteEntries,
-	})
+	}
+	ar, err := vfs.DefaultRegistry.Open(ctx, tracker, openOpts)
+	if err != nil && !errors.Is(err, vfs.ErrPasswordRequired) && !errors.Is(err, vfs.ErrInvalidPassword) && !errors.Is(err, context.Canceled) {
+		// Automatic best-effort salvage fallback for damaged/truncated ZIP archives missing EOCD.
+		salvageOpts := openOpts
+		salvageOpts.Salvage = true
+		if salvaged, sErr := vfs.DefaultRegistry.Open(ctx, tracker, salvageOpts); sErr == nil {
+			ar = salvaged
+			err = nil
+		}
+	}
 	tracker.stopTracking()
 	if err != nil {
 		_ = src.Close()

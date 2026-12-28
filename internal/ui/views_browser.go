@@ -283,7 +283,7 @@ func (wb *Workbench) RenderRootView() {
 				window.RenderTitleBar(window.TitleBarConfig{
 					BrandIcon:     svgPackVectorTitleGlyph,
 					BrandTitle:    "packvector",
-					VersionBadge:  "v0.3.0",
+					VersionBadge:  "v0.4.0",
 					EnableOSDrag:  true,
 					ShowWinChrome: runtime.GOOS != "darwin",
 					Menus: []window.MenuSpec{
@@ -318,6 +318,9 @@ func (wb *Workbench) RenderRootView() {
 							})
 							m.Item(wb.tPeek("menu.compare_archive")).Disabled(!hasArc).OnClick(func() {
 								wb.TriggerCompareWithArchive()
+							})
+							m.Item(wb.tPeek("menu.recovery_record")).Disabled(!hasArc).OnClick(func() {
+								wb.OpenRecoveryModal()
 							})
 							m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
 								wb.OpenArchiveInfoModal()
@@ -489,6 +492,12 @@ func (wb *Workbench) handleEscapeKey() bool {
 	}
 	if wb.DiffModal.Peek() {
 		wb.CloseDiffModal()
+		return true
+	}
+	if wb.RecoveryModal.Peek() {
+		if !wb.RecoveryBusy.Peek() {
+			wb.RecoveryModal.Set(false)
+		}
 		return true
 	}
 	if wb.PasswordModal.Peek() {
@@ -2685,6 +2694,12 @@ func (wb *Workbench) mountCommandPalette() {
 				Keywords: "diff compare version changes unified ctrl+d",
 				Shortcut: command.Shortcut{Mods: ui.Ctrl, Key: ui.KeyD},
 				OnSelect: func() { wb.TriggerCompareWithArchive() },
+			},
+			{
+				ID:       "archive.recovery_record",
+				Title:    "Archive: Protect & Repair Recovery Record (.pvrec)...",
+				Keywords: "recovery record reed solomon repair protect simd pvrec",
+				OnSelect: func() { wb.OpenRecoveryModal() },
 			},
 			{
 				ID:       "archive.info_comment",

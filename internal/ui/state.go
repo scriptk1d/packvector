@@ -302,6 +302,14 @@ type Workbench struct {
 	diffSessionB     *engine.Session
 	diffSeq          uint64
 
+	// SIMD Reed-Solomon Recovery Record (.pvrec) modal signals
+	RecoveryModal      *ui.Signal[bool]
+	RecoveryRedundancy *ui.Signal[string]
+	RecoveryBusy       *ui.Signal[bool]
+	RecoveryStatus     *ui.Signal[string]
+	RecoverySummary    *ui.Signal[string]
+	RecoveryCanRepair  *ui.Signal[bool]
+
 	// Zero-path-input Pack workflow signals
 	PackModal      *ui.Signal[bool]
 	PackSources    *ui.Signal[[]PackSourceItem]
@@ -360,6 +368,7 @@ var archiveDialogFilters = []mygo.FileFilter{
 			"zip", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz", "bz2", "tbz2",
 			"lz4", "br", "s2", "sz", "7z", "rar", "deb", "udeb", "ipk", "rpm",
 			"cpio", "ar", "a", "jar", "whl", "apk", "ipa", "xpi", "nupkg",
+			"iso", "squashfs", "sqfs", "sfs", "cab", "xar", "pkg",
 			"001", "z01", "exe", "sfx",
 		},
 	},
@@ -570,6 +579,13 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		DiffLines:        ui.NewSignalFunc([]engine.UnifiedDiffLine(nil), nil),
 		DiffLineNote:     ui.NewSignal(""),
 
+		RecoveryModal:      ui.NewSignal(false),
+		RecoveryRedundancy: ui.NewSignal("10"),
+		RecoveryBusy:       ui.NewSignal(false),
+		RecoveryStatus:     ui.NewSignal("none"),
+		RecoverySummary:    ui.NewSignal(""),
+		RecoveryCanRepair:  ui.NewSignal(false),
+
 		PackModal:      ui.NewSignal(false),
 		PackSources:    ui.NewSignalFunc([]PackSourceItem(nil), nil),
 		PackPreset:     ui.NewSignal(defCfg.DefaultFormat),
@@ -638,6 +654,7 @@ func (wb *Workbench) AnyModalOpen() bool {
 		wb.RuleEditorModal.Peek() ||
 		wb.SearchModal.Peek() ||
 		wb.DiffModal.Peek() ||
+		wb.RecoveryModal.Peek() ||
 		wb.LoadingActive.Peek()
 }
 

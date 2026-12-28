@@ -26,7 +26,7 @@ import (
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "protect", "repair", "simd", "integrate", "desktop-entry", "help":
+	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "protect", "repair", "simd", "bench", "integrate", "desktop-entry", "help":
 		return true
 	default:
 		return false
@@ -67,6 +67,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runRepair(ctx, args[1:], stdout, stderr)
 	case "simd":
 		return runSIMD(args[1:], stdout, stderr)
+	case "bench":
+		return runBench(ctx, args[1:], stdout, stderr)
 	case "integrate":
 		return runIntegrate(args[1:], stdout, stderr)
 	case "desktop-entry":
@@ -101,7 +103,8 @@ Usage:
   packvector hash [-p pass] <file>              Stream-verify CRC32 and compute SHA-256 in memory
   packvector protect [-r 10] [-o rec] <file>    Generate SIMD Reed-Solomon (.pvrec) recovery record
   packvector repair [-rec file] [-o out] <file> Verify & repair damaged archive via SIMD Reed-Solomon
-  packvector simd [-bench]                      Show active Go simd/archsimd capabilities & optional throughput test
+  packvector simd [-bench] [-json]              Show active Go simd/archsimd capabilities & optional throughput test
+  packvector bench [-mb 16] [-json]             Run built-in multi-core archive, Reed-Solomon & SIMD benchmark
   packvector integrate [status|install|uninstall]  Install or remove OS file-manager right-click menus
   packvector desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
 }
@@ -148,8 +151,9 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	enc := fs.String("charset", charset.EncodingAuto, "filename encoding override")
 	inc := fs.String("i", "", "comma-separated include glob patterns (e.g. '*.go,*.md')")
 	exc := fs.String("x", "", "comma-separated exclude glob patterns (e.g. '*.tmp,node_modules')")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector ls [-p password] [-charset enc] [-i pat] [-x pat] <archive|->")
+		fmt.Fprintln(stderr, "usage: packvector ls [-p password] [-charset enc] [-i pat] [-x pat] [-json] <archive|->")
 		return 2
 	}
 
@@ -173,6 +177,37 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	excPats := splitFilterPatterns(*exc)
 
 	frame, caps, _, _ := sess.ActiveLayerSnapshot()
+	if *asJSON {
+		type jsonEntry struct {
+			Path             string `json:"path"`
+			Mode             string `json:"mode"`
+			UncompressedSize int64  `json:"raw_size"`
+			CompressedSize   int64  `json:"comp_size"`
+			Method           string `json:"method"`
+			LinkTarget       string `json:"link_target,omitempty"`
+		}
+		var outEntries []jsonEntry
+		for _, e := range frame.Entries {
+			if (len(incPats) > 0 || len(excPats) > 0) && !engine.MatchesPathFilters(e.Path, incPats, excPats) {
+				continue
+			}
+			outEntries = append(outEntries, jsonEntry{
+				Path:             e.Path,
+				Mode:             e.Mode.String(),
+				UncompressedSize: e.UncompressedSize,
+				CompressedSize:   e.CompressedSize,
+				Method:           e.Method,
+				LinkTarget:       e.LinkTarget,
+			})
+		}
+		return writeJSON(stdout, map[string]any{
+			"format":   caps.FormatID,
+			"topology": caps.Topology.String(),
+			"charset":  frame.Charset,
+			"count":    len(outEntries),
+			"entries":  outEntries,
+		})
+	}
 	fmt.Fprintf(stdout, "Format: %s | Topology: %s | Charset: %s | Entries: %d\n",
 		caps.FormatID, caps.Topology.String(), frame.Charset, len(frame.Entries))
 
@@ -308,8 +343,9 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	pwd := fs.String("p", "", "archive password")
 	rulesFile := fs.String("rules", "", "optional YAML rules file (PackVector, Sigma, or Nuclei file format)")
 	deep := fs.Bool("deep", false, "run multi-core streaming payload malware scan in memory")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector audit [-p password] [-rules custom.yaml] [-deep] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector audit [-p password] [-rules custom.yaml] [-deep] [-json] <archive>")
 		return 2
 	}
 
@@ -333,6 +369,13 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	frame, _, _, _ := sess.ActiveLayerSnapshot()
 	rep := frame.Audit
+	if *asJSON {
+		_ = writeJSON(stdout, rep)
+		if rep.Level == security.RiskBlocked {
+			return 1
+		}
+		return 0
+	}
 	fmt.Fprintf(stdout, "Security Posture: %s (entries=%d, traversals=%d, link_escapes=%d, bomb_suspects=%d, yaml_rule_hits=%d)\n",
 		rep.Level, rep.TotalEntries, rep.TraversalCount, rep.LinkEscapeCount, rep.BombSuspectCount, rep.RuleHitCount)
 	for _, iss := range rep.Issues {
@@ -417,8 +460,9 @@ func runInfo(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	pwd := fs.String("p", "", "archive password")
 	computeSHA := fs.Bool("sha256", false, "compute physical container SHA-256 digest")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector info [-p password] [-sha256] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector info [-p password] [-sha256] [-json] <archive>")
 		return 2
 	}
 
@@ -434,6 +478,32 @@ func runInfo(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	meta, _, _, _ := sess.ActiveLayerMeta()
+	if *asJSON {
+		return writeJSON(stdout, map[string]any{
+			"archive":          info.Name,
+			"format":           info.FormatID,
+			"topology":         info.Topology,
+			"charset":          info.Charset,
+			"total_entries":    info.TotalEntries,
+			"regular_files":    info.RegularFiles,
+			"total_dirs":       info.TotalDirs,
+			"raw_bytes":        info.TotalUncompressed,
+			"compressed_bytes": info.TotalCompressed,
+			"saved_percent":    info.SavedPercent,
+			"disk_size":        info.FileSize,
+			"encrypted":        info.EncryptedEntries,
+			"header_encrypted": info.HeaderEncrypted,
+			"multi_volume":     info.IsMultiVolume,
+			"volume_count":     info.VolumeCount,
+			"sfx":              info.IsSFX,
+			"writable":         info.WritableInPlace,
+			"simd_engine":      simd.Capabilities().Summary(),
+			"security_level":   meta.Audit.Level,
+			"security_issues":  len(meta.Audit.Issues),
+			"comment":          info.Comment,
+			"sha256":           info.ContainerSHA256,
+		})
+	}
 
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(tw, "Archive:\t%s\n", info.Name)
@@ -524,8 +594,9 @@ func runDiff(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	pwdA := fs.String("pa", "", "password for first archive")
 	pwdB := fs.String("pb", "", "password for second archive")
 	exitCode := fs.Bool("exit-code", false, "exit with status 1 if any differences are found")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 2 {
-		fmt.Fprintln(stderr, "usage: packvector diff [-p pass] [-pa passA] [-pb passB] [-exit-code] <archiveA> <archiveB>")
+		fmt.Fprintln(stderr, "usage: packvector diff [-p pass] [-pa passA] [-pb passB] [-exit-code] [-json] <archiveA> <archiveB>")
 		return 2
 	}
 
@@ -556,6 +627,14 @@ func runDiff(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector diff: %v\n", err)
 		return 1
+	}
+
+	if *asJSON {
+		_ = writeJSON(stdout, report)
+		if *exitCode && report.HasChanges() {
+			return 1
+		}
+		return 0
 	}
 
 	fmt.Fprintf(stdout, "Diff %s -> %s | Added: %d | Removed: %d | Modified: %d | Unchanged: %d | Net Delta: %+d B\n",
@@ -760,13 +839,16 @@ func runSIMD(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("simd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	runBench := fs.Bool("bench", false, "run quick 64 MiB SIMD throughput micro-check")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintln(stderr, "usage: packvector simd [-bench]")
+		fmt.Fprintln(stderr, "usage: packvector simd [-bench] [-json]")
 		return 2
 	}
 	caps := simd.Capabilities()
-	fmt.Fprintf(stdout, "Architecture: %s\nSIMD Backend: %s\nVector Width: %d bits\nCPU Features: %s\n",
-		caps.Arch, caps.PrimarySIMD, caps.VectorBits, strings.Join(caps.Features, ", "))
+	if !*asJSON {
+		fmt.Fprintf(stdout, "Architecture: %s\nSIMD Backend: %s\nVector Width: %d bits\nCPU Features: %s\n",
+			caps.Arch, caps.PrimarySIMD, caps.VectorBits, strings.Join(caps.Features, ", "))
+	}
 	if *runBench {
 		const size = 64 << 10
 		const iters = 1024 // 64 MiB total
@@ -795,8 +877,23 @@ func runSIMD(args []string, stdout, stderr io.Writer) int {
 		dLow := time.Since(t2)
 
 		totalMB := float64(size*iters) / (1 << 20)
+		gfMBs := totalMB / dGF.Seconds()
+		xorMBs := totalMB / dXor.Seconds()
+		lowMBs := totalMB / dLow.Seconds()
+		if *asJSON {
+			return writeJSON(stdout, map[string]any{
+				"capabilities":    caps,
+				"gf256_muladd_mb": gfMBs,
+				"xor_bytes_mb":    xorMBs,
+				"tolower_mb":      lowMBs,
+			})
+		}
 		fmt.Fprintf(stdout, "Throughput (64 MiB L2-hot):\n  GF(2^8) MulAdd: %.1f MiB/s\n  XOR Bytes:      %.1f MiB/s\n  ToLowerASCII:   %.1f MiB/s\n",
-			totalMB/dGF.Seconds(), totalMB/dXor.Seconds(), totalMB/dLow.Seconds())
+			gfMBs, xorMBs, lowMBs)
+		return 0
+	}
+	if *asJSON {
+		return writeJSON(stdout, caps)
 	}
 	return 0
 }

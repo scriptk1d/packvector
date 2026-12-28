@@ -8,6 +8,7 @@ package simd
 
 import (
 	"math"
+	"math/bits"
 	"runtime"
 	"strings"
 )
@@ -112,6 +113,79 @@ func HasZeroByte(data []byte) bool {
 	}
 	return hasZeroByteArch(data)
 }
+
+// IsAllZero reports whether every byte in data is 0x00 using hardware SIMD vectors.
+func IsAllZero(data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	return isAllZeroArch(data)
+}
+
+// IndexByte returns the index of the first instance of c in data, or -1 if c is not present.
+func IndexByte(data []byte, c byte) int {
+	if len(data) == 0 {
+		return -1
+	}
+	return indexByteArch(data, c)
+}
+
+// ContainsFoldASCII reports whether haystack contains lowerNeedle using ASCII case-insensitive
+// matching with zero heap allocations. lowerNeedle must already be ASCII-lowercased.
+func ContainsFoldASCII(haystack, lowerNeedle []byte) bool {
+	m := len(lowerNeedle)
+	if m == 0 {
+		return true
+	}
+	n := len(haystack)
+	if m > n {
+		return false
+	}
+	return containsFoldASCIIArch(haystack, lowerNeedle)
+}
+
+func equalFoldASCIIScalar(a, lowerB []byte) bool {
+	for i, want := range lowerB {
+		c := a[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 0x20
+		}
+		if c != want {
+			return false
+		}
+	}
+	return true
+}
+
+func indexByteScalar(data []byte, c byte) int {
+	for i, b := range data {
+		if b == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func containsFoldASCIIScalar(haystack, lowerNeedle []byte) bool {
+	m := len(lowerNeedle)
+	limit := len(haystack) - m
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - 0x20
+	}
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c == firstLo || c == firstHi {
+			if m == 1 || equalFoldASCIIScalar(haystack[i+1:i+m], lowerNeedle[1:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var _ = bits.TrailingZeros32
 
 // IsLikelyBinary inspects up to 8 KiB of data using SIMD NUL detection and control-byte density.
 func IsLikelyBinary(data []byte) bool {
@@ -226,6 +300,15 @@ func hasZeroByteScalar(data []byte) bool {
 		}
 	}
 	return false
+}
+
+func isAllZeroScalar(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultScalarCaps() CapabilityInfo {
