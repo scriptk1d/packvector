@@ -327,3 +327,53 @@ func BenchmarkContainsFoldASCII_ToLowerThenContains_64K(b *testing.B) {
 		}
 	}
 }
+
+func TestCountByteAndEqualPrefixLenDifferential(t *testing.T) {
+	for _, n := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 1025} {
+		buf := make([]byte, n)
+		for i := range n {
+			if i%7 == 0 {
+				buf[i] = '\n'
+			} else {
+				buf[i] = 'a'
+			}
+		}
+		if got, want := CountByte(buf, '\n'), countByteScalar(buf, '\n'); got != want {
+			t.Fatalf("CountByte mismatch at len=%d: got %d want %d", n, got, want)
+		}
+
+		other := bytes.Clone(buf)
+		if got := EqualPrefixLen(buf, other); got != n {
+			t.Fatalf("EqualPrefixLen equal mismatch at len=%d: got %d", n, got)
+		}
+		if n > 0 {
+			for _, pos := range []int{0, n / 2, n - 1} {
+				other[pos] ^= 0x55
+				if got := EqualPrefixLen(buf, other); got != pos {
+					t.Fatalf("EqualPrefixLen mismatch at len=%d pos=%d: got %d", n, pos, got)
+				}
+				other[pos] ^= 0x55
+			}
+		}
+	}
+}
+
+func BenchmarkCountByte_SIMD_64K(b *testing.B) {
+	data := bytes.Repeat([]byte("line1\nline2\nline3\nline4\n"), 2800)[:64<<10]
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for range b.N {
+		_ = CountByte(data, '\n')
+	}
+}
+
+func BenchmarkEqualPrefixLen_SIMD_64K(b *testing.B) {
+	a := bytes.Repeat([]byte("PackVector-SIMD-Prefix-Compare-0123456789"), 1600)[:64<<10]
+	c := bytes.Clone(a)
+	c[len(c)-1] ^= 1
+	b.SetBytes(int64(len(a)))
+	b.ResetTimer()
+	for range b.N {
+		_ = EqualPrefixLen(a, c)
+	}
+}

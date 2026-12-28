@@ -130,6 +130,23 @@ func IndexByte(data []byte, c byte) int {
 	return indexByteArch(data, c)
 }
 
+// CountByte counts the number of non-overlapping occurrences of c in data using SIMD vectors.
+func CountByte(data []byte, c byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	return countByteArch(data, c)
+}
+
+// EqualPrefixLen returns the length of the longest common prefix of a and b using SIMD vectors.
+func EqualPrefixLen(a, b []byte) int {
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	return equalPrefixLenArch(a[:n], b[:n])
+}
+
 // ContainsFoldASCII reports whether haystack contains lowerNeedle using ASCII case-insensitive
 // matching with zero heap allocations. lowerNeedle must already be ASCII-lowercased.
 func ContainsFoldASCII(haystack, lowerNeedle []byte) bool {
@@ -164,6 +181,25 @@ func indexByteScalar(data []byte, c byte) int {
 		}
 	}
 	return -1
+}
+
+func countByteScalar(data []byte, c byte) int {
+	n := 0
+	for _, b := range data {
+		if b == c {
+			n++
+		}
+	}
+	return n
+}
+
+func equalPrefixLenScalar(a, b []byte) int {
+	for i := range a {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return len(a)
 }
 
 func containsFoldASCIIScalar(haystack, lowerNeedle []byte) bool {

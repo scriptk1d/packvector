@@ -38,3 +38,11 @@ func indexByteArch(data []byte, c byte) int {
 func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
 	return containsFoldASCIIScalar(haystack, lowerNeedle)
 }
+
+func countByteArch(data []byte, c byte) int {
+	return countByteScalar(data, c)
+}
+
+func equalPrefixLenArch(a, b []byte) int {
+	return equalPrefixLenScalar(a, b)
+}

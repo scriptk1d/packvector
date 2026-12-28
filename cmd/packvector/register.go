@@ -20,6 +20,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/cab"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
+	_ "github.com/scriptk1d/packvector/pkg/format/ext4"
 	_ "github.com/scriptk1d/packvector/pkg/format/fat"
 	_ "github.com/scriptk1d/packvector/pkg/format/iso"
 	_ "github.com/scriptk1d/packvector/pkg/format/rar"

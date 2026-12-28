@@ -446,3 +446,66 @@ func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
 	}
 	return false
 }
+
+func countByteArch(data []byte, c byte) int {
+	n := len(data)
+	i := 0
+	total := 0
+	if hasAVX512 && n >= 64 {
+		needle := archsimd.BroadcastUint8x64(c)
+		for ; i+64 <= n; i += 64 {
+			total += bits.OnesCount64(archsimd.LoadUint8x64(data[i:]).Equal(needle).ToBits())
+		}
+	}
+	if hasAVX2 && n-i >= 32 {
+		needle := archsimd.BroadcastUint8x32(c)
+		for ; i+64 <= n; i += 64 {
+			m0 := archsimd.LoadUint8x32(data[i:]).Equal(needle).ToBits()
+			m1 := archsimd.LoadUint8x32(data[i+32:]).Equal(needle).ToBits()
+			total += bits.OnesCount32(m0) + bits.OnesCount32(m1)
+		}
+		for ; i+32 <= n; i += 32 {
+			total += bits.OnesCount32(archsimd.LoadUint8x32(data[i:]).Equal(needle).ToBits())
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		needle := archsimd.BroadcastUint8x16(c)
+		for ; i+16 <= n; i += 16 {
+			total += bits.OnesCount16(archsimd.LoadUint8x16(data[i:]).Equal(needle).ToBits())
+		}
+	}
+	if i < n {
+		total += countByteScalar(data[i:], c)
+	}
+	return total
+}
+
+func equalPrefixLenArch(a, b []byte) int {
+	n := len(a)
+	i := 0
+	if hasAVX512 && n >= 64 {
+		for ; i+64 <= n; i += 64 {
+			mask := archsimd.LoadUint8x64(a[i:]).NotEqual(archsimd.LoadUint8x64(b[i:])).ToBits()
+			if mask != 0 {
+				return i + bits.TrailingZeros64(mask)
+			}
+		}
+	}
+	if hasAVX2 && n-i >= 32 {
+		for ; i+32 <= n; i += 32 {
+			mask := archsimd.LoadUint8x32(a[i:]).NotEqual(archsimd.LoadUint8x32(b[i:])).ToBits()
+			if mask != 0 {
+				return i + bits.TrailingZeros32(mask)
+			}
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		for ; i+16 <= n; i += 16 {
+			mask := archsimd.LoadUint8x16(a[i:]).NotEqual(archsimd.LoadUint8x16(b[i:])).ToBits()
+			if mask != 0 {
+				return i + bits.TrailingZeros16(mask)
+			}
+		}
+	}
+	return i + equalPrefixLenScalar(a[i:], b[i:])
+}

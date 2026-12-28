@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -223,5 +225,129 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 	_ = tw.Flush()
+	return 0
+}
+
+func runDedup(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dedup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pwd := fs.String("p", "", "archive password")
+	minBytes := fs.Int64("min-bytes", 1, "ignore files smaller than N bytes")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector dedup [-p password] [-min-bytes 1] [-json] <archive>")
+		return 2
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
+		fmt.Fprintf(stderr, "packvector dedup: %v\n", err)
+		return 1
+	}
+
+	rep, err := sess.FindDuplicatesActive(ctx, *minBytes)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector dedup: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		return writeJSON(stdout, rep)
+	}
+
+	fmt.Fprintf(stdout, "Scanned %d files (%d size-colliding hashed) in %.1f ms | Duplicate groups: %d | Redundant files: %d | Wasted: %d B\n",
+		rep.TotalFiles, rep.CandidatesHashed, rep.ElapsedMs, rep.DuplicateGroups, rep.DuplicateFiles, rep.WastedBytes)
+	for _, g := range rep.Groups {
+		fmt.Fprintf(stdout, "\n  [%s] %dx %d B (wasted %d B)\n", g.SHA256[:16], g.Count, g.FileSize, g.WastedBytes)
+		for _, p := range g.Paths {
+			fmt.Fprintf(stdout, "    - %s\n", p)
+		}
+	}
+	return 0
+}
+
+func runChecksum(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("checksum", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pwd := fs.String("p", "", "archive password")
+	alg := fs.String("alg", "sha256", "checksum algorithm: sha256 or crc32")
+	verifyPath := fs.String("verify", "", "verify archive entries against an existing manifest file")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector checksum [-p password] [-alg sha256|crc32] [-verify sums.txt] <archive>")
+		return 2
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
+		fmt.Fprintf(stderr, "packvector checksum: %v\n", err)
+		return 1
+	}
+
+	frame, _, _, _ := sess.ActiveLayerSnapshot()
+	rows, err := security.AuditHashes(ctx, frame.Reader, nil, 0)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector checksum: %v\n", err)
+		return 1
+	}
+
+	useCRC := strings.EqualFold(*alg, "crc32")
+	byPath := make(map[string]string, len(rows))
+	for _, r := range rows {
+		val := strings.ToLower(r.SHA256)
+		if useCRC {
+			val = strings.ToLower(r.ActualCRC)
+		}
+		byPath[r.Path] = val
+		if *verifyPath == "" {
+			fmt.Fprintf(stdout, "%s  %s\n", val, r.Path)
+		}
+	}
+	if *verifyPath == "" {
+		return 0
+	}
+
+	mf, err := os.Open(*verifyPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector checksum: open manifest: %v\n", err)
+		return 1
+	}
+	defer mf.Close()
+
+	checked, failed := 0, 0
+	sc := bufio.NewScanner(mf)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.SplitN(line, "  ", 2)
+		if len(fields) != 2 {
+			fields = strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+		}
+		want := strings.ToLower(strings.TrimSpace(fields[0]))
+		rel := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
+		checked++
+		got, ok := byPath[rel]
+		if !ok {
+			failed++
+			fmt.Fprintf(stdout, "MISSING  %s\n", rel)
+			continue
+		}
+		if got != want {
+			failed++
+			fmt.Fprintf(stdout, "FAILED   %s (got %s, want %s)\n", rel, got, want)
+			continue
+		}
+		fmt.Fprintf(stdout, "OK       %s\n", rel)
+	}
+	if failed > 0 {
+		fmt.Fprintf(stderr, "packvector checksum: %d/%d entries FAILED verification\n", failed, checked)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Verified %d/%d entries OK\n", checked, checked)
 	return 0
 }

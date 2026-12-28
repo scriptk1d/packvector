@@ -214,3 +214,32 @@ func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
 	}
 	return false
 }
+
+func countByteArch(data []byte, c byte) int {
+	n := len(data)
+	i := 0
+	total := 0
+	if n >= 16 {
+		needle := archsimd.BroadcastUint8x16(c)
+		ones := archsimd.BroadcastUint8x16(1)
+		for ; i+16 <= n; i += 16 {
+			mask := archsimd.LoadUint8x16(data[i:]).Equal(needle)
+			total += int(ones.Masked(mask).ReduceSum())
+		}
+	}
+	if i < n {
+		total += countByteScalar(data[i:], c)
+	}
+	return total
+}
+
+func equalPrefixLenArch(a, b []byte) int {
+	n := len(a)
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		if archsimd.LoadUint8x16(a[i:]).Xor(archsimd.LoadUint8x16(b[i:])).ReduceMax() != 0 {
+			return i + equalPrefixLenScalar(a[i:i+16], b[i:i+16])
+		}
+	}
+	return i + equalPrefixLenScalar(a[i:], b[i:])
+}

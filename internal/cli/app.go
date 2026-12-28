@@ -26,7 +26,7 @@ import (
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "protect", "repair", "simd", "bench", "integrate", "desktop-entry", "help":
+	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "dedup", "checksum", "protect", "repair", "simd", "bench", "integrate", "desktop-entry", "help":
 		return true
 	default:
 		return false
@@ -61,6 +61,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runAudit(ctx, args[1:], stdout, stderr)
 	case "hash":
 		return runHash(ctx, args[1:], stdout, stderr)
+	case "dedup":
+		return runDedup(ctx, args[1:], stdout, stderr)
+	case "checksum":
+		return runChecksum(ctx, args[1:], stdout, stderr)
 	case "protect":
 		return runProtect(ctx, args[1:], stdout, stderr)
 	case "repair":
@@ -101,6 +105,8 @@ Usage:
   packvector diff [-p pass] <fileA> <fileB>     Compare two archives in memory (added/removed/modified)
   packvector audit [-p pass] [-deep] <file>     Run static or deep YAML malware & sandbox security scan
   packvector hash [-p pass] <file>              Stream-verify CRC32 and compute SHA-256 in memory
+  packvector dedup [-min-bytes 1] [-json] <f>   Find exact duplicate files & wasted bytes inside archive
+  packvector checksum [-alg sha256|crc32] [-verify sums] <f>  Generate or verify checksum manifest in memory
   packvector protect [-r 10] [-o rec] <file>    Generate SIMD Reed-Solomon (.pvrec) recovery record
   packvector repair [-rec file] [-o out] <file> Verify & repair damaged archive via SIMD Reed-Solomon
   packvector simd [-bench] [-json]              Show active Go simd/archsimd capabilities & optional throughput test

@@ -113,11 +113,12 @@ func TestCLIProtectRepairSIMDAndFilters(t *testing.T) {
 	}
 	t.Logf("CLI simd -bench output:\n%s", out.String())
 
-	// 7. JSON outputs for ls, info, audit, simd & built-in bench
+	// 7. JSON outputs for ls, info, audit, simd, dedup & built-in bench
 	for _, argv := range [][]string{
 		{"ls", "-json", arcPath},
 		{"info", "-json", arcPath},
 		{"audit", "-json", arcPath},
+		{"dedup", "-json", arcPath},
 		{"simd", "-json"},
 		{"bench", "-mb", "1", "-json"},
 	} {
@@ -127,5 +128,23 @@ func TestCLIProtectRepairSIMDAndFilters(t *testing.T) {
 		if code != 0 || !strings.HasPrefix(strings.TrimSpace(out.String()), "{") {
 			t.Fatalf("cli %v failed (%d): out=%q err=%q", argv, code, out.String(), errBuf.String())
 		}
+	}
+
+	// 8. Checksum manifest generation & round-trip verification
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"checksum", arcPath}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "keep.go") {
+		t.Fatalf("checksum generate failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	manifestPath := filepath.Join(tmp, "SHA256SUMS.txt")
+	if err := os.WriteFile(manifestPath, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"checksum", "-verify", manifestPath, arcPath}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "Verified") {
+		t.Fatalf("checksum verify failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
 }
