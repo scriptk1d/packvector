@@ -41,11 +41,20 @@ type Driver struct{}
 
 func (Driver) ID() string { return "ext4" }
 
-func (Driver) Extensions() []string { return []string{".ext4", ".ext3", ".ext2", ".img"} }
+func (Driver) Extensions() []string { return []string{".ext4", ".ext3", ".ext2", ".img", ".simg"} }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= extSuperblockOff+128 && isValidExtSuperblock(p.Header[extSuperblockOff:]) {
 		return 100
+	}
+	// Transparently probe Android Sparse Images (system.img / vendor.img wrapping EXT4).
+	if p.Source != nil && vfs.IsAndroidSparseHeader(p.Header) {
+		if sr, vSize, err := vfs.OpenAndroidSparseReaderAt(p.Source, p.Size); err == nil && vSize >= extSuperblockOff+128 {
+			var sb [128]byte
+			if n, _ := sr.ReadAt(sb[:], extSuperblockOff); n == 128 && isValidExtSuperblock(sb[:]) {
+				return 99
+			}
+		}
 	}
 	if p.Source != nil {
 		if _, ok := findPartitionExtOffset(p.Source, p.Size); ok {
@@ -131,6 +140,15 @@ type extReader struct {
 }
 
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	if opts.Size >= 28 {
+		var lead [28]byte
+		if n, _ := r.ReadAt(lead[:], 0); n == 28 && vfs.IsAndroidSparseHeader(lead[:]) {
+			if sr, vSize, err := vfs.OpenAndroidSparseReaderAt(r, opts.Size); err == nil {
+				r = sr
+				opts.Size = vSize
+			}
+		}
+	}
 	if opts.Size < extSuperblockOff+256 {
 		return nil, vfs.ErrCorruptArchive
 	}

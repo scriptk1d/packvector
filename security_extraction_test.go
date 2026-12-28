@@ -8,7 +8,10 @@ import (
 	stdzip "archive/zip"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
+	"encoding/binary"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -19,7 +22,10 @@ import (
 	"github.com/scriptk1d/packvector/internal/security"
 	_ "github.com/scriptk1d/packvector/pkg/codec/deflate"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
+	_ "github.com/scriptk1d/packvector/pkg/format/cab"
+	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
+	_ "github.com/scriptk1d/packvector/pkg/format/xar"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )
 
@@ -199,5 +205,168 @@ func TestEndToEndMaliciousTarGzExtractionConfinement(t *testing.T) {
 		if st.Mode()&fs.ModeSetuid != 0 {
 			t.Fatalf("setuid bit not stripped on tar extraction: %v", st.Mode())
 		}
+	}
+}
+
+// TestEndToEndMaliciousCPIOExtractionConfinement tests real newc CPIO extraction confinement
+// against path traversal, absolute paths, and symlink escapes.
+func TestEndToEndMaliciousCPIOExtractionConfinement(t *testing.T) {
+	outer := t.TempDir()
+	dest := filepath.Join(outer, "extract_cpio")
+	arcPath := filepath.Join(outer, "adversarial.cpio")
+
+	var raw bytes.Buffer
+	writeCPIO := func(name string, mode uint32, body string) {
+		nameBytes := append([]byte(name), 0)
+		hdr := fmt.Sprintf("070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
+			1, mode, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(nameBytes), 0)
+		raw.WriteString(hdr)
+		raw.Write(nameBytes)
+		for raw.Len()%4 != 0 {
+			raw.WriteByte(0)
+		}
+		raw.WriteString(body)
+		for raw.Len()%4 != 0 {
+			raw.WriteByte(0)
+		}
+	}
+	writeCPIO("../cpio_slip.txt", 0o100644, "ESCAPED")
+	writeCPIO("/etc/cpio_abs.txt", 0o100644, "ESCAPED")
+	writeCPIO("cpio_sym", 0o120777, "/etc/passwd")
+	writeCPIO("safe/ok.txt", 0o100644, "CPIO_SAFE")
+	writeCPIO("TRAILER!!!", 0, "")
+
+	if err := os.WriteFile(arcPath, raw.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := engine.ExecuteDirectFileExtract(context.Background(), arcPath, engine.DirectExtractJob{
+		BaseDestDir: dest,
+		UseSmartDir: false,
+		WriterOpts:  security.RootWriterOptions{StrictThreats: false, FastOverwrite: true},
+	})
+	if err != nil {
+		t.Fatalf("cpio extract: %v", err)
+	}
+	if res.SkippedThreats < 3 {
+		t.Fatalf("expected >= 3 blocked threats in CPIO, got %d", res.SkippedThreats)
+	}
+	if _, err := os.Lstat(filepath.Join(outer, "cpio_slip.txt")); err == nil {
+		t.Fatalf("CRITICAL: CPIO traversal escaped extraction root!")
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "safe", "ok.txt"))
+	if err != nil || string(got) != "CPIO_SAFE" {
+		t.Fatalf("expected safe/ok.txt, got=%q err=%v", string(got), err)
+	}
+}
+
+// TestEndToEndMaliciousXARAndCABExtractionConfinement verifies XAR (.pkg) and CAB (.cab)
+// containers cannot traverse outside destDir via crafted XML TOC or backslash CFFILE paths.
+func TestEndToEndMaliciousXARAndCABExtractionConfinement(t *testing.T) {
+	outer := t.TempDir()
+
+	// 1. Adversarial XAR archive
+	xarPath := filepath.Join(outer, "evil.xar")
+	xarDest := filepath.Join(outer, "out_xar")
+	payload := []byte("XAR_SAFE_OK")
+	tocStr := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><xar><toc>
+		<file id="1"><name>../../xar_slip.txt</name><type>file</type><mode>0644</mode>
+			<data><length>%d</length><offset>0</offset><size>%d</size><encoding style="application/octet-stream"/></data></file>
+		<file id="2"><name>xar_sym</name><type>symlink</type><link>/etc/passwd</link></file>
+		<file id="3"><name>ok.txt</name><type>file</type><mode>0644</mode>
+			<data><length>%d</length><offset>0</offset><size>%d</size><encoding style="application/octet-stream"/></data></file>
+	</toc></xar>`, len(payload), len(payload), len(payload), len(payload))
+	var tocZ bytes.Buffer
+	zw := zlib.NewWriter(&tocZ)
+	_, _ = zw.Write([]byte(tocStr))
+	_ = zw.Close()
+	var xHdr [28]byte
+	copy(xHdr[0:4], "xar!")
+	binary.BigEndian.PutUint16(xHdr[4:6], 28)
+	binary.BigEndian.PutUint16(xHdr[6:8], 1)
+	binary.BigEndian.PutUint64(xHdr[8:16], uint64(tocZ.Len()))
+	binary.BigEndian.PutUint64(xHdr[16:24], uint64(len(tocStr)))
+	var xarRaw bytes.Buffer
+	xarRaw.Write(xHdr[:])
+	xarRaw.Write(tocZ.Bytes())
+	xarRaw.Write(payload)
+	_ = os.WriteFile(xarPath, xarRaw.Bytes(), 0o644)
+
+	xRes, err := engine.ExecuteDirectFileExtract(context.Background(), xarPath, engine.DirectExtractJob{
+		BaseDestDir: xarDest,
+		UseSmartDir: false,
+		WriterOpts:  security.RootWriterOptions{StrictThreats: false, FastOverwrite: true},
+	})
+	if err != nil {
+		t.Fatalf("xar extract: %v", err)
+	}
+	if xRes.SkippedThreats < 2 {
+		t.Fatalf("expected >= 2 blocked threats in XAR, got %d", xRes.SkippedThreats)
+	}
+	if _, err := os.Lstat(filepath.Join(outer, "xar_slip.txt")); err == nil {
+		t.Fatalf("CRITICAL: XAR traversal escaped!")
+	}
+	if got, err := os.ReadFile(filepath.Join(xarDest, "ok.txt")); err != nil || string(got) != "XAR_SAFE_OK" {
+		t.Fatalf("XAR safe entry missing: got=%q err=%v", string(got), err)
+	}
+
+	// 2. Adversarial CAB archive (NONE folder) with backslash traversal, drive prefix, and ADS
+	cabPath := filepath.Join(outer, "evil.cab")
+	cabDest := filepath.Join(outer, "out_cab")
+	body := []byte("CAB_SAFE")
+	var filesBuf bytes.Buffer
+	addCabEnt := func(name string) {
+		var fe [16]byte
+		binary.LittleEndian.PutUint32(fe[0:4], uint32(len(body)))
+		binary.LittleEndian.PutUint16(fe[14:16], 0x80)
+		filesBuf.Write(fe[:])
+		filesBuf.WriteString(name)
+		filesBuf.WriteByte(0)
+	}
+	addCabEnt(`..\..\cab_slip.dll`)
+	addCabEnt(`C:\Windows\evil.dll`)
+	addCabEnt(`safe.txt:ads`)
+	addCabEnt(`drivers\ok.inf`)
+
+	coffFiles := uint32(36 + 8)
+	coffData := coffFiles + uint32(filesBuf.Len())
+	var cabRaw bytes.Buffer
+	var cHdr [36]byte
+	copy(cHdr[0:4], "MSCF")
+	binary.LittleEndian.PutUint32(cHdr[8:12], coffData+8+uint32(len(body)))
+	binary.LittleEndian.PutUint32(cHdr[16:20], coffFiles)
+	cHdr[24] = 3
+	cHdr[25] = 1
+	binary.LittleEndian.PutUint16(cHdr[26:28], 1)
+	binary.LittleEndian.PutUint16(cHdr[28:30], 4)
+	cabRaw.Write(cHdr[:])
+	var cFolder [8]byte
+	binary.LittleEndian.PutUint32(cFolder[0:4], coffData)
+	binary.LittleEndian.PutUint16(cFolder[4:6], 1)
+	cabRaw.Write(cFolder[:])
+	cabRaw.Write(filesBuf.Bytes())
+	var cData [8]byte
+	binary.LittleEndian.PutUint16(cData[4:6], uint16(len(body)))
+	binary.LittleEndian.PutUint16(cData[6:8], uint16(len(body)))
+	cabRaw.Write(cData[:])
+	cabRaw.Write(body)
+	_ = os.WriteFile(cabPath, cabRaw.Bytes(), 0o644)
+
+	cRes, err := engine.ExecuteDirectFileExtract(context.Background(), cabPath, engine.DirectExtractJob{
+		BaseDestDir: cabDest,
+		UseSmartDir: false,
+		WriterOpts:  security.RootWriterOptions{StrictThreats: false, FastOverwrite: true},
+	})
+	if err != nil {
+		t.Fatalf("cab extract: %v", err)
+	}
+	if cRes.SkippedThreats < 3 {
+		t.Fatalf("expected >= 3 blocked threats in CAB, got %d", cRes.SkippedThreats)
+	}
+	if _, err := os.Lstat(filepath.Join(outer, "cab_slip.dll")); err == nil {
+		t.Fatalf("CRITICAL: CAB traversal escaped!")
+	}
+	if got, err := os.ReadFile(filepath.Join(cabDest, "drivers", "ok.inf")); err != nil || string(got) != "CAB_SAFE" {
+		t.Fatalf("CAB safe entry missing: got=%q err=%v", string(got), err)
 	}
 }

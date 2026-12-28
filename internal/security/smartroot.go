@@ -154,6 +154,72 @@ func ValidateLinkTarget(entryRelPath, target string, isHardlink bool) (string, e
 	return normTarget, nil
 }
 
+// ValidateSymlinkChain resolves a symlink target iteratively against all known archive symlinks
+// (matched both exact and case-insensitively for macOS/Windows safety) to defeat multi-step
+// chained symlink escapes (e.g. CVE-2025-4517 / CVE-2025-11001: link1 -> ../.., link2 -> a/b/link1/../../etc/passwd)
+// as well as cyclic symlink loops.
+func ValidateSymlinkChain(entryRelPath, target string, allSymlinks map[string]string) (string, error) {
+	normTarget, err := ValidateLinkTarget(entryRelPath, target, false)
+	if err != nil {
+		return "", err
+	}
+	if len(allSymlinks) == 0 {
+		return path.Clean(path.Join(path.Dir(entryRelPath), normTarget)), nil
+	}
+
+	lowerMap := make(map[string]string, len(allSymlinks))
+	for k, v := range allSymlinks {
+		lowerMap[strings.ToLower(k)] = v
+	}
+
+	const maxExpansions = 40
+	var stack []string
+	startDir := path.Dir(entryRelPath)
+	if startDir != "." && startDir != "" {
+		stack = strings.Split(startDir, "/")
+	}
+
+	// Work queue of remaining path segments to walk.
+	queue := strings.Split(normTarget, "/")
+	expansions := 0
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return "", fmt.Errorf("%w: chained symlink %q -> %q escapes root", ErrSymlinkEscape, entryRelPath, target)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+		curPath := strings.Join(stack, "/")
+		if linkTgt, ok := lowerMap[strings.ToLower(curPath)]; ok {
+			expansions++
+			if expansions > maxExpansions {
+				return "", fmt.Errorf("%w: symlink cycle or excessive chain depth at %q", ErrSymlinkEscape, curPath)
+			}
+			// Pop the symlink segment itself so its target resolves relative to its parent directory.
+			stack = stack[:len(stack)-1]
+			normSub := strings.ReplaceAll(linkTgt, "\\", "/")
+			if strings.HasPrefix(normSub, "/") || strings.ContainsRune(normSub, ':') {
+				return "", fmt.Errorf("%w: chained symlink %q hits absolute target %q", ErrSymlinkEscape, entryRelPath, linkTgt)
+			}
+			subParts := strings.Split(normSub, "/")
+			queue = append(subParts, queue...)
+		}
+	}
+
+	if len(stack) == 0 {
+		return ".", nil
+	}
+	return strings.Join(stack, "/"), nil
+}
+
 // SmartRootPlan holds the target extraction directory chosen by anti-scatter analysis.
 type SmartRootPlan struct {
 	FinalDestDir  string

@@ -124,4 +124,60 @@ func TestEXT4ExtentAndSymlinkImage(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("EXT4 payload mismatch: got %q", string(got))
 	}
+
+	// Now wrap the exact same 16 KiB EXT4 image inside an Android Sparse Image (.simg)
+	// with a DONT_CARE hole for block 0 (first 1024B) + RAW chunk for blocks 1..6 + DONT_CARE tail.
+	var simg bytes.Buffer
+	var fh [28]byte
+	binary.LittleEndian.PutUint32(fh[0:4], 0xed26ff3a)
+	binary.LittleEndian.PutUint16(fh[4:6], 1)
+	binary.LittleEndian.PutUint16(fh[8:10], 28)
+	binary.LittleEndian.PutUint16(fh[10:12], 12)
+	binary.LittleEndian.PutUint32(fh[12:16], blkSize)
+	binary.LittleEndian.PutUint32(fh[16:20], 16)
+	binary.LittleEndian.PutUint32(fh[20:24], 3)
+	simg.Write(fh[:])
+
+	// Chunk 1: DONT_CARE 1 block (block 0)
+	var ch [12]byte
+	binary.LittleEndian.PutUint16(ch[0:2], 0xcac3)
+	binary.LittleEndian.PutUint32(ch[4:8], 1)
+	binary.LittleEndian.PutUint32(ch[8:12], 12)
+	simg.Write(ch[:])
+
+	// Chunk 2: RAW 6 blocks (blocks 1..6)
+	binary.LittleEndian.PutUint16(ch[0:2], 0xcac1)
+	binary.LittleEndian.PutUint32(ch[4:8], 6)
+	binary.LittleEndian.PutUint32(ch[8:12], 12+6*blkSize)
+	simg.Write(ch[:])
+	simg.Write(img[1*blkSize : 7*blkSize])
+
+	// Chunk 3: DONT_CARE remaining 9 blocks
+	binary.LittleEndian.PutUint16(ch[0:2], 0xcac3)
+	binary.LittleEndian.PutUint32(ch[4:8], 9)
+	binary.LittleEndian.PutUint32(ch[8:12], 12)
+	simg.Write(ch[:])
+
+	sr := bytes.NewReader(simg.Bytes())
+	sProbe := vfs.BuildProbeContext("system.simg", int64(simg.Len()), sr)
+	if sc := (Driver{}).Probe(ctx, sProbe); sc != 99 {
+		t.Fatalf("expected Android Sparse EXT4 probe score 99, got %d", sc)
+	}
+	sar, err := (Driver{}).Open(ctx, sr, vfs.OpenOptions{Name: "system.simg", Size: int64(simg.Len())})
+	if err != nil {
+		t.Fatalf("Open Android Sparse EXT4: %v", err)
+	}
+	defer sar.Close()
+	if sar.Comment() != "PV_EXT4_ROOTFS" || len(sar.Entries()) != 2 {
+		t.Fatalf("unexpected sparse EXT4 metadata: comment=%q entries=%d", sar.Comment(), len(sar.Entries()))
+	}
+	src, err := sar.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sGot, _ := io.ReadAll(src)
+	_ = src.Close()
+	if !bytes.Equal(sGot, payload) {
+		t.Fatalf("Android Sparse EXT4 payload mismatch: got %q", string(sGot))
+	}
 }

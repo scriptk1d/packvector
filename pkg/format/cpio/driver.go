@@ -159,7 +159,7 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 		entry := vfs.Entry{
 			ID:               curID,
 			StreamID:         0,
-			RawName:          []byte(clean),
+			RawName:          []byte(hdr.name),
 			Path:             clean,
 			LinkTarget:       linkTarget,
 			UncompressedSize: uncomp,
@@ -382,7 +382,7 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 		list = append(list, vfs.Entry{
 			ID:               vfs.EntryID(len(list)),
 			StreamID:         0,
-			RawName:          []byte(clean),
+			RawName:          []byte(hdr.name),
 			Path:             clean,
 			LinkTarget:       linkTarget,
 			UncompressedSize: uncomp,

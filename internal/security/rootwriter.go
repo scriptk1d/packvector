@@ -487,6 +487,19 @@ func (w *RootWriter) Finalize(ctx context.Context) error {
 		return err
 	}
 
+	// Build full symlink map (for multi-step CVE-2025-4517 / CVE-2025-11001 chain resolution)
+	// and case-insensitive set of extracted directories so symlinks cannot clobber directories on macOS/Windows.
+	symMap := make(map[string]string, len(w.links))
+	for _, lnk := range w.links {
+		if !lnk.isHardlink {
+			symMap[lnk.relPath] = lnk.target
+		}
+	}
+	lowerDirs := make(map[string]bool, len(w.dirs))
+	for d := range w.dirs {
+		lowerDirs[strings.ToLower(d)] = true
+	}
+
 	// Materialize hardlinks BEFORE symlinks so a hardlink can never target an archive-created symlink,
 	// and verify every hardlink target is a real regular file strictly inside os.Root.
 	for _, passHard := range []bool{true, false} {
@@ -497,6 +510,14 @@ func (w *RootWriter) Finalize(ctx context.Context) error {
 			osRel := filepath.FromSlash(lnk.relPath)
 			var err error
 			if lnk.isHardlink {
+				// Reject hardlinks whose target path collides with any archive symlink.
+				if _, isSym := symMap[lnk.target]; isSym {
+					w.skippedRisk.Add(1)
+					if w.opts.StrictThreats {
+						return fmt.Errorf("%w: hardlink %q targets symlink %q", ErrSymlinkEscape, lnk.relPath, lnk.target)
+					}
+					continue
+				}
 				targetOS := filepath.FromSlash(lnk.target)
 				info, lErr := w.root.Lstat(targetOS)
 				if lErr != nil || !info.Mode().IsRegular() {
@@ -509,8 +530,16 @@ func (w *RootWriter) Finalize(ctx context.Context) error {
 				_ = w.root.Remove(osRel)
 				err = w.root.Link(targetOS, osRel)
 			} else {
-				// Prevent a malicious symlink from replacing an already-extracted directory or file chain.
-				if existing, sErr := w.root.Lstat(osRel); sErr == nil && existing.IsDir() {
+				// Defeat multi-step chained symlink escapes (CVE-2025-4517 / CVE-2025-11001) and symlink cycles!
+				if _, cErr := ValidateSymlinkChain(lnk.relPath, lnk.target, symMap); cErr != nil {
+					w.skippedRisk.Add(1)
+					if w.opts.StrictThreats {
+						return cErr
+					}
+					continue
+				}
+				// Prevent a malicious symlink from replacing an already-extracted directory (exact or case-folded).
+				if existing, sErr := w.root.Lstat(osRel); (sErr == nil && existing.IsDir()) || lowerDirs[strings.ToLower(lnk.relPath)] {
 					w.skippedRisk.Add(1)
 					if w.opts.StrictThreats {
 						return fmt.Errorf("%w: symlink %q collides with directory", ErrSymlinkEscape, lnk.relPath)

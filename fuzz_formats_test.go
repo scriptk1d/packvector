@@ -68,3 +68,19 @@ func FuzzXAROpen(f *testing.F)      { fuzzDriver(f, xar.Driver{}, "fuzz.xar", fa
 func FuzzFATOpen(f *testing.F)      { fuzzDriver(f, fat.Driver{}, "fuzz.img", false) }
 func FuzzEXT4Open(f *testing.F)     { fuzzDriver(f, ext4.Driver{}, "fuzz.ext4", false) }
 func FuzzCFBOpen(f *testing.F)      { fuzzDriver(f, cfb.Driver{}, "fuzz.msi", false) }
+
+func FuzzAndroidSparse(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte{0x3a, 0xff, 0x26, 0xed, 0x01, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x0c, 0x00})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		sr, vSize, err := vfs.OpenAndroidSparseReaderAt(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return
+		}
+		var buf [4096]byte
+		_, _ = sr.ReadAt(buf[:], 0)
+		if vSize > 1024 {
+			_, _ = sr.ReadAt(buf[:], 1024)
+		}
+	})
+}

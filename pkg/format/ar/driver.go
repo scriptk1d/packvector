@@ -167,7 +167,7 @@ func parseArArchive(r io.ReaderAt, totalSize int64) ([]arMember, error) {
 			entry: vfs.Entry{
 				ID:               id,
 				StreamID:         -1,
-				RawName:          []byte(cleanName),
+				RawName:          []byte(name),
 				Path:             cleanName,
 				UncompressedSize: actualSize,
 				CompressedSize:   actualSize,

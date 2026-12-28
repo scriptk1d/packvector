@@ -536,3 +536,68 @@ func TestYAMLRuleEngineDetectsCommonArchiveMalwarePatterns(t *testing.T) {
 		t.Fatalf("expected case-insensitive SIMD PowerShell cradle YAML rule to fire")
 	}
 }
+
+// TestValidateSymlinkChainDefeatsCVE2025_4517AndCycles verifies multi-step chained symlink
+// escape detection (CVE-2025-4517 / CVE-2025-11001), case-folded chains, and symlink cycle detection.
+func TestValidateSymlinkChainDefeatsCVE2025_4517AndCycles(t *testing.T) {
+	// Classic CVE-2025-4517 / CVE-2025-11001 two-stage symlink escape:
+	// Stage 1: a/b/link1 -> ../.. (resolves to extraction root ".", individually valid)
+	// Stage 2: escape -> a/b/link1/../../etc/passwd (lexically cleans to "a/etc/passwd",
+	//          but following link1 jumps to "." and then climbs out to "../../etc/passwd"!)
+	cveMap := map[string]string{
+		"a/b/link1": "../..",
+		"escape":    "a/b/link1/../../etc/passwd",
+		"case_esc":  "A/B/LINK1/../../etc/passwd",
+	}
+	if _, err := ValidateSymlinkChain("escape", cveMap["escape"], cveMap); !errors.Is(err, ErrSymlinkEscape) {
+		t.Fatalf("expected chained symlink escape to be blocked with ErrSymlinkEscape, got %v", err)
+	}
+	if _, err := ValidateSymlinkChain("case_esc", cveMap["case_esc"], cveMap); !errors.Is(err, ErrSymlinkEscape) {
+		t.Fatalf("expected case-folded chained symlink escape to be blocked, got %v", err)
+	}
+
+	// Cyclic symlink loop detection (loopA <-> loopB and self-loop)
+	cycleMap := map[string]string{
+		"loopA": "loopB",
+		"loopB": "loopA",
+		"self":  "self",
+	}
+	if _, err := ValidateSymlinkChain("loopA", "loopB", cycleMap); !errors.Is(err, ErrSymlinkEscape) {
+		t.Fatalf("expected cyclic symlink loopA<->loopB to be blocked, got %v", err)
+	}
+	if _, err := ValidateSymlinkChain("self", "self", cycleMap); !errors.Is(err, ErrSymlinkEscape) {
+		t.Fatalf("expected self-loop symlink to be blocked, got %v", err)
+	}
+
+	// Safe multi-hop internal symlink chain stays allowed!
+	safeMap := map[string]string{
+		"a/b/hop1": "../hop2",
+		"a/hop2":   "real.txt",
+	}
+	resolved, err := ValidateSymlinkChain("a/b/hop1", "../hop2", safeMap)
+	if err != nil || resolved != "a/real.txt" {
+		t.Fatalf("expected valid internal chain to resolve to a/real.txt, got %q err=%v", resolved, err)
+	}
+
+	// End-to-end RootWriter verification of chained symlink escape blocking
+	if runtime.GOOS != "windows" {
+		dest := t.TempDir()
+		rw, err := NewRootWriter(dest, RootWriterOptions{StrictThreats: false, FastOverwrite: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		_ = rw.ConsumeEntry(ctx, &vfs.Entry{Path: "a/b/link1", Mode: fs.ModeSymlink | 0o777, LinkTarget: "../.."}, nil)
+		_ = rw.ConsumeEntry(ctx, &vfs.Entry{Path: "escape", Mode: fs.ModeSymlink | 0o777, LinkTarget: "a/b/link1/../../etc/passwd"}, nil)
+		_ = rw.ConsumeEntry(ctx, &vfs.Entry{Path: "loopA", Mode: fs.ModeSymlink | 0o777, LinkTarget: "loopB"}, nil)
+		_ = rw.ConsumeEntry(ctx, &vfs.Entry{Path: "loopB", Mode: fs.ModeSymlink | 0o777, LinkTarget: "loopA"}, nil)
+		if err := rw.Finalize(ctx); err != nil {
+			t.Fatalf("Finalize non-strict: %v", err)
+		}
+		for _, blocked := range []string{"escape", "loopA", "loopB"} {
+			if _, statErr := os.Lstat(filepath.Join(dest, blocked)); statErr == nil {
+				t.Fatalf("chained/cyclic symlink %q should NOT have been materialized on disk!", blocked)
+			}
+		}
+	}
+}
