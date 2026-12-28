@@ -704,5 +704,15 @@
   "modal.bench.col_ratio": "体积比",
   "modal.bench.col_time": "耗时",
   "modal.bench.running": "正在运行多核与 SIMD 基准测试...",
-  "modal.bench.btn_rerun": "重新测试"
+  "modal.bench.btn_rerun": "重新测试",
+  "storage.tab.largest": "最大文件排行",
+  "storage.tab.dups": "重复文件分析",
+  "storage.dups.scanning": "正在并行哈希扫描归档内的重复文件...",
+  "storage.dups.summary": "%d 组重复 · %d 个冗余文件 · 浪费 %s",
+  "storage.dups.btn_scan": "扫描重复项",
+  "storage.dups.col_copies": "份数",
+  "storage.dups.col_wasted": "浪费空间",
+  "storage.dups.col_paths": "重复条目路径",
+  "storage.dups.none": "当前归档中未发现内容完全相同的重复文件。",
+  "audit.stream.export_sums": "导出 SHA256SUMS..."
 }

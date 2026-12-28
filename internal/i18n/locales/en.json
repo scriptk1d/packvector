@@ -704,5 +704,15 @@
   "modal.bench.col_ratio": "RATIO",
   "modal.bench.col_time": "ELAPSED",
   "modal.bench.running": "Running multi-core & SIMD benchmark...",
-  "modal.bench.btn_rerun": "Run Again"
+  "modal.bench.btn_rerun": "Run Again",
+  "storage.tab.largest": "Largest Files",
+  "storage.tab.dups": "Duplicate Files",
+  "storage.dups.scanning": "Scanning archive for exact duplicate files...",
+  "storage.dups.summary": "%d groups · %d redundant · %s wasted",
+  "storage.dups.btn_scan": "Scan Duplicates",
+  "storage.dups.col_copies": "COPIES",
+  "storage.dups.col_wasted": "WASTED",
+  "storage.dups.col_paths": "DUPLICATE ENTRY PATHS",
+  "storage.dups.none": "No duplicate regular files detected in this archive.",
+  "audit.stream.export_sums": "Export SHA256SUMS..."
 }

@@ -40,13 +40,10 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 512 && isValidFATBootSector(p.Header[:512]) {
 		return 98
 	}
-	// Check MBR partition table for a FAT partition entry if boot signature 0x55AA is present.
-	if len(p.Header) >= 512 && p.Header[510] == 0x55 && p.Header[511] == 0xaa && p.Source != nil {
-		if off, ok := findMBRFATPartitionOffset(p.Header[:512], p.Size); ok {
-			var sec [512]byte
-			if n, _ := p.Source.ReadAt(sec[:], off); n == 512 && isValidFATBootSector(sec[:]) {
-				return 96
-			}
+	// Check GPT & MBR partition tables for a FAT/EFI partition.
+	if p.Source != nil {
+		if _, ok := findPartitionFATOffset(p.Source, p.Size); ok {
+			return 96
 		}
 	}
 	lower := strings.ToLower(p.Name)
@@ -99,17 +96,14 @@ func isValidFATBootSector(b []byte) bool {
 	return true
 }
 
-func findMBRFATPartitionOffset(mbr []byte, totalSize int64) (int64, bool) {
-	for i := range 4 {
-		off := 446 + i*16
-		pType := mbr[off+4]
-		switch pType {
-		case 0x01, 0x04, 0x06, 0x0b, 0x0c, 0x0e, 0xef: // FAT12/16/32/EFI System Partition
-			lba := int64(binary.LittleEndian.Uint32(mbr[off+8 : off+12]))
-			byteOff := lba * 512
-			if byteOff > 0 && byteOff+512 <= totalSize {
-				return byteOff, true
-			}
+func findPartitionFATOffset(r io.ReaderAt, totalSize int64) (int64, bool) {
+	var sec [512]byte
+	for _, sp := range vfs.DiscoverDiskPartitions(r, totalSize) {
+		if sp.Offset+512 > totalSize {
+			continue
+		}
+		if n, _ := r.ReadAt(sec[:], sp.Offset); n == 512 && isValidFATBootSector(sec[:]) {
+			return sp.Offset, true
 		}
 	}
 	return 0, false
@@ -159,7 +153,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	}
 	partOff := int64(0)
 	if !isValidFATBootSector(boot[:]) {
-		off, ok := findMBRFATPartitionOffset(boot[:], opts.Size)
+		off, ok := findPartitionFATOffset(r, opts.Size)
 		if !ok {
 			return nil, vfs.ErrCorruptArchive
 		}

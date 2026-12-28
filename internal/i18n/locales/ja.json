@@ -704,5 +704,15 @@
   "modal.bench.col_ratio": "圧縮比",
   "modal.bench.col_time": "所要時間",
   "modal.bench.running": "マルチコア & SIMD ベンチマークを実行中...",
-  "modal.bench.btn_rerun": "再計測"
+  "modal.bench.btn_rerun": "再計測",
+  "storage.tab.largest": "大きいファイル順",
+  "storage.tab.dups": "重複ファイル検出",
+  "storage.dups.scanning": "アーカイブ内の完全重複ファイルを並列スキャン中...",
+  "storage.dups.summary": "%d グループ · 重複 %d 件 · 無駄 %s",
+  "storage.dups.btn_scan": "重複スキャン",
+  "storage.dups.col_copies": "件数",
+  "storage.dups.col_wasted": "無駄容量",
+  "storage.dups.col_paths": "重複エントリパス",
+  "storage.dups.none": "このアーカイブ内に重複ファイルは見つかりませんでした。",
+  "audit.stream.export_sums": "SHA256SUMS を書き出し..."
 }

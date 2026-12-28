@@ -704,5 +704,15 @@
   "modal.bench.col_ratio": "體積比",
   "modal.bench.col_time": "耗時",
   "modal.bench.running": "正在執行多核心與 SIMD 基準測試...",
-  "modal.bench.btn_rerun": "重新測試"
+  "modal.bench.btn_rerun": "重新測試",
+  "storage.tab.largest": "最大檔案排行",
+  "storage.tab.dups": "重複檔案分析",
+  "storage.dups.scanning": "正在平行雜湊掃描壓縮檔內的重複檔案...",
+  "storage.dups.summary": "%d 組重複 · %d 個冗餘檔案 · 浪費 %s",
+  "storage.dups.btn_scan": "掃描重複項",
+  "storage.dups.col_copies": "份數",
+  "storage.dups.col_wasted": "浪費空間",
+  "storage.dups.col_paths": "重複項目路徑",
+  "storage.dups.none": "目前壓縮檔中未發現內容完全相同的重複檔案。",
+  "audit.stream.export_sums": "匯出 SHA256SUMS..."
 }

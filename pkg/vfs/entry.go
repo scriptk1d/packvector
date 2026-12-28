@@ -123,7 +123,7 @@ var nestedExtensions = []string{
 	".zip", ".tar", ".tgz", ".tzst", ".txz", ".tbz2",
 	".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar.lz4", ".tar.br",
 	".7z", ".rar", ".deb", ".rpm", ".ar", ".cpio", ".whl", ".jar", ".apk",
-	".iso", ".squashfs", ".sqfs", ".sfs", ".cab", ".xar", ".pkg", ".img", ".fat", ".vfat", ".ima", ".ext4", ".ext3", ".ext2",
+	".iso", ".squashfs", ".sqfs", ".sfs", ".cab", ".xar", ".pkg", ".img", ".fat", ".vfat", ".ima", ".ext4", ".ext3", ".ext2", ".msi", ".msp", ".msg",
 	".gz", ".zst", ".xz", ".lz4", ".bz2", ".br", ".z",
 }
 

@@ -47,12 +47,9 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= extSuperblockOff+128 && isValidExtSuperblock(p.Header[extSuperblockOff:]) {
 		return 100
 	}
-	if len(p.Header) >= 512 && p.Header[510] == 0x55 && p.Header[511] == 0xaa && p.Source != nil {
-		if off, ok := findMBRLinuxPartitionOffset(p.Header[:512], p.Size); ok {
-			var sb [128]byte
-			if n, _ := p.Source.ReadAt(sb[:], off+extSuperblockOff); n == 128 && isValidExtSuperblock(sb[:]) {
-				return 97
-			}
+	if p.Source != nil {
+		if _, ok := findPartitionExtOffset(p.Source, p.Size); ok {
+			return 97
 		}
 	}
 	lower := strings.ToLower(p.Name)
@@ -86,15 +83,14 @@ func isValidExtSuperblock(sb []byte) bool {
 	return inodesPerGrp > 0 && blocksPerGrp > 0
 }
 
-func findMBRLinuxPartitionOffset(mbr []byte, totalSize int64) (int64, bool) {
-	for i := range 4 {
-		off := 446 + i*16
-		if mbr[off+4] == 0x83 { // Linux native partition
-			lba := int64(binary.LittleEndian.Uint32(mbr[off+8 : off+12]))
-			byteOff := lba * 512
-			if byteOff > 0 && byteOff+extSuperblockOff+128 <= totalSize {
-				return byteOff, true
-			}
+func findPartitionExtOffset(r io.ReaderAt, totalSize int64) (int64, bool) {
+	var sb [128]byte
+	for _, sp := range vfs.DiscoverDiskPartitions(r, totalSize) {
+		if sp.Offset+extSuperblockOff+128 > totalSize {
+			continue
+		}
+		if n, _ := r.ReadAt(sb[:], sp.Offset+extSuperblockOff); n == 128 && isValidExtSuperblock(sb[:]) {
+			return sp.Offset, true
 		}
 	}
 	return 0, false
@@ -144,11 +140,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		return nil, err
 	}
 	if !isValidExtSuperblock(sb[:]) {
-		var mbr [512]byte
-		if _, err := r.ReadAt(mbr[:], 0); err != nil {
-			return nil, vfs.ErrCorruptArchive
-		}
-		off, ok := findMBRLinuxPartitionOffset(mbr[:], opts.Size)
+		off, ok := findPartitionExtOffset(r, opts.Size)
 		if !ok {
 			return nil, vfs.ErrCorruptArchive
 		}
