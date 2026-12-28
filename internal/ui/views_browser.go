@@ -283,7 +283,7 @@ func (wb *Workbench) RenderRootView() {
 				window.RenderTitleBar(window.TitleBarConfig{
 					BrandIcon:     svgPackVectorTitleGlyph,
 					BrandTitle:    "packvector",
-					VersionBadge:  "v0.4.0",
+					VersionBadge:  "v0.5.0",
 					EnableOSDrag:  true,
 					ShowWinChrome: runtime.GOOS != "darwin",
 					Menus: []window.MenuSpec{
