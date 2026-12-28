@@ -50,3 +50,10 @@ type BatchArchiveWriter interface {
 	ArchiveWriter
 	WriteBatch(ctx context.Context, items <-chan BatchItem, onBytes func(rawDelta, compDelta int64)) error
 }
+
+// RawEntryCopier is an optional extension implemented by random-access ArchiveWriters
+// (such as ZIP) to copy unchanged or renamed entries verbatim from a compatible ArchiveReader
+// without decompressing, recompressing, or re-encrypting payload bytes.
+type RawEntryCopier interface {
+	CopyEntryRaw(ctx context.Context, src ArchiveReader, srcID EntryID, newHdr EntryHeader) (copied bool, rawBytes int64, err error)
+}

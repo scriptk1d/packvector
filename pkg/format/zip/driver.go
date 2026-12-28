@@ -23,7 +23,8 @@ import (
 
 const (
 	eagerOffsetThreshold = 512
-	parallelRawMaxBytes  = 8 << 20
+	parallelRawMaxBytes  = 48 << 20
+	maxParallelZipMem    = 256 << 20
 )
 
 var (
@@ -57,6 +58,16 @@ var (
 
 type pooledFlateReader struct {
 	rc io.ReadCloser
+}
+
+func acquireFlateReader(r io.Reader) io.ReadCloser {
+	if pooled, ok := flateDecPool.Get().(io.ReadCloser); ok && pooled != nil {
+		if resetter, ok := pooled.(flate.Resetter); ok && resetter.Reset(r, nil) == nil {
+			return &pooledFlateReader{rc: pooled}
+		}
+		_ = pooled.Close()
+	}
+	return &pooledFlateReader{rc: flate.NewReader(r)}
 }
 
 func (p *pooledFlateReader) Read(b []byte) (int, error) {
@@ -600,17 +611,112 @@ func (w *archiveWriter) Close() error {
 }
 
 type compressedBatchSlot struct {
-	item     vfs.BatchItem
-	canRaw   bool
-	rawLen   uint64
-	crc      uint32
-	method   uint16
-	compData []byte
-	err      error
+	item         vfs.BatchItem
+	canRaw       bool
+	rawLen       uint64
+	crc          uint32
+	method       uint16
+	actualMethod uint16
+	encryptedAES bool
+	compData     []byte
+	budget       int64
+	err          error
 }
 
-// WriteBatch compresses regular files (<= 8 MiB, unencrypted) concurrently across GOMAXPROCS workers
-// and commits them sequentially into the ZIP stream via CreateRaw.
+type zipMemBudget struct {
+	cond *sync.Cond
+	used int64
+}
+
+func newZipMemBudget() *zipMemBudget {
+	return &zipMemBudget{cond: sync.NewCond(&sync.Mutex{})}
+}
+
+func (b *zipMemBudget) acquire(ctx context.Context, need int64) bool {
+	if need <= 0 {
+		return true
+	}
+	b.cond.L.Lock()
+	defer b.cond.L.Unlock()
+	for b.used > 0 && b.used+need > maxParallelZipMem {
+		if ctx.Err() != nil {
+			return false
+		}
+		b.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	b.used += need
+	return true
+}
+
+func (b *zipMemBudget) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	b.cond.L.Lock()
+	b.used = max(b.used-n, 0)
+	b.cond.Broadcast()
+	b.cond.L.Unlock()
+}
+
+// CopyEntryRaw copies an unchanged or renamed entry directly from a compatible ZIP ArchiveReader
+// without decompressing, recompressing, or re-encrypting its payload bytes.
+func (w *archiveWriter) CopyEntryRaw(
+	ctx context.Context,
+	src vfs.ArchiveReader,
+	srcID vfs.EntryID,
+	newHdr vfs.EntryHeader,
+) (bool, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	srcZip, ok := src.(*archiveReader)
+	if !ok || int(srcID) >= len(srcZip.zr.File) {
+		return false, 0, nil
+	}
+	zf := srcZip.zr.File[srcID]
+
+	cleanPath := strings.TrimPrefix(strings.ReplaceAll(newHdr.Path, "\\", "/"), "/")
+	isDir := zf.FileInfo().IsDir() || newHdr.Mode.IsDir() || strings.HasSuffix(zf.Name, "/")
+	if isDir && !strings.HasSuffix(cleanPath, "/") {
+		cleanPath += "/"
+	}
+
+	rawR, err := zf.OpenRaw()
+	if err != nil {
+		return false, 0, err
+	}
+
+	// Clone FileHeader and Extra slice so destination writer does not retain source backing arrays.
+	fh := zf.FileHeader
+	fh.Extra = bytes.Clone(zf.Extra)
+	if fh.Name != cleanPath {
+		fh.Name = cleanPath
+		if requiresUTF8Flag(cleanPath) {
+			fh.Flags |= flagUTF8
+			fh.NonUTF8 = false
+		}
+	}
+
+	dstW, err := w.zw.CreateRaw(&fh)
+	if err != nil {
+		return false, 0, err
+	}
+	if !isDir && fh.CompressedSize64 > 0 {
+		buf := vfs.GetLargeBuf()
+		_, cpErr := io.CopyBuffer(dstW, rawR, buf)
+		vfs.PutLargeBuf(buf)
+		if cpErr != nil {
+			return false, 0, cpErr
+		}
+	}
+	return true, int64(fh.UncompressedSize64), nil
+}
+
+// WriteBatch compresses and optionally AES-256 encrypts regular files (<= 48 MiB) concurrently
+// across GOMAXPROCS workers under a bounded memory budget and commits them in deterministic order via CreateRaw.
 func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
 	workers := max(runtime.GOMAXPROCS(0), 1)
 	if w.opts.Concurrency > 0 {
@@ -618,31 +724,49 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 	}
 
 	type indexedTask struct {
-		item  vfs.BatchItem
-		resCh chan compressedBatchSlot
+		item   vfs.BatchItem
+		budget int64
+		resCh  chan compressedBatchSlot
 	}
 
 	window := max(workers*2, 4)
 	taskCh := make(chan indexedTask, window)
 	orderedResults := make(chan (<-chan compressedBatchSlot), window)
+	memBudget := newZipMemBudget()
 
 	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	stopWake := context.AfterFunc(runCtx, func() {
+		memBudget.cond.L.Lock()
+		memBudget.cond.Broadcast()
+		memBudget.cond.L.Unlock()
+	})
+	defer func() {
+		cancel()
+		stopWake()
+	}()
 
 	go func() {
 		defer close(taskCh)
 		defer close(orderedResults)
 		for it := range items {
+			var budget int64
+			if it.Header.Mode.IsRegular() && it.Open != nil && it.Header.UncompressedSize >= 0 && it.Header.UncompressedSize <= parallelRawMaxBytes {
+				budget = max(it.Header.UncompressedSize*2, 64<<10)
+				if !memBudget.acquire(runCtx, budget) {
+					return
+				}
+			}
 			resCh := make(chan compressedBatchSlot, 1)
 			select {
 			case <-runCtx.Done():
+				memBudget.release(budget)
 				return
-			case orderedResults <- resCh:
+			case taskCh <- indexedTask{item: it, budget: budget, resCh: resCh}:
 			}
 			select {
 			case <-runCtx.Done():
 				return
-			case taskCh <- indexedTask{item: it, resCh: resCh}:
+			case orderedResults <- resCh:
 			}
 		}
 	}()
@@ -654,9 +778,13 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			defer wg.Done()
 			for task := range taskCh {
 				if runCtx.Err() != nil {
-					return
+					memBudget.release(task.budget)
+					close(task.resCh)
+					continue
 				}
-				task.resCh <- w.compressBatchItem(runCtx, task.item)
+				slot := w.compressBatchItem(runCtx, task.item)
+				slot.budget = task.budget
+				task.resCh <- slot
 			}
 		}()
 	}
@@ -664,43 +792,66 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 	var commitErr error
 	for resCh := range orderedResults {
 		var slot compressedBatchSlot
+		var got bool
 		select {
 		case <-runCtx.Done():
 			commitErr = runCtx.Err()
-		case slot = <-resCh:
+		case slot, got = <-resCh:
+		}
+		if !got {
+			if commitErr == nil {
+				commitErr = runCtx.Err()
+			}
+			break
 		}
 		if commitErr != nil {
+			memBudget.release(slot.budget)
 			break
 		}
 		if slot.err != nil {
+			memBudget.release(slot.budget)
 			commitErr = slot.err
 			cancel()
+			memBudget.cond.L.Lock()
+			memBudget.cond.Broadcast()
+			memBudget.cond.L.Unlock()
 			break
 		}
 		if slot.canRaw {
-			if err := w.commitRawSlot(slot, onBytes); err != nil {
+			err := w.commitRawSlot(slot, onBytes)
+			memBudget.release(slot.budget)
+			if err != nil {
 				commitErr = err
 				cancel()
+				memBudget.cond.L.Lock()
+				memBudget.cond.Broadcast()
+				memBudget.cond.L.Unlock()
 				break
 			}
 			continue
 		}
+		memBudget.release(slot.budget)
 		if err := w.commitStreamingSlot(runCtx, slot.item, onBytes); err != nil {
 			commitErr = err
 			cancel()
+			memBudget.cond.L.Lock()
+			memBudget.cond.Broadcast()
+			memBudget.cond.L.Unlock()
 			break
 		}
 	}
 
 	cancel()
+	memBudget.cond.L.Lock()
+	memBudget.cond.Broadcast()
+	memBudget.cond.L.Unlock()
 	wg.Wait()
 	return commitErr
 }
 
 func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem) compressedBatchSlot {
 	hdr := it.Header
-	if !hdr.Mode.IsRegular() || it.Open == nil || hdr.UncompressedSize < 0 || hdr.UncompressedSize > parallelRawMaxBytes ||
-		(w.opts.Encryption == vfs.EncryptAES256 && len(w.pwd) > 0) {
+	if !hdr.Mode.IsRegular() || it.Open == nil || hdr.UncompressedSize < 0 || hdr.UncompressedSize > parallelRawMaxBytes {
 		return compressedBatchSlot{item: it, canRaw: false}
 	}
 
@@ -717,89 +868,102 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 		return compressedBatchSlot{item: it, canRaw: false}
 	}
 
-	crc := crc32.ChecksumIEEE(rawBytes)
+	wantAES := w.opts.Encryption == vfs.EncryptAES256 && len(w.pwd) > 0
+	var crc uint32
+	if !wantAES {
+		crc = crc32.ChecksumIEEE(rawBytes)
+	}
 	cleanPath := strings.TrimPrefix(strings.ReplaceAll(hdr.Path, "\\", "/"), "/")
 	chosenMethod := w.method
 	if hdr.ForceStore || vfs.IsIncompressibleExt(cleanPath) || len(rawBytes) == 0 {
 		chosenMethod = MethodStore
 	}
 
+	var payload []byte
+	actualMethod := chosenMethod
+
 	if chosenMethod == MethodStore {
-		return compressedBatchSlot{
-			item:     it,
-			canRaw:   true,
-			rawLen:   uint64(len(rawBytes)),
-			crc:      crc,
-			method:   MethodStore,
-			compData: rawBytes,
-		}
-	}
+		payload = rawBytes
+	} else {
+		var compBuf bytes.Buffer
+		compBuf.Grow(max(len(rawBytes)/2, 64))
 
-	var compBuf bytes.Buffer
-	compBuf.Grow(max(len(rawBytes)/2, 64))
+		switch chosenMethod {
+		case MethodZstd:
+			var enc *zstd.Encoder
+			if w.level >= 3 && w.level <= 6 {
+				enc, _ = zstdEncFastPool.Get().(*zstd.Encoder)
+			}
+			if enc != nil {
+				enc.Reset(&compBuf)
+				_, wErr := enc.Write(rawBytes)
+				cErr := enc.Close()
+				zstdEncFastPool.Put(enc)
+				if wErr != nil {
+					return compressedBatchSlot{item: it, err: wErr}
+				}
+				if cErr != nil {
+					return compressedBatchSlot{item: it, err: cErr}
+				}
+			} else {
+				encLvl := zstd.SpeedDefault
+				if w.level >= 7 {
+					encLvl = zstd.SpeedBetterCompression
+				} else if w.level > 0 && w.level <= 2 {
+					encLvl = zstd.SpeedFastest
+				}
+				zw, err := zstd.NewWriter(&compBuf, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(1))
+				if err != nil {
+					return compressedBatchSlot{item: it, err: err}
+				}
+				if _, err := zw.Write(rawBytes); err != nil {
+					_ = zw.Close()
+					return compressedBatchSlot{item: it, err: err}
+				}
+				if err := zw.Close(); err != nil {
+					return compressedBatchSlot{item: it, err: err}
+				}
+			}
 
-	switch chosenMethod {
-	case MethodZstd:
-		var enc *zstd.Encoder
-		if w.level >= 3 && w.level <= 6 {
-			enc, _ = zstdEncFastPool.Get().(*zstd.Encoder)
-		}
-		if enc != nil {
-			enc.Reset(&compBuf)
-			_, wErr := enc.Write(rawBytes)
-			cErr := enc.Close()
-			zstdEncFastPool.Put(enc)
+		default:
+			fw, idx, err := acquireFlateWriter(&compBuf, w.level)
+			if err != nil {
+				return compressedBatchSlot{item: it, err: err}
+			}
+			_, wErr := fw.Write(rawBytes)
+			cErr := fw.Close()
+			releaseFlateWriter(fw, idx)
 			if wErr != nil {
 				return compressedBatchSlot{item: it, err: wErr}
 			}
 			if cErr != nil {
 				return compressedBatchSlot{item: it, err: cErr}
 			}
-		} else {
-			encLvl := zstd.SpeedDefault
-			if w.level >= 7 {
-				encLvl = zstd.SpeedBetterCompression
-			} else if w.level > 0 && w.level <= 2 {
-				encLvl = zstd.SpeedFastest
-			}
-			zw, err := zstd.NewWriter(&compBuf, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(1))
-			if err != nil {
-				return compressedBatchSlot{item: it, err: err}
-			}
-			if _, err := zw.Write(rawBytes); err != nil {
-				_ = zw.Close()
-				return compressedBatchSlot{item: it, err: err}
-			}
-			if err := zw.Close(); err != nil {
-				return compressedBatchSlot{item: it, err: err}
-			}
 		}
 
-	default:
-		fw, idx, err := acquireFlateWriter(&compBuf, w.level)
-		if err != nil {
-			return compressedBatchSlot{item: it, err: err}
-		}
-		_, wErr := fw.Write(rawBytes)
-		cErr := fw.Close()
-		releaseFlateWriter(fw, idx)
-		if wErr != nil {
-			return compressedBatchSlot{item: it, err: wErr}
-		}
-		if cErr != nil {
-			return compressedBatchSlot{item: it, err: cErr}
+		// If compressed payload is not smaller than raw, store uncompressed automatically.
+		if compBuf.Len() >= len(rawBytes) {
+			actualMethod = MethodStore
+			payload = rawBytes
+		} else {
+			payload = compBuf.Bytes()
 		}
 	}
 
-	// If compressed payload is not smaller than raw, store uncompressed automatically!
-	if compBuf.Len() >= len(rawBytes) {
+	if wantAES {
+		encBlob, encErr := encryptWinZipAESPayload(payload, w.pwd, AES256)
+		if encErr != nil {
+			return compressedBatchSlot{item: it, err: encErr}
+		}
 		return compressedBatchSlot{
-			item:     it,
-			canRaw:   true,
-			rawLen:   uint64(len(rawBytes)),
-			crc:      crc,
-			method:   MethodStore,
-			compData: rawBytes,
+			item:         it,
+			canRaw:       true,
+			rawLen:       uint64(len(rawBytes)),
+			crc:          0,
+			method:       MethodWinZipAES,
+			actualMethod: actualMethod,
+			encryptedAES: true,
+			compData:     encBlob,
 		}
 	}
 
@@ -808,8 +972,8 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 		canRaw:   true,
 		rawLen:   uint64(len(rawBytes)),
 		crc:      crc,
-		method:   chosenMethod,
-		compData: compBuf.Bytes(),
+		method:   actualMethod,
+		compData: payload,
 	}
 }
 
@@ -826,6 +990,20 @@ func (w *archiveWriter) commitRawSlot(slot compressedBatchSlot, onBytes func(raw
 	}
 	if hdr.Mode != 0 {
 		fh.SetMode(hdr.Mode)
+	}
+	if slot.encryptedAES {
+		prepareRawAESHeader(fh, WinZipExtra{
+			Version:      AE2,
+			Strength:     AES256,
+			ActualMethod: slot.actualMethod,
+		}, false)
+	} else {
+		if !hdr.ModTime.IsZero() {
+			fh.SetModTime(hdr.ModTime)
+		}
+		if requiresUTF8Flag(cleanPath) {
+			fh.Flags |= flagUTF8
+		}
 	}
 	rw, err := w.zw.CreateRaw(fh)
 	if err != nil {

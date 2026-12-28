@@ -172,3 +172,79 @@ func TestHighFileCountParallelZipAndTarNoDeadlockRegression(t *testing.T) {
 		}
 	}
 }
+
+func TestMeasureZipRawCopyMutationProfile(t *testing.T) {
+	if os.Getenv("PV_PERF_MEASURE") == "" {
+		t.Skip("set PV_PERF_MEASURE=1 to print raw-copy mutation profile")
+	}
+
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "dataset")
+	rng := rand.New(rand.NewPCG(42, 99))
+	chunk := make([]byte, 64<<10)
+	for i := range chunk {
+		chunk[i] = byte('a' + (i+rng.IntN(13))%26)
+	}
+	for d := range 40 {
+		dirPath := filepath.Join(srcDir, fmt.Sprintf("pkg_%02d/sub", d))
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for f := range 100 {
+			sz := 512 + ((d*100+f)*37)%4096
+			if err := os.WriteFile(filepath.Join(dirPath, fmt.Sprintf("file_%03d.go", f)), chunk[:sz], 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	bigFile := filepath.Join(srcDir, "payload_32m.bin")
+	if err := os.WriteFile(bigFile, bytes.Repeat(chunk, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	for _, encrypted := range []bool{false, true} {
+		label := "Plain .zip (RawCopy)"
+		wOpts := vfs.WriteOptions{CodecID: "deflate", Level: 5}
+		if encrypted {
+			label = "AES-256 .zip (RawCopy)"
+			wOpts.Encryption = vfs.EncryptAES256
+			wOpts.Password = []byte("secret123")
+		}
+		arcPath := filepath.Join(tmp, fmt.Sprintf("mut_%v.zip", encrypted))
+		tPack := time.Now()
+		res, err := engine.ExecutePack(ctx, engine.PackJob{
+			OutputPath: arcPath,
+			Inputs:     []string{srcDir},
+			WriteOpts:  wOpts,
+		})
+		packDur := time.Since(tPack)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sess := engine.NewSession()
+		if err := sess.OpenRootFile(ctx, arcPath, nil); err != nil {
+			sess.Close()
+			t.Fatal(err)
+		}
+		tRen := time.Now()
+		if _, err := sess.RenamePathInActive(ctx, "dataset/payload_32m.bin", "renamed_32m.bin", nil, nil); err != nil {
+			sess.Close()
+			t.Fatal(err)
+		}
+		renDur := time.Since(tRen)
+
+		tDel := time.Now()
+		if _, err := sess.DeletePathsFromActive(ctx, []string{"dataset/renamed_32m.bin"}, nil, nil); err != nil {
+			sess.Close()
+			t.Fatal(err)
+		}
+		delDur := time.Since(tDel)
+		sess.Close()
+
+		rawMB := float64(res.RawBytes) / (1024.0 * 1024.0)
+		t.Logf("%-24s | Entries=%d (%.1f MiB) | Pack=%v | RawCopy Rename=%v | RawCopy Delete=%v",
+			label, res.EntriesCount, rawMB, packDur.Round(time.Millisecond), renDur.Round(time.Millisecond), delDur.Round(time.Millisecond))
+	}
+}

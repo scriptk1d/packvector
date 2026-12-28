@@ -6,10 +6,13 @@ package packvector_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/scriptk1d/packvector/internal/cli"
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/brotli"
@@ -592,4 +596,227 @@ file:
 
 func fmtTokens(n int) string {
 	return string([]byte{'0' + byte((n/10)%10), '0' + byte(n%10)})
+}
+
+func TestParallelXZBlockIndexDecompressionAndEarlyClose(t *testing.T) {
+	sc, ok := codec.Get("xz")
+	if !ok {
+		t.Fatal("xz codec not registered")
+	}
+	raCodec, ok := sc.(codec.RandomAccessStreamCodec)
+	if !ok {
+		t.Fatal("xz codec must implement RandomAccessStreamCodec")
+	}
+
+	// Build a 9 MiB realistic semi-compressible payload spanning multiple parallel XZ blocks.
+	rng := rand.New(rand.NewPCG(7, 13))
+	raw := make([]byte, 9<<20)
+	for i := 0; i < len(raw); i += 64 {
+		v := byte('A' + (i/64+rng.IntN(5))%26)
+		for j := 0; j < 64 && i+j < len(raw); j++ {
+			if j%11 == 0 {
+				raw[i+j] = byte(rng.IntN(256))
+			} else {
+				raw[i+j] = v
+			}
+		}
+	}
+	wantSum := sha256.Sum256(raw)
+
+	// 1. PackVector multi-stream XZ (level 2 fast & level 5 BinaryTree) -> parallel NewReaderAt parity + early Close().
+	for _, lvl := range []int{2, 5} {
+		var buf bytes.Buffer
+		w, err := sc.NewWriter(&buf, codec.Options{Level: lvl, Concurrency: 4})
+		if err != nil {
+			t.Fatalf("xz NewWriter level %d: %v", lvl, err)
+		}
+		if _, err := w.Write(raw); err != nil {
+			t.Fatalf("xz Write level %d: %v", lvl, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("xz Close level %d: %v", lvl, err)
+		}
+
+		compBytes := buf.Bytes()
+		rc, err := raCodec.NewReaderAt(bytes.NewReader(compBytes), int64(len(compBytes)), 4)
+		if err != nil {
+			t.Fatalf("xz NewReaderAt level %d: %v", lvl, err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("xz parallel ReadAll level %d: %v", lvl, err)
+		}
+		if sha256.Sum256(got) != wantSum {
+			t.Fatalf("xz parallel round-trip checksum mismatch at level %d (len=%d want=%d)", lvl, len(got), len(raw))
+		}
+
+		// Verify early Close() after reading only 4 KiB exits cleanly with zero deadlock.
+		earlyRC, err := raCodec.NewReaderAt(bytes.NewReader(compBytes), int64(len(compBytes)), 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var head [4096]byte
+		if _, err := io.ReadFull(earlyRC, head[:]); err != nil {
+			t.Fatalf("xz early read: %v", err)
+		}
+		if !bytes.Equal(head[:], raw[:4096]) {
+			t.Fatal("xz early head bytes mismatch")
+		}
+		if err := earlyRC.Close(); err != nil {
+			t.Fatalf("xz early Close: %v", err)
+		}
+	}
+
+	// 2. Cross-verify single-stream multi-block XZ created by system `xz -T0 --block-size=2M` if available.
+	if xzBin, err := exec.LookPath("xz"); err == nil {
+		cmd := exec.Command(xzBin, "-T0", "-3", "--block-size=2M", "-c")
+		cmd.Stdin = bytes.NewReader(raw)
+		multiBlockXZ, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("system xz -T0 failed: %v", err)
+		}
+		rc, err := raCodec.NewReaderAt(bytes.NewReader(multiBlockXZ), int64(len(multiBlockXZ)), 4)
+		if err != nil {
+			t.Fatalf("parallel decode system multi-block xz: %v", err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read system multi-block xz: %v", err)
+		}
+		if sha256.Sum256(got) != wantSum {
+			t.Fatalf("system multi-block xz checksum mismatch (got %d bytes, want %d)", len(got), len(raw))
+		}
+	}
+}
+
+func TestSinglePassDirectExtractSmartRootMergeAndZipSlip(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	// Build both single-root and scattered-root inputs.
+	singleSrc := filepath.Join(tmp, "app_root")
+	if err := os.MkdirAll(filepath.Join(singleSrc, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload1 := bytes.Repeat([]byte("single-pass-direct-extract-payload\n"), 500)
+	payload2 := []byte("scattered file beta\n")
+	if err := os.WriteFile(filepath.Join(singleSrc, "bin", "tool.txt"), payload1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scatterA := filepath.Join(tmp, "alpha.txt")
+	scatterB := filepath.Join(tmp, "beta.txt")
+	if err := os.WriteFile(scatterA, payload1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scatterB, payload2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ext := range []string{".tar.zst", ".tar.gz", ".tar.xz", ".cpio.zst"} {
+		t.Run("single_root"+ext, func(t *testing.T) {
+			arc := filepath.Join(tmp, "single"+ext)
+			if _, err := engine.ExecutePack(ctx, engine.PackJob{
+				OutputPath: arc,
+				Inputs:     []string{singleSrc},
+				WriteOpts:  vfs.WriteOptions{Level: 3},
+			}); err != nil {
+				t.Fatalf("pack %s: %v", ext, err)
+			}
+
+			outDir := filepath.Join(tmp, "out_single_"+strings.TrimPrefix(ext, "."))
+			tel := engine.NewTelemetry()
+			res, err := engine.ExecuteDirectFileExtract(ctx, arc, engine.DirectExtractJob{
+				BaseDestDir: outDir,
+				UseSmartDir: true,
+				Telemetry:   tel,
+				WriterOpts:  security.RootWriterOptions{FastOverwrite: true},
+			})
+			if err != nil {
+				t.Fatalf("direct extract %s: %v", ext, err)
+			}
+			if res.WrappedInSub {
+				t.Fatalf("expected single-root %s not to wrap in subdir", ext)
+			}
+			got, err := os.ReadFile(filepath.Join(outDir, "app_root", "bin", "tool.txt"))
+			if err != nil || !bytes.Equal(got, payload1) {
+				t.Fatalf("single-root %s content mismatch (err=%v)", ext, err)
+			}
+
+			// Extract a second time into the same destination to exercise mergeMoveDirectoryContents cleanly.
+			res2, err := engine.ExecuteDirectFileExtract(ctx, arc, engine.DirectExtractJob{
+				BaseDestDir: outDir,
+				UseSmartDir: true,
+				WriterOpts:  security.RootWriterOptions{FastOverwrite: true},
+			})
+			if err != nil || res2.WrappedInSub {
+				t.Fatalf("second direct extract merge %s failed: %+v err=%v", ext, res2, err)
+			}
+		})
+
+		t.Run("scattered_root"+ext, func(t *testing.T) {
+			arc := filepath.Join(tmp, "scattered"+ext)
+			if _, err := engine.ExecutePack(ctx, engine.PackJob{
+				OutputPath: arc,
+				Inputs:     []string{scatterA, scatterB},
+				WriteOpts:  vfs.WriteOptions{Level: 3},
+			}); err != nil {
+				t.Fatalf("pack scattered %s: %v", ext, err)
+			}
+
+			outDir := filepath.Join(tmp, "out_scat_"+strings.TrimPrefix(ext, "."))
+			res, err := engine.ExecuteDirectFileExtract(ctx, arc, engine.DirectExtractJob{
+				BaseDestDir: outDir,
+				UseSmartDir: true,
+				WriterOpts:  security.RootWriterOptions{FastOverwrite: true},
+			})
+			if err != nil {
+				t.Fatalf("direct extract scattered %s: %v", ext, err)
+			}
+			if !res.WrappedInSub || filepath.Base(res.FinalDestDir) != "scattered" {
+				t.Fatalf("expected scattered %s wrapped into 'scattered', got %+v", ext, res)
+			}
+			gotB, err := os.ReadFile(filepath.Join(res.FinalDestDir, "beta.txt"))
+			if err != nil || !bytes.Equal(gotB, payload2) {
+				t.Fatalf("scattered %s beta.txt mismatch (err=%v)", ext, err)
+			}
+		})
+	}
+
+	// Verify ZipSlip traversal inside a compressed .tar.zst is blocked during single-pass extraction.
+	malArc := filepath.Join(tmp, "malicious.tar.zst")
+	f, err := os.Create(malArc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aw, err := vfs.DefaultRegistry.Create(ctx, "tar", f, vfs.WriteOptions{CodecID: "zstd", Level: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ew1, _ := aw.CreateEntry(ctx, vfs.EntryHeader{Path: "../../escape.txt", UncompressedSize: 4, Mode: 0o644})
+	_, _ = ew1.Write([]byte("evil"))
+	_ = ew1.Close()
+	ew2, _ := aw.CreateEntry(ctx, vfs.EntryHeader{Path: "safe.txt", UncompressedSize: 2, Mode: 0o644})
+	_, _ = ew2.Write([]byte("ok"))
+	_ = ew2.Close()
+	_ = aw.Close()
+	_ = f.Close()
+
+	malOut := filepath.Join(tmp, "mal_out")
+	res, err := engine.ExecuteDirectFileExtract(ctx, malArc, engine.DirectExtractJob{
+		BaseDestDir: malOut,
+		UseSmartDir: true,
+		WriterOpts:  security.RootWriterOptions{StrictThreats: false, FastOverwrite: true},
+	})
+	if err != nil {
+		t.Fatalf("non-strict direct extract failed: %v", err)
+	}
+	if res.SkippedThreats != 1 {
+		t.Fatalf("expected 1 skipped threat on direct extract, got %d", res.SkippedThreats)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "escape.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ZipSlip file escaped staging directory!")
+	}
 }

@@ -420,34 +420,24 @@ func buildLayerFrameWithProgress(
 		return nil, err
 	}
 
-	var (
-		audit security.AuditReport
-		idx   *layerIndex
-		wg    sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if maxBombRatio <= 0 {
-			maxBombRatio = 200.0
-		}
-		audit = security.ScanEntriesWithEngine(entries, maxBombRatio, rules)
-	}()
-	go func() {
-		defer wg.Done()
-		if onProg != nil {
-			onProg(LoadProgress{
-				ArchiveName:  name,
-				Stage:        "Building O(1) virtual directory tree index...",
-				Percent:      90,
-				BytesRead:    archiveBytes,
-				BytesTotal:   archiveBytes,
-				EntriesFound: entryCount,
-			})
-		}
-		idx = buildLayerIndex(entries)
-	}()
-	wg.Wait()
+	if maxBombRatio <= 0 {
+		maxBombRatio = 200.0
+	}
+	audit := security.ScanEntriesWithEngine(entries, maxBombRatio, rules)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if onProg != nil {
+		onProg(LoadProgress{
+			ArchiveName:  name,
+			Stage:        "Building O(1) virtual directory tree index...",
+			Percent:      90,
+			BytesRead:    archiveBytes,
+			BytesTotal:   archiveBytes,
+			EntriesFound: entryCount,
+		})
+	}
+	idx := buildLayerIndex(entries)
 
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -120,6 +120,15 @@ func PlanSmartRoot(baseDestDir, archiveName string, entries []vfs.Entry) (SmartR
 		}, nil
 	}
 
+	return SmartRootPlan{
+		FinalDestDir: ChooseSmartRootSubdir(baseDestDir, archiveName),
+		WrappedInSub: true,
+	}, nil
+}
+
+// ChooseSmartRootSubdir derives a collision-safe destination subfolder under baseDestDir
+// from the stripped archive stem.
+func ChooseSmartRootSubdir(baseDestDir, archiveName string) string {
 	stem := StripArchiveExtensions(filepath.Base(archiveName))
 	candidate := filepath.Join(baseDestDir, stem)
 	for seq := 2; seq < 1000; seq++ {
@@ -129,10 +138,7 @@ func PlanSmartRoot(baseDestDir, archiveName string, entries []vfs.Entry) (SmartR
 		}
 		candidate = filepath.Join(baseDestDir, fmt.Sprintf("%s-%d", stem, seq))
 	}
-	return SmartRootPlan{
-		FinalDestDir: candidate,
-		WrappedInSub: true,
-	}, nil
+	return candidate
 }
 
 // StripArchiveExtensions removes single or compound archive extensions to derive a clean folder stem.

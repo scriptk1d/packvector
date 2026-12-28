@@ -140,8 +140,7 @@ func executeHUDJob(
 	hud *pvui.HUDCapsuleState,
 	pwdCh <-chan string,
 ) {
-	sess := engine.NewSession()
-	defer sess.Close()
+	tel := engine.NewTelemetry()
 
 	pwdProv := func(pCtx context.Context, _ vfs.PasswordRequest) ([]byte, error) {
 		c.Post(func() {
@@ -160,29 +159,30 @@ func executeHUDJob(
 		}
 	}
 
-	if err := sess.OpenRootFile(ctx, hud.ArchivePath, pwdProv); err != nil {
-		c.Post(func() {
-			hud.Phase.Set(pvui.HUDError)
-			hud.ErrorText.Set(err.Error())
-			win.SetSize(440, 168)
-		})
-		return
-	}
-
 	var lastHUDPostNs atomic.Int64
-	res, err := sess.ExtractActive(ctx, hud.DestDir, true, nil, security.RootWriterOptions{
-		FastOverwrite: true,
-		OnProgress: func(_, _ int64) {
-			now := time.Now().UnixNano()
-			prev := lastHUDPostNs.Load()
-			if now-prev < int64(40*time.Millisecond) || !lastHUDPostNs.CompareAndSwap(prev, now) {
-				return
-			}
-			snap := sess.Telemetry().Snapshot()
-			c.Post(func() {
-				hud.Percent.Set(float32(snap.ProgressRatio * 100.0))
-				hud.DetailLine.Set(fmt.Sprintf("%.1f MB/s · %d/%d files", snap.MBPerSec, snap.FilesDone, snap.FilesTotal))
-			})
+	res, err := engine.ExecuteDirectFileExtract(ctx, hud.ArchivePath, engine.DirectExtractJob{
+		BaseDestDir: hud.DestDir,
+		UseSmartDir: true,
+		Password:    pwdProv,
+		Telemetry:   tel,
+		WriterOpts: security.RootWriterOptions{
+			FastOverwrite: true,
+			OnProgress: func(_, _ int64) {
+				now := time.Now().UnixNano()
+				prev := lastHUDPostNs.Load()
+				if now-prev < int64(40*time.Millisecond) || !lastHUDPostNs.CompareAndSwap(prev, now) {
+					return
+				}
+				snap := tel.Snapshot()
+				c.Post(func() {
+					hud.Percent.Set(float32(snap.ProgressRatio * 100.0))
+					if snap.FilesTotal > 0 {
+						hud.DetailLine.Set(fmt.Sprintf("%.1f MB/s · %d/%d files", snap.MBPerSec, snap.FilesDone, snap.FilesTotal))
+					} else {
+						hud.DetailLine.Set(fmt.Sprintf("%.1f MB/s · %d files", snap.MBPerSec, snap.FilesDone))
+					}
+				})
+			},
 		},
 	})
 	if err != nil {

@@ -89,6 +89,15 @@ type FormatDriver interface {
 	Create(ctx context.Context, w io.Writer, opts WriteOptions) (ArchiveWriter, error)
 }
 
+// DirectExtractDriver is an optional extension implemented by sequential compressed containers
+// (such as .tar.zst, .tar.gz, .tar.xz, .cpio.*) that can stream all entries straight into an EntrySink
+// in one decompression pass without pre-scanning the archive to build a metadata index.
+type DirectExtractDriver interface {
+	FormatDriver
+	CanDirectExtract(ctx context.Context, p ProbeContext) bool
+	ExtractDirect(ctx context.Context, r io.ReaderAt, opts OpenOptions, sink EntrySink) error
+}
+
 // Registry stores FormatDrivers in thread-safe form and dispatches magic/extension probing.
 type Registry struct {
 	mu      sync.RWMutex
@@ -158,6 +167,32 @@ func BuildProbeContext(name string, size int64, r io.ReaderAt) ProbeContext {
 		p.Trailer = tail[:tn]
 	}
 	return p
+}
+
+// ResolveDirectExtract checks whether the highest-scoring FormatDriver for r supports
+// single-pass streaming extraction without an upfront full-stream index scan.
+func (reg *Registry) ResolveDirectExtract(ctx context.Context, r io.ReaderAt, opts OpenOptions) (DirectExtractDriver, bool) {
+	probe := BuildProbeContext(opts.Name, opts.Size, r)
+
+	var (
+		bestDrv   FormatDriver
+		bestScore int
+	)
+	for _, drv := range reg.Drivers() {
+		sc := drv.Probe(ctx, probe)
+		if sc > bestScore || (sc > 0 && sc == bestScore && (bestDrv == nil || drv.ID() < bestDrv.ID())) {
+			bestDrv = drv
+			bestScore = sc
+		}
+	}
+	if bestDrv == nil {
+		return nil, false
+	}
+	dd, ok := bestDrv.(DirectExtractDriver)
+	if !ok || !dd.CanDirectExtract(ctx, probe) {
+		return nil, false
+	}
+	return dd, true
 }
 
 // Open probes all registered drivers in score order and opens the best-matching archive.

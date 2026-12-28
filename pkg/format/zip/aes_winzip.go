@@ -21,7 +21,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/klauspost/compress/flate"
 	kpzip "github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -391,9 +390,15 @@ func wrapInnerDecompressor(r io.Reader, method uint16) (io.ReadCloser, error) {
 	case MethodStore:
 		return io.NopCloser(r), nil
 	case MethodDeflate:
-		return flate.NewReader(r), nil
+		return acquireFlateReader(r), nil
 	case MethodZstd:
-		dec, err := zstd.NewReader(r)
+		if pooled, _ := zstdDecPool.Get().(*zstd.Decoder); pooled != nil {
+			if err := pooled.Reset(r); err == nil {
+				return &pooledZstdReader{dec: pooled}, nil
+			}
+			pooled.Close()
+		}
+		dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			return nil, err
 		}
@@ -401,6 +406,53 @@ func wrapInnerDecompressor(r io.Reader, method uint16) (io.ReadCloser, error) {
 	default:
 		return nil, fmt.Errorf("%w: method %d", ErrUnsupportedCodec, method)
 	}
+}
+
+// encryptWinZipAESPayload encrypts an already-compressed payload into a complete WinZip AE-2 blob
+// (salt || pwv || AES-CTR ciphertext || HMAC-SHA1-80 tag) in one stateless call safe for multi-core workers.
+func encryptWinZipAESPayload(plainComp []byte, password []byte, strength AESStrength) ([]byte, error) {
+	if len(password) == 0 {
+		return nil, vfs.ErrPasswordRequired
+	}
+	saltLen, err := strength.SaltLen()
+	if err != nil {
+		return nil, err
+	}
+
+	totalLen := saltLen + pwvLen + len(plainComp) + hmacTagLen
+	out := make([]byte, totalLen)
+	salt := out[:saltLen]
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, err
+	}
+
+	aesKey, hmacKey, pwv, err := deriveWinZipKeys(password, salt, strength)
+	if err != nil {
+		return nil, err
+	}
+	ctr, err := newWinZipCTR(aesKey)
+	clear(aesKey)
+	if err != nil {
+		clear(hmacKey)
+		return nil, err
+	}
+
+	copy(out[saltLen:saltLen+pwvLen], pwv[:])
+	cipherStart := saltLen + pwvLen
+	cipherEnd := cipherStart + len(plainComp)
+	cipherSlice := out[cipherStart:cipherEnd]
+	if len(plainComp) > 0 {
+		ctr.XORKeyStream(cipherSlice, plainComp)
+	}
+
+	mac := hmac.New(sha1.New, hmacKey)
+	clear(hmacKey)
+	if len(cipherSlice) > 0 {
+		mac.Write(cipherSlice)
+	}
+	var tagBuf [20]byte
+	copy(out[cipherEnd:], mac.Sum(tagBuf[:0])[:hmacTagLen])
+	return out, nil
 }
 
 // CreateWinZipAES opens a streaming WinZip AE-2 (AES-256) writer over zw.CreateRaw(fh).
@@ -568,10 +620,11 @@ func wrapInnerCompressor(w io.Writer, method uint16, level int) (io.WriteCloser,
 	case MethodStore:
 		return nopWriteCloser{w}, nil
 	case MethodDeflate:
-		if level < flate.HuffmanOnly || level > flate.BestCompression {
-			level = flate.DefaultCompression
+		fw, idx, err := acquireFlateWriter(w, level)
+		if err != nil {
+			return nil, err
 		}
-		return flate.NewWriter(w, level)
+		return &pooledFlateWriteCloser{fw: fw, idx: idx}, nil
 	case MethodZstd:
 		encLevel := zstd.SpeedDefault
 		if level >= 7 {

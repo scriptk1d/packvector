@@ -4,12 +4,16 @@
 package engine_test
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	kpzip "github.com/klauspost/compress/zip"
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -271,5 +275,134 @@ func TestYAMLRuleEngineFullCRUDAndExportRoundTrip(t *testing.T) {
 	}
 	if _, ok := eng.GetRule("PV-CUSTOM-BACKDOOR-01"); ok {
 		t.Fatal("expected deleted rule to be absent")
+	}
+}
+
+func readRawZipEntryBytes(t *testing.T, zipPath, entryName string) []byte {
+	t.Helper()
+	zr, err := kpzip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open raw zip %s: %v", zipPath, err)
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Name == entryName {
+			rc, err := f.OpenRaw()
+			if err != nil {
+				t.Fatalf("OpenRaw %s: %v", entryName, err)
+			}
+			raw, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatalf("read raw %s: %v", entryName, err)
+			}
+			return raw
+		}
+	}
+	t.Fatalf("entry %q not found in %s", entryName, zipPath)
+	return nil
+}
+
+func TestParallelAES256ZipAndZeroRecompressionRawCopy(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	srcDir := filepath.Join(tmp, "vault")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	largePayload := bytes.Repeat([]byte("PackVector parallel WinZip AE-2 AES-256 test payload!\n"), 20000)
+	smallPayload := []byte("top secret config line = 99\n")
+	if err := os.WriteFile(filepath.Join(srcDir, "big.dat"), largePayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "secret.conf"), smallPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "delete_me.txt"), []byte("ephemeral"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pwd := "parallel-aes256-test!"
+	encZip := filepath.Join(tmp, "vault.zip")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: encZip,
+		Inputs:     []string{srcDir},
+		WriteOpts: vfs.WriteOptions{
+			CodecID:    "deflate",
+			Level:      5,
+			Encryption: vfs.EncryptAES256,
+			Password:   []byte(pwd),
+		},
+	}); err != nil {
+		t.Fatalf("parallel AES-256 pack failed: %v", err)
+	}
+
+	// Capture exact raw encrypted bytes (salt + pwv + ciphertext + HMAC) of vault/big.dat BEFORE mutations.
+	rawBigBefore := readRawZipEntryBytes(t, encZip, "vault/big.dat")
+	rawSecretBefore := readRawZipEntryBytes(t, encZip, "vault/sub/secret.conf")
+
+	// Cross-verify parallel WinZip AE-2 output with official 7zz if installed.
+	if bin7z, err := exec.LookPath("7zz"); err == nil {
+		out7z := filepath.Join(tmp, "out_7zz")
+		if err := os.MkdirAll(out7z, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(bin7z, "x", "-y", "-p"+pwd, "-o"+out7z, encZip).CombinedOutput()
+		if err != nil {
+			t.Fatalf("7zz failed to decrypt PackVector parallel AES-256 zip: %v\n%s", err, string(out))
+		}
+		got, err := os.ReadFile(filepath.Join(out7z, "vault", "big.dat"))
+		if err != nil || !bytes.Equal(got, largePayload) {
+			t.Fatalf("7zz decrypted payload mismatch (err=%v)", err)
+		}
+	}
+
+	// Perform Delete, Rename, Mkdir, and Comment on the encrypted ZIP with pwd == nil!
+	// Because Raw Copy copies untouched encrypted entries verbatim, NO password prompt or re-encryption occurs.
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, encZip, nil); err != nil {
+		t.Fatalf("open encrypted zip: %v", err)
+	}
+	if _, err := sess.DeletePathsFromActive(ctx, []string{"vault/delete_me.txt"}, nil, nil); err != nil {
+		t.Fatalf("raw-copy delete on encrypted zip: %v", err)
+	}
+	if _, err := sess.RenamePathInActive(ctx, "vault/sub/secret.conf", "renamed_secret.conf", nil, nil); err != nil {
+		t.Fatalf("raw-copy rename on encrypted zip: %v", err)
+	}
+	if err := sess.SetActiveComment(ctx, "raw-copied encrypted archive", nil, nil); err != nil {
+		t.Fatalf("raw-copy set comment on encrypted zip: %v", err)
+	}
+
+	// Verify untouched AND renamed encrypted entries have BIT-IDENTICAL raw ciphertext (proving zero re-encryption!).
+	rawBigAfter := readRawZipEntryBytes(t, encZip, "vault/big.dat")
+	rawSecretAfter := readRawZipEntryBytes(t, encZip, "vault/sub/renamed_secret.conf")
+	if !bytes.Equal(rawBigBefore, rawBigAfter) {
+		t.Fatal("expected vault/big.dat raw bytes to be bit-identical after raw-copy mutation")
+	}
+	if !bytes.Equal(rawSecretBefore, rawSecretAfter) {
+		t.Fatal("expected renamed vault/sub/renamed_secret.conf raw bytes to be bit-identical after raw-copy rename")
+	}
+
+	// Now add a new file to the encrypted ZIP (providing password only for the newly appended file) and verify full integrity!
+	extraFile := filepath.Join(tmp, "extra.txt")
+	if err := os.WriteFile(extraFile, []byte("newly added encrypted entry"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.AddPathsToActive(ctx, "vault", []string{extraFile}, vfs.StaticPassword(pwd), nil); err != nil {
+		t.Fatalf("add encrypted file via raw-copy + parallel batch: %v", err)
+	}
+	if !bytes.Equal(rawBigBefore, readRawZipEntryBytes(t, encZip, "vault/big.dat")) {
+		t.Fatal("expected vault/big.dat to remain bit-identical after appending extra.txt")
+	}
+
+	verifySess := engine.NewSession()
+	defer verifySess.Close()
+	if err := verifySess.OpenRootFile(ctx, encZip, vfs.StaticPassword(pwd)); err != nil {
+		t.Fatalf("reopen mutated encrypted zip: %v", err)
+	}
+	res, err := verifySess.TestActiveIntegrity(ctx, nil, nil)
+	if err != nil || len(res.FailedEntries) > 0 || res.TestedFiles != 3 {
+		t.Fatalf("integrity check on mutated encrypted zip failed: %+v err=%v", res, err)
 	}
 }

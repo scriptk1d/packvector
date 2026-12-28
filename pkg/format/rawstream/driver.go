@@ -131,6 +131,9 @@ func (r *archiveReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadClo
 	if id != 0 {
 		return nil, vfs.ErrEntryNotFound
 	}
+	if raCodec, ok := r.streamCodec.(codec.RandomAccessStreamCodec); ok && r.concurrency != 1 {
+		return raCodec.NewReaderAt(r.src, r.size, r.concurrency)
+	}
 	return r.streamCodec.NewReader(io.NewSectionReader(r.src, 0, r.size), r.concurrency)
 }
 

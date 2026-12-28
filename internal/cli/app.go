@@ -123,17 +123,15 @@ func runExtract(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return 2
 	}
 
-	sess := engine.NewSession()
-	defer sess.Close()
-	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
-		fmt.Fprintf(stderr, "packvector extract: %v\n", err)
-		return 1
-	}
-	if *enc != "" {
-		sess.SetCharset(*enc)
-	}
-	res, err := sess.ExtractActive(ctx, *outDir, *smart, nil, security.RootWriterOptions{
-		StrictThreats: *strict,
+	res, err := engine.ExecuteDirectFileExtract(ctx, fs.Arg(0), engine.DirectExtractJob{
+		BaseDestDir:     *outDir,
+		UseSmartDir:     *smart,
+		CharsetOverride: *enc,
+		Password:        vfs.StaticPassword(*pwd),
+		WriterOpts: security.RootWriterOptions{
+			StrictThreats: *strict,
+			FastOverwrite: true,
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector extract: %v\n", err)

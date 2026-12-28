@@ -32,7 +32,13 @@ func (Driver) NewReader(r io.Reader, concurrency int) (io.ReadCloser, error) {
 	if concurrency <= 0 {
 		concurrency = max(runtime.GOMAXPROCS(0), 1)
 	}
-	dec, err := kpzstd.NewReader(r, kpzstd.WithDecoderConcurrency(concurrency))
+	opts := []kpzstd.DOption{
+		kpzstd.WithDecoderConcurrency(concurrency),
+	}
+	if concurrency > 1 {
+		opts = append(opts, kpzstd.WithDecodeFramesConcurrently(8<<20))
+	}
+	dec, err := kpzstd.NewReader(r, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -57,8 +63,12 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 	default:
 		lvl = kpzstd.SpeedBestCompression
 	}
-	return kpzstd.NewWriter(w,
+	encOpts := []kpzstd.EOption{
 		kpzstd.WithEncoderLevel(lvl),
 		kpzstd.WithEncoderConcurrency(workers),
-	)
+	}
+	if workers > 1 {
+		encOpts = append(encOpts, kpzstd.WithConcurrentBlocks(true))
+	}
+	return kpzstd.NewWriter(w, encOpts...)
 }

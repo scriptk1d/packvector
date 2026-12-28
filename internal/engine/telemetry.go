@@ -25,12 +25,13 @@ type TelemetrySnapshot struct {
 
 // Telemetry aggregates lock-free atomic byte/file counters across worker goroutines.
 type Telemetry struct {
-	seq         atomic.Uint64
-	activeTasks atomic.Int32
-	bytesDone   atomic.Int64
-	bytesTotal  atomic.Int64
-	filesDone   atomic.Int64
-	filesTotal  atomic.Int64
+	seq              atomic.Uint64
+	activeTasks      atomic.Int32
+	bytesDone        atomic.Int64
+	bytesTotal       atomic.Int64
+	filesDone        atomic.Int64
+	filesTotal       atomic.Int64
+	progressHintBits atomic.Uint64
 
 	rateMu    sync.Mutex
 	lastTick  time.Time
@@ -50,12 +51,20 @@ func (t *Telemetry) BeginTask(totalBytes, totalFiles int64) {
 	t.filesDone.Store(0)
 	t.bytesTotal.Store(max(totalBytes, 0))
 	t.filesTotal.Store(max(totalFiles, 0))
+	t.progressHintBits.Store(0)
 	t.rateMu.Lock()
 	t.lastTick = time.Now()
 	t.lastBytes = 0
 	t.ewmaMBps = 0
 	t.rateMu.Unlock()
 	t.seq.Add(1)
+}
+
+// SetProgressHint records an estimated [0, 1] progress ratio for streaming tasks whose total
+// uncompressed size is unknown upfront (such as single-pass .tar.zst/.tar.xz extraction).
+func (t *Telemetry) SetProgressHint(ratio float64) {
+	clamped := min(max(ratio, 0), 1)
+	t.progressHintBits.Store(math.Float64bits(clamped))
 }
 
 // EndTask decrements active tasks and bumps the sequence counter.
@@ -92,6 +101,10 @@ func (t *Telemetry) Snapshot() TelemetrySnapshot {
 		ratio = min(float64(fDone)/float64(fTot), 1.0)
 	case active == 0 && (bDone > 0 || fDone > 0):
 		ratio = 1.0
+	default:
+		if bits := t.progressHintBits.Load(); bits != 0 {
+			ratio = math.Float64frombits(bits)
+		}
 	}
 
 	now := time.Now()

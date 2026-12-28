@@ -499,7 +499,7 @@ func (s *Session) ConvertOrEncryptActive(
 		tel:        s.telemetry,
 		onProg:     onProg,
 	}
-	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && wOpts.Encryption == vfs.EncryptNone && reader.Caps().Topology == vfs.TopologyRandomAccess {
+	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && reader.Caps().Topology == vfs.TopologyRandomAccess {
 		batchCh := make(chan vfs.BatchItem, min(len(entries), 128))
 		go func() {
 			defer close(batchCh)
@@ -642,9 +642,20 @@ func (s *Session) rewriteActiveInPlace(
 		}
 	}
 
-	// If existing ZIP entries were encrypted and no explicit overrideWriteOpts was passed,
-	// ensure we preserve AES-256 encryption by requesting the password up-front if not yet known.
-	if overrideWriteOpts == nil && formatID == "zip" && hadCrypt && len(wOpts.Password) == 0 {
+	allowRawCopy := overrideWriteOpts == nil
+	hasRegularAppend := false
+	for i := range appendItems {
+		if appendItems[i].hdr.Mode.IsRegular() {
+			hasRegularAppend = true
+			break
+		}
+	}
+
+	// If existing ZIP entries were encrypted and we must either re-encrypt (overrideWriteOpts != nil)
+	// or encrypt newly appended regular files, request the password up-front if not yet known.
+	// When performing raw-copy-only mutations (Delete / Rename / Comment / Mkdir) on an encrypted ZIP,
+	// existing encrypted entries are copied verbatim without requiring decryption or re-encryption.
+	if overrideWriteOpts == nil && formatID == "zip" && hadCrypt && len(wOpts.Password) == 0 && hasRegularAppend {
 		p, pErr := wrappingPwd(ctx, vfs.PasswordRequest{
 			ArchiveName: archName,
 			Attempt:     1,
@@ -692,52 +703,135 @@ func (s *Session) rewriteActiveInPlace(
 		onProg:     onProg,
 	}
 	if len(keepIDs) > 0 {
-		if err := reader.ExtractBatch(ctx, keepIDs, sink); err != nil {
-			_ = aw.Close()
-			return err
+		rawCopier, canRawCopy := aw.(vfs.RawEntryCopier)
+		if allowRawCopy && canRawCopy {
+			var fallbackIDs []vfs.EntryID
+			for _, id := range keepIDs {
+				if err := ctx.Err(); err != nil {
+					_ = aw.Close()
+					return err
+				}
+				hdr := hdrByID[id]
+				copied, rawB, rErr := rawCopier.CopyEntryRaw(ctx, reader, id, hdr)
+				if rErr != nil {
+					_ = aw.Close()
+					return rErr
+				}
+				if copied {
+					sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+				} else {
+					fallbackIDs = append(fallbackIDs, id)
+				}
+			}
+			if len(fallbackIDs) > 0 {
+				if err := reader.ExtractBatch(ctx, fallbackIDs, sink); err != nil {
+					_ = aw.Close()
+					return err
+				}
+			}
+		} else if bw, ok := aw.(vfs.BatchArchiveWriter); ok && reader.Caps().Topology == vfs.TopologyRandomAccess {
+			batchCh := make(chan vfs.BatchItem, min(len(keepIDs), 128))
+			go func() {
+				defer close(batchCh)
+				for _, id := range keepIDs {
+					entryID := id
+					hdr := hdrByID[entryID]
+					var openFn func(context.Context) (io.ReadCloser, error)
+					if hdr.Mode.IsRegular() {
+						openFn = func(c context.Context) (io.ReadCloser, error) {
+							return reader.OpenEntry(c, entryID)
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case batchCh <- vfs.BatchItem{Header: hdr, Open: openFn}:
+					}
+				}
+			}()
+			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
+				sink.addProgress(rawDelta, 1, "Processing across CPU cores...")
+			}); err != nil {
+				_ = aw.Close()
+				return err
+			}
+		} else {
+			if err := reader.ExtractBatch(ctx, keepIDs, sink); err != nil {
+				_ = aw.Close()
+				return err
+			}
 		}
 	}
 
-	buf := vfs.GetLargeBuf()
-	for _, item := range appendItems {
-		if err := ctx.Err(); err != nil {
-			vfs.PutLargeBuf(buf)
-			_ = aw.Close()
-			return err
-		}
-		ew, cErr := aw.CreateEntry(ctx, item.hdr)
-		if cErr != nil {
-			vfs.PutLargeBuf(buf)
-			_ = aw.Close()
-			return cErr
-		}
-		if item.diskPath != "" && item.hdr.Mode.IsRegular() {
-			sf, oErr := os.Open(item.diskPath)
-			if oErr != nil {
-				_ = ew.Close()
-				vfs.PutLargeBuf(buf)
+	if len(appendItems) > 0 {
+		if bw, ok := aw.(vfs.BatchArchiveWriter); ok {
+			batchCh := make(chan vfs.BatchItem, min(len(appendItems), 128))
+			go func() {
+				defer close(batchCh)
+				for _, it := range appendItems {
+					itemCopy := it
+					var openFn func(context.Context) (io.ReadCloser, error)
+					if itemCopy.diskPath != "" && itemCopy.hdr.Mode.IsRegular() {
+						openFn = func(_ context.Context) (io.ReadCloser, error) {
+							return os.Open(itemCopy.diskPath)
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case batchCh <- vfs.BatchItem{Header: itemCopy.hdr, Open: openFn}:
+					}
+				}
+			}()
+			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
+				sink.addProgress(rawDelta, 1, "Appending across CPU cores...")
+			}); err != nil {
 				_ = aw.Close()
-				return oErr
+				return err
 			}
-			n, cpErr := io.CopyBuffer(ew, sf, buf)
-			_ = sf.Close()
-			if cpErr != nil {
-				_ = ew.Close()
-				vfs.PutLargeBuf(buf)
-				_ = aw.Close()
-				return cpErr
-			}
-			sink.addProgress(n, 1, "Appending "+path.Base(item.hdr.Path)+"...")
 		} else {
-			sink.addProgress(0, 1, "Updating directory structure...")
-		}
-		if err := ew.Close(); err != nil {
+			buf := vfs.GetLargeBuf()
+			for _, item := range appendItems {
+				if err := ctx.Err(); err != nil {
+					vfs.PutLargeBuf(buf)
+					_ = aw.Close()
+					return err
+				}
+				ew, cErr := aw.CreateEntry(ctx, item.hdr)
+				if cErr != nil {
+					vfs.PutLargeBuf(buf)
+					_ = aw.Close()
+					return cErr
+				}
+				if item.diskPath != "" && item.hdr.Mode.IsRegular() {
+					sf, oErr := os.Open(item.diskPath)
+					if oErr != nil {
+						_ = ew.Close()
+						vfs.PutLargeBuf(buf)
+						_ = aw.Close()
+						return oErr
+					}
+					n, cpErr := io.CopyBuffer(ew, sf, buf)
+					_ = sf.Close()
+					if cpErr != nil {
+						_ = ew.Close()
+						vfs.PutLargeBuf(buf)
+						_ = aw.Close()
+						return cpErr
+					}
+					sink.addProgress(n, 1, "Appending "+path.Base(item.hdr.Path)+"...")
+				} else {
+					sink.addProgress(0, 1, "Updating directory structure...")
+				}
+				if err := ew.Close(); err != nil {
+					vfs.PutLargeBuf(buf)
+					_ = aw.Close()
+					return err
+				}
+			}
 			vfs.PutLargeBuf(buf)
-			_ = aw.Close()
-			return err
 		}
 	}
-	vfs.PutLargeBuf(buf)
 
 	if err := aw.Close(); err != nil {
 		return err

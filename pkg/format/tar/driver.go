@@ -110,21 +110,119 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
-	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
-	var streamCodec codec.StreamCodec
-	if !hasTarMagic(probe.Header) {
-		if cid, ok := matchCompoundTarExt(opts.Name); ok && cid != "" {
-			if c, exists := codec.Get(cid); exists && (len(probe.Header) == 0 || c.MatchMagic(probe.Header) || cid == "brotli" || cid == "lzma") {
-				streamCodec = c
-			}
+func resolveStreamCodec(p vfs.ProbeContext) codec.StreamCodec {
+	if hasTarMagic(p.Header) {
+		return nil
+	}
+	if cid, ok := matchCompoundTarExt(p.Name); ok && cid != "" {
+		if c, exists := codec.Get(cid); exists && (len(p.Header) == 0 || c.MatchMagic(p.Header) || cid == "brotli" || cid == "lzma") {
+			return c
 		}
-		if streamCodec == nil {
-			if c, ok := codec.DefaultRegistry.Detect(probe.Header, opts.Name, false); ok {
-				streamCodec = c
+	}
+	if c, ok := codec.DefaultRegistry.Detect(p.Header, p.Name, false); ok {
+		return c
+	}
+	return nil
+}
+
+func (Driver) CanDirectExtract(_ context.Context, p vfs.ProbeContext) bool {
+	return resolveStreamCodec(p) != nil
+}
+
+func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions, sink vfs.EntrySink) error {
+	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
+	sc := resolveStreamCodec(probe)
+	if sc == nil {
+		return vfs.ErrUnsupportedFormat
+	}
+
+	ar := &archiveReader{
+		src:         r,
+		size:        opts.Size,
+		streamCodec: sc,
+		concurrency: opts.Concurrency,
+	}
+	tr, closer, err := ar.newCompressedTarStream()
+	if err != nil {
+		return err
+	}
+	defer closer.Close()
+
+	method := "Tar/" + strings.ToUpper(sc.ID())
+	var curID vfs.EntryID
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag == stdtar.TypeXGlobalHeader || hdr.Typeflag == stdtar.TypeXHeader {
+			continue
+		}
+
+		entry := tarHeaderToEntry(curID, hdr, method, int64(curID), -1)
+		var payload io.Reader
+		if entry.Mode.IsRegular() {
+			payload = tr
+		}
+		if err := sink.ConsumeEntry(ctx, &entry, payload); err != nil {
+			return err
+		}
+		curID++
+	}
+	return nil
+}
+
+func tarHeaderToEntry(id vfs.EntryID, hdr *stdtar.Header, method string, physOff, compSize int64) vfs.Entry {
+	mode := hdr.FileInfo().Mode()
+	cleanName := strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
+	flags := vfs.EntryFlagRawUTF8
+	if hdr.Format == stdtar.FormatUSTAR || hdr.Format == stdtar.FormatGNU {
+		flags = 0
+	}
+	if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
+		flags |= vfs.EntryFlagNestedHint
+	}
+
+	var xattrs map[string][]byte
+	if len(hdr.PAXRecords) > 0 {
+		for k, v := range hdr.PAXRecords {
+			if after, ok := strings.CutPrefix(k, "SCHILY.xattr."); ok {
+				if xattrs == nil {
+					xattrs = make(map[string][]byte)
+				}
+				xattrs[after] = []byte(v)
 			}
 		}
 	}
+
+	return vfs.Entry{
+		ID:               id,
+		StreamID:         0,
+		RawName:          []byte(hdr.Name),
+		Path:             cleanName,
+		LinkTarget:       hdr.Linkname,
+		UncompressedSize: hdr.Size,
+		CompressedSize:   compSize,
+		PhysicalOffset:   physOff,
+		ModTime:          hdr.ModTime,
+		Mode:             mode,
+		UID:              hdr.Uid,
+		GID:              hdr.Gid,
+		Method:           method,
+		Flags:            flags,
+		Xattrs:           xattrs,
+	}
+}
+
+func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
+	streamCodec := resolveStreamCodec(probe)
 
 	ar := &archiveReader{
 		src:         r,
@@ -246,6 +344,13 @@ func (p *pooledStreamCloser) Close() error {
 }
 
 func (r *archiveReader) newCompressedTarStream() (*stdtar.Reader, io.Closer, error) {
+	if raCodec, ok := r.streamCodec.(codec.RandomAccessStreamCodec); ok && r.concurrency != 1 {
+		rc, err := raCodec.NewReaderAt(r.src, r.size, r.concurrency)
+		if err != nil {
+			return nil, nil, err
+		}
+		return stdtar.NewReader(rc), rc, nil
+	}
 	sec := io.NewSectionReader(r.src, 0, r.size)
 	br := bufioReader1MPool.Get().(*bufio.Reader)
 	br.Reset(sec)
@@ -307,45 +412,7 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			compSize = hdr.Size
 		}
 
-		mode := hdr.FileInfo().Mode()
-		cleanName := strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
-		flags := vfs.EntryFlagRawUTF8
-		if hdr.Format == stdtar.FormatUSTAR || hdr.Format == stdtar.FormatGNU {
-			flags = 0
-		}
-		if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
-			flags |= vfs.EntryFlagNestedHint
-		}
-
-		var xattrs map[string][]byte
-		if len(hdr.PAXRecords) > 0 {
-			for k, v := range hdr.PAXRecords {
-				if after, ok := strings.CutPrefix(k, "SCHILY.xattr."); ok {
-					if xattrs == nil {
-						xattrs = make(map[string][]byte)
-					}
-					xattrs[after] = []byte(v)
-				}
-			}
-		}
-
-		list = append(list, vfs.Entry{
-			ID:               vfs.EntryID(len(list)),
-			StreamID:         0,
-			RawName:          []byte(hdr.Name),
-			Path:             cleanName,
-			LinkTarget:       hdr.Linkname,
-			UncompressedSize: hdr.Size,
-			CompressedSize:   compSize,
-			PhysicalOffset:   physOff,
-			ModTime:          hdr.ModTime,
-			Mode:             mode,
-			UID:              hdr.Uid,
-			GID:              hdr.Gid,
-			Method:           method,
-			Flags:            flags,
-			Xattrs:           xattrs,
-		})
+		list = append(list, tarHeaderToEntry(vfs.EntryID(len(list)), hdr, method, physOff, compSize))
 		if onIndexed != nil && len(list)&255 == 0 {
 			onIndexed(len(list))
 		}

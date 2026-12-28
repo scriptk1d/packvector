@@ -27,6 +27,13 @@ type StreamCodec interface {
 	NewWriter(w io.Writer, opts Options) (io.WriteCloser, error)
 }
 
+// RandomAccessStreamCodec is an optional extension implemented by codecs (such as XZ)
+// that can parse block or stream indexes from an io.ReaderAt to decompress concurrently across CPU cores.
+type RandomAccessStreamCodec interface {
+	StreamCodec
+	NewReaderAt(r io.ReaderAt, size int64, concurrency int) (io.ReadCloser, error)
+}
+
 // Registry maintains registered StreamCodecs without sibling package coupling.
 type Registry struct {
 	mu     sync.RWMutex

@@ -78,14 +78,134 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
+func resolveCPIOStreamCodec(p vfs.ProbeContext) codec.StreamCodec {
+	if hasCPIOMagic(p.Header) {
+		return nil
+	}
+	if c, ok := codec.DefaultRegistry.Detect(p.Header, p.Name, false); ok {
+		return c
+	}
+	return nil
+}
+
+func (Driver) CanDirectExtract(_ context.Context, p vfs.ProbeContext) bool {
+	return resolveCPIOStreamCodec(p) != nil
+}
+
+func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions, sink vfs.EntrySink) error {
+	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
+	sc := resolveCPIOStreamCodec(probe)
+	if sc == nil {
+		return vfs.ErrUnsupportedFormat
+	}
+	ar := &archiveReader{
+		src:         r,
+		size:        opts.Size,
+		streamCodec: sc,
+		concurrency: opts.Concurrency,
+	}
+	sr, closer, err := ar.openStream()
+	if err != nil {
+		return err
+	}
+	defer closer.Close()
+
+	method := "CPIO/" + strings.ToUpper(sc.ID())
+	var curID vfs.EntryID
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, isEnd, err := readNextCPIOHeader(sr)
+		if errors.Is(err, io.EOF) || isEnd {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		clean := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(hdr.name, "\\", "/"), "./"), "/")
+		dataPad := align4(hdr.filesize) - hdr.filesize
+		if clean == "" || clean == "." {
+			if hdr.filesize+dataPad > 0 {
+				if _, err := io.CopyN(io.Discard, sr, hdr.filesize+dataPad); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		mode := cpioModeToFSMode(hdr.mode)
+		var linkTarget string
+		uncomp := hdr.filesize
+		if mode&fs.ModeSymlink != 0 {
+			uncomp = 0
+			if hdr.filesize > 0 && hdr.filesize <= 4096 {
+				tb := make([]byte, hdr.filesize)
+				if _, err := io.ReadFull(sr, tb); err != nil {
+					return err
+				}
+				linkTarget = string(tb)
+			} else if hdr.filesize > 0 {
+				if _, err := io.CopyN(io.Discard, sr, hdr.filesize); err != nil {
+					return err
+				}
+			}
+		}
+
+		flags := vfs.EntryFlagRawUTF8
+		if !mode.IsDir() && vfs.LooksLikeNestedArchive(clean) {
+			flags |= vfs.EntryFlagNestedHint
+		}
+		entry := vfs.Entry{
+			ID:               curID,
+			StreamID:         0,
+			RawName:          []byte(clean),
+			Path:             clean,
+			LinkTarget:       linkTarget,
+			UncompressedSize: uncomp,
+			CompressedSize:   -1,
+			PhysicalOffset:   int64(curID),
+			ModTime:          time.Unix(hdr.mtime, 0),
+			Mode:             mode,
+			UID:              hdr.uid,
+			GID:              hdr.gid,
+			Method:           method,
+			Flags:            flags,
+		}
+
+		if entry.Mode.IsRegular() {
+			lim := &countingLimitReader{r: sr, rem: hdr.filesize}
+			if err := sink.ConsumeEntry(ctx, &entry, lim); err != nil {
+				return err
+			}
+			if lim.rem > 0 {
+				if _, err := io.CopyN(io.Discard, sr, lim.rem); err != nil {
+					return err
+				}
+			}
+		} else {
+			if mode&fs.ModeSymlink == 0 && hdr.filesize > 0 {
+				if _, err := io.CopyN(io.Discard, sr, hdr.filesize); err != nil {
+					return err
+				}
+			}
+			if err := sink.ConsumeEntry(ctx, &entry, nil); err != nil {
+				return err
+			}
+		}
+		if dataPad > 0 {
+			if _, err := io.CopyN(io.Discard, sr, dataPad); err != nil {
+				return err
+			}
+		}
+		curID++
+	}
+	return nil
+}
+
 func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
 	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
-	var sc codec.StreamCodec
-	if !hasCPIOMagic(probe.Header) {
-		if c, ok := codec.DefaultRegistry.Detect(probe.Header, opts.Name, false); ok {
-			sc = c
-		}
-	}
+	sc := resolveCPIOStreamCodec(probe)
 	ar := &archiveReader{
 		src:         r,
 		size:        opts.Size,
@@ -185,10 +305,18 @@ type archiveReader struct {
 }
 
 func (r *archiveReader) openStream() (io.Reader, io.Closer, error) {
-	sec := io.NewSectionReader(r.src, 0, r.size)
 	if r.streamCodec == nil {
+		sec := io.NewSectionReader(r.src, 0, r.size)
 		return sec, io.NopCloser(sec), nil
 	}
+	if raCodec, ok := r.streamCodec.(codec.RandomAccessStreamCodec); ok && r.concurrency != 1 {
+		rc, err := raCodec.NewReaderAt(r.src, r.size, r.concurrency)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rc, rc, nil
+	}
+	sec := io.NewSectionReader(r.src, 0, r.size)
 	rc, err := r.streamCodec.NewReader(sec, r.concurrency)
 	if err != nil {
 		return nil, nil, err

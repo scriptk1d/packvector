@@ -105,7 +105,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 
 	var writtenRaw int64
 
-	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && wOpts.Encryption == vfs.EncryptNone && len(items) >= 1 {
+	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && len(items) >= 1 {
 		batchCh := make(chan vfs.BatchItem, min(len(items), 128))
 		go func() {
 			defer close(batchCh)

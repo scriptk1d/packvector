@@ -6,12 +6,20 @@ package engine
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/scriptk1d/packvector/internal/charset"
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
@@ -445,4 +453,400 @@ func resolveTargetEntries(all []vfs.Entry, targets []vfs.EntryID) []*vfs.Entry {
 		}
 	}
 	return out
+}
+
+// DirectExtractJob configures fast direct file extraction for CLI and Quick-Extract HUD workflows.
+// Sequential compressed archives (.tar.zst, .tar.gz, .tar.xz, .cpio.*) extract in a single decompression pass
+// without pre-scanning the entire stream twice, while fast-index containers (.zip, .tar, .7z) skip GUI tree building.
+type DirectExtractJob struct {
+	BaseDestDir     string
+	UseSmartDir     bool
+	CharsetOverride string
+	Password        vfs.PasswordProvider
+	Concurrency     int
+	WriterOpts      security.RootWriterOptions
+	Telemetry       *Telemetry
+}
+
+// ExecuteDirectFileExtract extracts filePath directly to disk with full os.OpenRoot sandboxing and SmartRoot support.
+func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectExtractJob) (ExtractResult, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return ExtractResult{}, err
+	}
+
+	baseName := filepath.Base(filePath)
+	totalSize := st.Size()
+	workers := job.Concurrency
+	if workers <= 0 {
+		workers = max(runtime.GOMAXPROCS(0), 1)
+	}
+
+	openOpts := vfs.OpenOptions{
+		Name:        baseName,
+		Size:        totalSize,
+		Password:    job.Password,
+		Volumes:     vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)},
+		Concurrency: workers,
+	}
+
+	if dd, ok := vfs.DefaultRegistry.ResolveDirectExtract(ctx, f, openOpts); ok {
+		return executeSinglePassDirect(ctx, f, totalSize, baseName, dd, openOpts, job, workers)
+	}
+
+	// Fast-index or non-direct container (.zip, uncompressed .tar, .7z, .rar, .deb, .rpm):
+	// open directly without allocating unused GUI directory-tree structures.
+	ar, err := vfs.DefaultRegistry.Open(ctx, f, openOpts)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	defer ar.Close()
+
+	reqCharset := job.CharsetOverride
+	if reqCharset == "" {
+		reqCharset = charset.EncodingAuto
+	}
+	if entries := ar.Entries(); len(entries) > 0 {
+		charset.ApplyEntries(entries, reqCharset)
+	}
+
+	return ExecuteExtract(ctx, ar, ExtractJob{
+		ArchiveName: baseName,
+		BaseDestDir: job.BaseDestDir,
+		UseSmartDir: job.UseSmartDir,
+		Concurrency: workers,
+		WriterOpts:  job.WriterOpts,
+		Telemetry:   job.Telemetry,
+	})
+}
+
+type progressHintReaderAt struct {
+	inner     io.ReaderAt
+	totalSize int64
+	bytesRead atomic.Int64
+	tel       *Telemetry
+}
+
+func (p *progressHintReaderAt) ReadAt(dst []byte, off int64) (int, error) {
+	n, err := p.inner.ReadAt(dst, off)
+	if n > 0 && p.tel != nil && p.totalSize > 0 {
+		sum := p.bytesRead.Add(int64(n))
+		p.tel.SetProgressHint(float64(min(sum, p.totalSize)) / float64(p.totalSize))
+	}
+	return n, err
+}
+
+type smartRootStreamTracker struct {
+	firstTop    string
+	multipleTop bool
+	topIsDir    bool
+	validCount  int
+}
+
+func (st *smartRootStreamTracker) observe(entry *vfs.Entry) {
+	raw := strings.TrimLeft(strings.ReplaceAll(entry.Path, "\\", "/"), "/")
+	clean, err := security.SanitizeRelPath(raw)
+	if err != nil || clean == "" {
+		return
+	}
+	st.validCount++
+	slashIdx := strings.IndexByte(clean, '/')
+	top := clean
+	hasChildren := slashIdx >= 0
+	if hasChildren {
+		top = clean[:slashIdx]
+	}
+	if st.firstTop == "" {
+		st.firstTop = top
+		st.topIsDir = hasChildren || entry.Mode.IsDir()
+	} else if top != st.firstTop {
+		st.multipleTop = true
+	} else if hasChildren || entry.Mode.IsDir() {
+		st.topIsDir = true
+	}
+}
+
+func (st *smartRootStreamTracker) shouldWrapInSubdir() bool {
+	return st.multipleTop || (!st.topIsDir && st.validCount > 1)
+}
+
+type directExtractAdapterSink struct {
+	inner          vfs.EntrySink
+	charsetReq     string
+	applyCharset   bool
+	trackSmartRoot bool
+	tracker        smartRootStreamTracker
+}
+
+func (d *directExtractAdapterSink) ThreadSafe() bool { return false }
+
+func (d *directExtractAdapterSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
+	if d.applyCharset && len(entry.RawName) > 0 {
+		eCopy := *entry
+		eCopy.Path = charset.DecodeRawPath(entry.RawName, d.charsetReq)
+		entry = &eCopy
+	}
+	if d.trackSmartRoot {
+		d.tracker.observe(entry)
+	}
+	return d.inner.ConsumeEntry(ctx, entry, r)
+}
+
+func executeSinglePassDirect(
+	ctx context.Context,
+	src io.ReaderAt,
+	totalSize int64,
+	archiveName string,
+	dd vfs.DirectExtractDriver,
+	openOpts vfs.OpenOptions,
+	job DirectExtractJob,
+	workers int,
+) (ExtractResult, error) {
+	if job.Telemetry != nil {
+		job.Telemetry.BeginTask(0, 0)
+		defer job.Telemetry.EndTask()
+	}
+
+	writeDir := job.BaseDestDir
+	var stageDir string
+	if job.UseSmartDir {
+		if err := os.MkdirAll(job.BaseDestDir, 0o755); err != nil {
+			return ExtractResult{}, err
+		}
+		sd, err := os.MkdirTemp(job.BaseDestDir, ".packvector-stage-*")
+		if err != nil {
+			return ExtractResult{}, err
+		}
+		stageDir = sd
+		writeDir = sd
+		defer func() {
+			if stageDir != "" {
+				_ = os.RemoveAll(stageDir)
+			}
+		}()
+	}
+
+	wOpts := job.WriterOpts
+	origProgress := wOpts.OnProgress
+	wOpts.OnProgress = func(bytesDelta, filesDelta int64) {
+		if job.Telemetry != nil {
+			job.Telemetry.Add(bytesDelta, filesDelta)
+		}
+		if origProgress != nil {
+			origProgress(bytesDelta, filesDelta)
+		}
+	}
+
+	writer, err := security.NewRootWriter(writeDir, wOpts)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	var innerSink vfs.EntrySink = writer
+	var pipe *pipelinedDiskSink
+	if workers > 1 {
+		pipe = &pipelinedDiskSink{
+			ctx:    runCtx,
+			cancel: cancel,
+			writer: writer,
+			ch:     make(chan asyncDiskItem, workers*8),
+		}
+		pipe.startWorkers(workers)
+		innerSink = pipe
+	}
+
+	reqCharset := strings.TrimSpace(job.CharsetOverride)
+	applyCharset := reqCharset != "" && !strings.EqualFold(reqCharset, charset.EncodingAuto) && !strings.EqualFold(reqCharset, charset.EncodingUTF8)
+
+	adapter := &directExtractAdapterSink{
+		inner:          innerSink,
+		charsetReq:     reqCharset,
+		applyCharset:   applyCharset,
+		trackSmartRoot: job.UseSmartDir,
+	}
+
+	readSrc := src
+	if job.Telemetry != nil && totalSize > 0 {
+		readSrc = &progressHintReaderAt{
+			inner:     src,
+			totalSize: totalSize,
+			tel:       job.Telemetry,
+		}
+	}
+
+	extractErr := dd.ExtractDirect(runCtx, readSrc, openOpts, adapter)
+	if pipe != nil {
+		close(pipe.ch)
+		pipe.wg.Wait()
+		if extractErr == nil && pipe.firstErr != nil {
+			extractErr = pipe.firstErr
+		}
+	}
+
+	if extractErr != nil {
+		_ = writer.Finalize(context.Background())
+		return ExtractResult{}, extractErr
+	}
+	if err := writer.Finalize(runCtx); err != nil {
+		return ExtractResult{}, err
+	}
+	if job.Telemetry != nil {
+		job.Telemetry.SetProgressHint(1.0)
+	}
+
+	skipped := writer.SkippedThreats()
+	if !job.UseSmartDir {
+		return ExtractResult{
+			FinalDestDir:   job.BaseDestDir,
+			WrappedInSub:   false,
+			SkippedThreats: skipped,
+		}, nil
+	}
+
+	finalDir, wrapped, mvErr := promoteStagedSmartRoot(runCtx, stageDir, job.BaseDestDir, archiveName, &adapter.tracker, job.WriterOpts)
+	if mvErr != nil {
+		return ExtractResult{}, mvErr
+	}
+	stageDir = "" // Consumed cleanly; disable deferred RemoveAll.
+	return ExtractResult{
+		FinalDestDir:   finalDir,
+		WrappedInSub:   wrapped,
+		SkippedThreats: skipped,
+	}, nil
+}
+
+func promoteStagedSmartRoot(
+	ctx context.Context,
+	stageDir, baseDestDir, archiveName string,
+	tracker *smartRootStreamTracker,
+	opts security.RootWriterOptions,
+) (finalDir string, wrapped bool, err error) {
+	if tracker.validCount == 0 || tracker.firstTop == "" {
+		_ = os.RemoveAll(stageDir)
+		return baseDestDir, false, nil
+	}
+
+	if tracker.shouldWrapInSubdir() {
+		targetSub := security.ChooseSmartRootSubdir(baseDestDir, archiveName)
+		_ = os.Chmod(stageDir, 0o755)
+		if _, statErr := os.Lstat(targetSub); errors.Is(statErr, fs.ErrNotExist) {
+			if err := os.Rename(stageDir, targetSub); err != nil {
+				return "", false, err
+			}
+			return targetSub, true, nil
+		}
+		if err := mergeMoveDirectoryContents(ctx, stageDir, targetSub, "", opts); err != nil {
+			return "", false, err
+		}
+		_ = os.RemoveAll(stageDir)
+		return targetSub, true, nil
+	}
+
+	// Single root entry (folder or single file): move directly into baseDestDir without extra nesting.
+	srcItem := filepath.Join(stageDir, tracker.firstTop)
+	dstItem := filepath.Join(baseDestDir, tracker.firstTop)
+	if _, statErr := os.Lstat(dstItem); errors.Is(statErr, fs.ErrNotExist) {
+		if err := os.Rename(srcItem, dstItem); err != nil {
+			return "", false, err
+		}
+		_ = os.RemoveAll(stageDir)
+		return baseDestDir, false, nil
+	}
+	if err := mergeMoveNode(ctx, srcItem, dstItem, tracker.firstTop, opts); err != nil {
+		return "", false, err
+	}
+	_ = os.RemoveAll(stageDir)
+	return baseDestDir, false, nil
+}
+
+func mergeMoveDirectoryContents(
+	ctx context.Context,
+	srcDir, dstDir, relPrefix string,
+	opts security.RootWriterOptions,
+) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, de := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := de.Name()
+		childRel := name
+		if relPrefix != "" {
+			childRel = relPrefix + "/" + name
+		}
+		if err := mergeMoveNode(ctx, filepath.Join(srcDir, name), filepath.Join(dstDir, name), childRel, opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mergeMoveNode(
+	ctx context.Context,
+	srcPath, dstPath, relPath string,
+	opts security.RootWriterOptions,
+) error {
+	if _, statErr := os.Lstat(dstPath); errors.Is(statErr, fs.ErrNotExist) {
+		return os.Rename(srcPath, dstPath)
+	}
+
+	srcInfo, err := os.Lstat(srcPath)
+	if err != nil {
+		return err
+	}
+	dstInfo, err := os.Lstat(dstPath)
+	if err != nil {
+		return err
+	}
+	if srcInfo.IsDir() && dstInfo.IsDir() {
+		if err := mergeMoveDirectoryContents(ctx, srcPath, dstPath, relPath, opts); err != nil {
+			return err
+		}
+		_ = os.Chtimes(dstPath, srcInfo.ModTime(), srcInfo.ModTime())
+		return os.Remove(srcPath)
+	}
+
+	action := security.ConflictOverwrite
+	if opts.OnConflict != nil && !opts.FastOverwrite {
+		action, err = opts.OnConflict(ctx, relPath)
+		if err != nil {
+			return err
+		}
+	}
+	switch action {
+	case security.ConflictSkip:
+		return os.RemoveAll(srcPath)
+	case security.ConflictAbort:
+		return context.Canceled
+	case security.ConflictAutoRename:
+		ext := path.Ext(dstPath)
+		base := strings.TrimSuffix(dstPath, ext)
+		for seq := 1; seq < 10000; seq++ {
+			cand := fmt.Sprintf("%s (%d)%s", base, seq, ext)
+			if _, err := os.Lstat(cand); errors.Is(err, fs.ErrNotExist) {
+				return os.Rename(srcPath, cand)
+			}
+		}
+		return fmt.Errorf("auto-rename exhausted for %q", relPath)
+	default:
+		if err := os.RemoveAll(dstPath); err != nil {
+			return err
+		}
+		return os.Rename(srcPath, dstPath)
+	}
 }
