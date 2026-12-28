@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +72,50 @@ func TestCleanStartupComposablePanelsAndNestedDrill(t *testing.T) {
 	}
 	if _, ok := tester.Find("Drop Any Archive Here to Open"); !ok {
 		t.Fatal("expected clean Welcome Drop Canvas when no archive is mounted")
+	}
+
+	// Verify all Welcome Drop Card action buttons stay strictly inside the card border at standard & narrow widths.
+	for _, winW := range []float32{1360, 620} {
+		checkWB := pvui.NewWorkbench("", pvui.ViewBrowser)
+		checkTester := ui.NewTester(func() {
+			checkWB.RenderRootView()
+		}, winW, 640)
+		cardRect, ok := checkTester.Find("Welcome Drop Card")
+		if !ok {
+			checkTester.Close()
+			checkWB.Session.Close()
+			t.Fatalf("width=%.0f: missing Welcome Drop Card bounds", winW)
+		}
+		labels := []string{"Open Archive...", "Create Archive...", "Security Rules (YAML)", "Settings"}
+		rects := make([]ui.Rect, 0, len(labels))
+		for _, lbl := range labels {
+			r, found := checkTester.Find(lbl)
+			if !found {
+				checkTester.Close()
+				checkWB.Session.Close()
+				t.Fatalf("width=%.0f: missing welcome button %q", winW, lbl)
+			}
+			if r.X < cardRect.X+1 || r.X+r.W > cardRect.X+cardRect.W-1 || r.Y < cardRect.Y+1 || r.Y+r.H > cardRect.Y+cardRect.H-1 {
+				checkTester.Close()
+				checkWB.Session.Close()
+				t.Fatalf("width=%.0f: welcome button %q (%+v) overflows Welcome Drop Card (%+v)", winW, lbl, r, cardRect)
+			}
+			rects = append(rects, r)
+		}
+		for i := 0; i < len(rects); i++ {
+			for j := i + 1; j < len(rects); j++ {
+				a, b := rects[i], rects[j]
+				overlapX := a.X < b.X+b.W && b.X < a.X+a.W
+				overlapY := a.Y < b.Y+b.H && b.Y < a.Y+a.H
+				if overlapX && overlapY {
+					checkTester.Close()
+					checkWB.Session.Close()
+					t.Fatalf("width=%.0f: welcome buttons %q (%+v) and %q (%+v) overlap", winW, labels[i], a, labels[j], b)
+				}
+			}
+		}
+		checkTester.Close()
+		checkWB.Session.Close()
 	}
 
 	// 2. Simulate dropping a real archive file onto the window (zero manual path typing, zero upfront password dialog).
@@ -466,6 +511,31 @@ func TestZeroFreeze10000FindingsAuditAndFloatDockRestore(t *testing.T) {
 	if _, ok := tester.Find("PackVector Settings & Preferences"); !ok {
 		t.Fatal("expected Settings panel header to render")
 	}
+
+	// Verify square toggle switches slide horizontally between left (OFF) and right (ON), never stuck centered.
+	trackRect, ok := tester.Find("Enabled Track")
+	if !ok {
+		t.Fatal("expected Settings 'Enabled' switch track")
+	}
+	thumbOn, ok := tester.Find("Enabled Thumb")
+	if !ok {
+		t.Fatal("expected Settings 'Enabled' switch thumb")
+	}
+	if thumbOn.X+thumbOn.W < trackRect.X+trackRect.W-4 || thumbOn.X <= trackRect.X+trackRect.W/2-2 {
+		t.Fatalf("expected ON switch thumb aligned to right edge: thumb=%+v track=%+v", thumbOn, trackRect)
+	}
+	wb.SettingShowParentRow.Set(false)
+	tester.Frame()
+	thumbOff, ok := tester.Find("Enabled Thumb")
+	if !ok {
+		t.Fatal("expected Settings 'Enabled' switch thumb when OFF")
+	}
+	if thumbOff.X > trackRect.X+4 || thumbOn.X-thumbOff.X < 10 {
+		t.Fatalf("expected OFF switch thumb aligned to left edge: off=%+v on=%+v track=%+v", thumbOff, thumbOn, trackRect)
+	}
+	wb.SettingShowParentRow.Set(true)
+	tester.Frame()
+
 	wb.SettingConflictPolicy.Set("autorename")
 	wb.SettingBombRatio.Set("500")
 	wb.ApplyAndSaveSettings()
@@ -475,10 +545,107 @@ func TestZeroFreeze10000FindingsAuditAndFloatDockRestore(t *testing.T) {
 		t.Fatalf("expected saved settings autorename/500, got %+v", loaded)
 	}
 
+	// 6. Opening a new archive from ANY view (Settings, Structure, Audit, or with open modals)
+	// must automatically return to the main Browser view and dismiss open modals.
+	sampleZip, err := pvui.BuildSampleWorkspaceArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	arcPath := filepath.Join(t.TempDir(), "reopen-target.zip")
+	if err := os.WriteFile(arcPath, sampleZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, startView := range []string{pvui.ViewSettings, pvui.ViewStructure, pvui.ViewAudit} {
+		wb.ApplyWorkspacePreset(startView)
+		wb.InfoModal.Set(true)
+		tester.Frame()
+		wb.OpenArchivePathAsync(arcPath)
+		tester.Frame()
+		if wb.ActiveView.Peek() != pvui.ViewBrowser {
+			t.Fatalf("from view %q: expected opening new archive to return to %q, got %q", startView, pvui.ViewBrowser, wb.ActiveView.Peek())
+		}
+		if !wb.IsPaneDocked(pvui.PaneFiles) {
+			t.Fatalf("from view %q: expected %q pane docked after returning to Browser", startView, pvui.PaneFiles)
+		}
+		if wb.InfoModal.Peek() {
+			t.Fatalf("from view %q: expected open modal dismissed when opening new archive", startView)
+		}
+	}
+
 	if bad := tester.OwnedWrites(); len(bad) > 0 {
 		t.Fatalf("unexpected off-thread signal writes: %v", bad)
 	}
 	if bad := tester.DisposedMemos(); len(bad) > 0 {
 		t.Fatalf("unexpected disposed memo reads: %v", bad)
+	}
+}
+
+func TestAsyncPreviewCompletesAfterWorkerContextRelease(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wb.Session.Close()
+	if err := wb.MountSampleArchive(); err != nil {
+		t.Fatal(err)
+	}
+
+	tester := ui.NewTester(func() {
+		wb.RenderRootView()
+	}, 1360, 840)
+	defer tester.Close()
+
+	// Ensure UICtx is wired so wb.postUI queues asynchronously onto tester's UI thread!
+	if wb.UICtx == nil {
+		t.Fatal("expected Workbench UICtx to be bound during initial frame")
+	}
+
+	mdEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md in sample archive")
+	}
+
+	// 1. Trigger async preview; wait for background goroutine to finish AND call cancel() BEFORE draining UI queue.
+	wb.DockPanel(pvui.PanePreview, layout.SplitRight)
+	tester.Frame()
+
+	done := wb.LoadPreviewForceAsync(mdEntry.ID, false)
+	<-done
+	tester.Frame()
+
+	if wb.PreviewLoading.Peek() {
+		t.Fatal("expected PreviewLoading=false after async worker completed and UI drained")
+	}
+	if wb.PreviewKind.Peek() != pvui.PreviewMarkdown {
+		t.Fatalf("expected PreviewMarkdown for README.md, got %v (title=%q text=%q)",
+			wb.PreviewKind.Peek(), wb.PreviewTitle.Peek(), wb.PreviewText.Peek())
+	}
+	if !strings.Contains(wb.PreviewText.Peek(), "PackVector") {
+		t.Fatalf("expected rendered README.md content in PreviewText, got %q", wb.PreviewText.Peek())
+	}
+
+	// 2. Verify code preview fills the full available vertical height (never capped at 240px).
+	wb.PreviewKind.Set(pvui.PreviewCode)
+	wb.PreviewLang.Set("sh")
+	wb.PreviewText.Set(strings.Repeat("# config line\nKey=Value\n", 80))
+	tester.Frame()
+	codeRect, ok := tester.Find("Preview Code Container")
+	if !ok {
+		t.Fatal("expected Preview Code Container bounds")
+	}
+	if codeRect.H < 500 {
+		t.Fatalf("expected full-height code preview (>= 500px in 840px window), got %.1fpx (%+v)", codeRect.H, codeRect)
+	}
+
+	// 3. Verify async HexView toggle delivers raw hex payload cleanly off the UI thread.
+	doneHex := wb.LoadPreviewForceAsync(mdEntry.ID, true)
+	<-doneHex
+	tester.Frame()
+	if wb.PreviewLoading.Peek() {
+		t.Fatal("expected PreviewLoading=false after async Hex preview")
+	}
+	if wb.PreviewKind.Peek() != pvui.PreviewHex {
+		t.Fatalf("expected PreviewHex after forced hex preview, got %v", wb.PreviewKind.Peek())
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes during async preview: %v", bad)
 	}
 }

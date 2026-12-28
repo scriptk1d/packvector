@@ -355,13 +355,13 @@ func (wb *Workbench) renderSettingsView() {
 							})
 
 							renderSettingControlRow("Show '..' Parent Folder Row", "Display double-clickable '..' row at top of subfolders and nested archives", func() {
-								input.Switch(wb.SettingShowParentRow, "Enabled", func(_ bool) {
+								renderSquareSwitch(wb.SettingShowParentRow, "Enabled", func(_ bool) {
 									wb.ApplyAndSaveSettings()
 								})
 							})
 
 							renderSettingControlRow("Confirm Archive Deletions", "Prompt for confirmation before deleting entries from an archive", func() {
-								input.Switch(wb.SettingConfirmDelete, "Confirm", func(_ bool) {
+								renderSquareSwitch(wb.SettingConfirmDelete, "Confirm", func(_ bool) {
 									wb.ApplyAndSaveSettings()
 								})
 							})
@@ -379,7 +379,7 @@ func (wb *Workbench) renderSettingsView() {
 					func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 							renderSettingControlRow("SmartRoot Anti-Scatter Guard", "Automatically wrap multi-root archives in a clean subfolder on Extract Here", func() {
-								input.Switch(wb.ExtractSmartRoot, "SmartRoot ON", func(_ bool) {
+								renderSquareSwitch(wb.ExtractSmartRoot, "SmartRoot ON", func(_ bool) {
 									wb.ApplyAndSaveSettings()
 								})
 							})
@@ -490,13 +490,13 @@ func (wb *Workbench) renderSettingsView() {
 							})
 
 							renderSettingControlRow("Auto-Scan YAML Metadata Rules", "Evaluate static pre-flight and YAML path/extension rules immediately on open", func() {
-								input.Switch(wb.SettingAutoScanYAML, "Auto-Scan", func(_ bool) {
+								renderSquareSwitch(wb.SettingAutoScanYAML, "Auto-Scan", func(_ bool) {
 									wb.ApplyAndSaveSettings()
 								})
 							})
 
 							renderSettingControlRow("Strict Threat Extraction Gate", "Skip or block flagged high-risk entries automatically during extraction", func() {
-								input.Switch(wb.SettingStrictThreats, "Strict Gate", func(_ bool) {
+								renderSquareSwitch(wb.SettingStrictThreats, "Strict Gate", func(_ bool) {
 									wb.ApplyAndSaveSettings()
 								})
 							})

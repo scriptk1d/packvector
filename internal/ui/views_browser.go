@@ -769,6 +769,79 @@ func renderSquareIconToggle(ic *ui.SVG, tip string, active bool, onClick func())
 		})
 }
 
+// renderSquareSwitch renders a crisp square-cornered horizontal toggle switch (using ui.Row so the thumb
+// slides horizontally between left=OFF and right=ON rather than centering inside a vertical ui.Box).
+func renderSquareSwitch(checked *ui.Signal[bool], label string, onChange func(bool)) {
+	ui.Row().
+		Label(label).
+		OnClick(func() {
+			if checked == nil {
+				return
+			}
+			next := !checked.Peek()
+			checked.Set(next)
+			if onChange != nil {
+				onChange(next)
+			}
+		}).
+		Style(s.Align(s.Center), s.Gap(8), s.Cursor(s.CursorPointer), s.Shrink(0)).
+		Children(func() {
+			ui.Row().
+				Label(label + " Track").
+				Style(
+					s.Width(36),
+					s.Height(18),
+					s.Radius(0),
+					s.Padding(2),
+					s.Align(s.Center),
+					s.BorderWidth(1),
+					s.Shrink(0),
+					s.Dynamic(func() s.Attr {
+						if checked != nil && checked.Get() {
+							return s.Of(
+								s.Background(s.Palette.Accent),
+								s.BorderColor(s.Palette.Accent),
+								s.Justify(s.End),
+							)
+						}
+						return s.Of(
+							s.Background(s.Palette.Background),
+							s.BorderColor(s.Palette.BorderStrong),
+							s.Justify(s.Start),
+						)
+					}),
+				).
+				Children(func() {
+					ui.Box().
+						Label(label + " Thumb").
+						Style(
+							s.Width(12),
+							s.Height(12),
+							s.Radius(0),
+							s.Shrink(0),
+							s.Dynamic(func() s.Attr {
+								if checked != nil && checked.Get() {
+									return s.Background(s.Palette.Background)
+								}
+								return s.Background(s.Palette.TextMuted)
+							}),
+						)
+				})
+			if label != "" {
+				ui.Text(label).Style(
+					s.FontSize(11.5),
+					s.SingleLine(true),
+					s.Dynamic(func() s.Attr {
+						if checked != nil && checked.Get() {
+							return s.TextColor(s.Palette.Text)
+						}
+						return s.TextColor(s.Palette.TextMuted)
+					}),
+				)
+			}
+		})
+}
+
 func renderSquareSegmented(options []input.SegmentOption, active *ui.Signal[string], onChange func(string)) {
 	ui.Row().Style(
 		s.Height(26),
@@ -902,22 +975,14 @@ func (wb *Workbench) populateFileRowContextMenu(m *ui.Menu, r engine.EntryRow) {
 			wb.drillIntoNestedAsync(r)
 		})
 		m.Item("Preview Raw Archive Header").OnClick(func() {
-			wb.EnsurePreviewOpen()
-			wb.LoadPreviewAsync(r.ID)
+			wb.OpenPreviewForEntry(r.ID, false)
 		})
 	} else if r.HasEntryID {
 		m.Item("Preview File").OnClick(func() {
-			wb.EnsurePreviewOpen()
-			wb.LoadPreviewAsync(r.ID)
+			wb.OpenPreviewForEntry(r.ID, false)
 		})
 		m.Item("Inspect Raw Bytes (HexView)").OnClick(func() {
-			wb.EnsurePreviewOpen()
-			data, _, _, err := wb.Session.ReadEntryPreview(context.Background(), r.ID)
-			if err == nil {
-				wb.FocusedID.Set(int(r.ID))
-				wb.HexState.SetData(data)
-				wb.PreviewKind.Set(PreviewHex)
-			}
+			wb.OpenPreviewForEntry(r.ID, true)
 		})
 	}
 
@@ -1186,8 +1251,7 @@ func (wb *Workbench) activateFocusedOrSelectedBrowserRow() bool {
 					})
 					return true
 				}
-				wb.EnsurePreviewOpen()
-				wb.LoadPreviewAsync(e.ID)
+				wb.OpenPreviewForEntry(e.ID, false)
 				return true
 			}
 		}
@@ -1206,16 +1270,18 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 		).
 		Children(func() {
 			ui.Column().
+				Label("Welcome Drop Card").
 				Style(
-					s.Width(560),
+					s.Width(740),
 					s.MaxWidth(s.Percent(92)),
-					s.Padding(32, 36),
+					s.Padding(32, 32),
 					s.Gap(16),
 					s.Radius(0),
 					s.Align(s.Center),
 					s.Background(s.Palette.Surface),
 					s.BorderWidth(1),
 					s.BorderColor(s.Palette.BorderStrong),
+					s.Overflow(s.Clip),
 				).
 				Children(func() {
 					ui.Icon(icons.ArchiveZip).Style(s.Width(32), s.Height(32), s.TextColor(s.Palette.Accent))
@@ -1224,7 +1290,14 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 					ui.Text("Supports .zip (AES-256 / Zstd), .tar.zst, .tar.xz, .tar.gz, .7z, .rar, .deb, .rpm, .cpio, and raw streams. Add files, encrypt with AES-256, test CRC-32 integrity, or run scoped YAML security audits.").
 						Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
 
-					ui.Row().Style(s.Gap(8), s.Padding(6, 0, 0, 0), s.Align(s.Center)).Children(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Wrap(true),
+						s.Gap(8),
+						s.Padding(6, 0, 0, 0),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
 						renderSquareToolbarButton("Open Archive...", "Choose archive via system file dialog (Ctrl+O)", icons.FolderOpen, true, func() {
 							wb.TriggerNativeOpenArchive()
 						})
@@ -1341,13 +1414,13 @@ func (wb *Workbench) renderPaneExtraHeaderControls(paneID string) {
 			wb.CollapseAllDirs()
 		})
 	case PanePreview:
-		renderSquareHeaderBtn("Hex", nil, "Inspect raw binary header in 16-byte HexView", func() {
+		renderSquareHeaderBtn("Hex", nil, "Toggle 16-byte HexView / text preview", func() {
 			id := wb.FocusedID.Peek()
 			if id >= 0 {
-				data, _, _, err := wb.Session.ReadEntryPreview(context.Background(), vfs.EntryID(id))
-				if err == nil {
-					wb.HexState.SetData(data)
-					wb.PreviewKind.Set(PreviewHex)
+				if wb.PreviewKind.Peek() == PreviewHex {
+					wb.LoadPreviewAsync(vfs.EntryID(id))
+				} else {
+					wb.LoadPreviewHexAsync(vfs.EntryID(id))
 				}
 			}
 		})
@@ -1709,8 +1782,7 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 					return
 				}
 				if r.HasEntryID {
-					wb.EnsurePreviewOpen()
-					wb.LoadPreviewAsync(r.ID)
+					wb.OpenPreviewForEntry(r.ID, false)
 					return
 				}
 			}
@@ -1985,13 +2057,13 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 				).Children(func() {
 					ui.Text(func() string { return wb.PreviewTitle.Get() }).
 						Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-					renderSquareHeaderBtn("Hex", nil, "Switch to 16-byte HexView", func() {
+					renderSquareHeaderBtn("Hex", nil, "Toggle 16-byte HexView / text preview", func() {
 						id := wb.FocusedID.Peek()
 						if id >= 0 {
-							data, _, _, err := wb.Session.ReadEntryPreview(context.Background(), vfs.EntryID(id))
-							if err == nil {
-								wb.HexState.SetData(data)
-								wb.PreviewKind.Set(PreviewHex)
+							if wb.PreviewKind.Peek() == PreviewHex {
+								wb.LoadPreviewAsync(vfs.EntryID(id))
+							} else {
+								wb.LoadPreviewHexAsync(vfs.EntryID(id))
 							}
 						}
 					})
@@ -2020,21 +2092,13 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 						ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(6)).Children(func() {
 							hexview.Render(wb.HexState, hexview.Options{
 								ShowInspector: true,
-								VisibleRows:   10,
+								VisibleRows:   24,
 							})
 						})
 					case PreviewCode:
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8)).Children(func() {
-							ui.Dynamic(func() {
-								code.CodeBlock(wb.PreviewText.Get(), code.CodeBlockOptions{
-									Language:    wb.PreviewLang.Get(),
-									Title:       "Zero-Extract Stream Preview",
-									LineNumbers: true,
-								})
-							})
-						})
+						wb.renderFullHeightCodePreview()
 					case PreviewMarkdown:
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8)).Children(func() {
+						ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8)).Children(func() {
 							ui.Dynamic(func() {
 								markdown.RenderView(wb.PreviewText.Get(), markdown.ViewOptions{})
 							})
@@ -2042,7 +2106,9 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 					case PreviewJSON:
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8)).Children(func() {
 							ui.Dynamic(func() {
-								inspector.JSONTree(wb.PreviewText.Get(), inspector.JSONTreeOptions{})
+								inspector.JSONTree(wb.PreviewText.Get(), inspector.JSONTreeOptions{
+									MaxHeight: 10000,
+								})
 							})
 						})
 					default:
@@ -2060,12 +2126,11 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 
 			ui.Box().Style(
 				s.Width(s.Fill),
-				s.Height(112),
 				s.Shrink(0),
 				s.Padding(6, 8),
 				s.BorderWidth(1, 0, 0, 0),
 				s.BorderColor(s.Palette.Border),
-				s.Overflow(s.Scroll),
+				s.Background(s.Palette.Background),
 			).Children(func() {
 				ui.Dynamic(func() {
 					_ = wb.ArchiveEpoch.Get()
@@ -2081,22 +2146,188 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 							Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 						return
 					}
-					inspector.PropertyGrid([]inspector.PropertyGroup{
-						{
-							ID:    "vfs-meta",
-							Title: "VFS Entry Metadata",
-							Rows: []inspector.PropertyRow{
-								{Key: "Codec / Method", Value: e.Method, Monospace: true},
-								{Key: "Solid Stream ID", Value: fmt.Sprintf("%d", e.StreamID), Monospace: true},
-								{Key: "Physical Offset", Value: fmt.Sprintf("0x%X (%d)", max(e.PhysicalOffset, 0), e.PhysicalOffset), Monospace: true},
-								{Key: "Header CRC-32", Value: fmt.Sprintf("%08X", e.CRC32), Monospace: true},
-								{Key: "POSIX Mode", Value: e.Mode.String(), Monospace: true},
-							},
-						},
-					})
+					renderCompactVFSMetadata(e)
 				})
 			})
 		})
+}
+
+type previewCodeLine struct {
+	Num  int
+	Text string
+}
+
+func previewTokenColor(kind code.TokenKind) s.Color {
+	switch kind {
+	case code.TokenKeyword:
+		return s.Hex("#c084fc")
+	case code.TokenTypeOrConst:
+		return s.Hex("#38bdf8")
+	case code.TokenString:
+		return s.Hex("#34d399")
+	case code.TokenNumber:
+		return s.Hex("#fbbf24")
+	case code.TokenComment:
+		return s.Palette.TextMuted
+	case code.TokenKey:
+		return s.Hex("#60a5fa")
+	default:
+		return s.Palette.Text
+	}
+}
+
+// renderFullHeightCodePreview renders an O(visible) virtualized, syntax-highlighted, square-cornered code viewer
+// that dynamically fills 100% of the preview pane height (never capped at nothing/code.CodeBlock's 240px MaxHeight).
+func (wb *Workbench) renderFullHeightCodePreview() {
+	linesMemo := ui.NewMemoFunc(func() []previewCodeLine {
+		raw := strings.TrimRight(wb.PreviewText.Get(), "\n")
+		if raw == "" {
+			return nil
+		}
+		split := strings.Split(raw, "\n")
+		out := make([]previewCodeLine, len(split))
+		for i, ln := range split {
+			out[i] = previewCodeLine{
+				Num:  i + 1,
+				Text: strings.ReplaceAll(ln, "\t", "    "),
+			}
+		}
+		return out
+	}, slices.Equal)
+
+	ui.Column().
+		Label("Preview Code Container").
+		Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.MinHeight(0),
+			s.Padding(6),
+		).
+		Children(func() {
+			ui.Column().
+				Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.MinHeight(0),
+					s.Radius(0),
+					s.Background(s.Palette.Background),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.Overflow(s.Clip),
+				).
+				Children(func() {
+					// Top bar: title + language pill + line count + working 1-click Copy button
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Height(26),
+						s.Shrink(0),
+						s.Padding(0, 8),
+						s.Gap(8),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Background(s.Palette.Surface),
+						s.BorderWidth(0, 0, 1, 0),
+						s.BorderColor(s.Palette.Border),
+					).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text("Zero-Extract Stream Preview").
+								Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+							ui.Text(func() string {
+								lang := strings.ToUpper(wb.PreviewLang.Get())
+								if lang == "" {
+									lang = "TEXT"
+								}
+								return lang
+							}).Style(
+								s.Font("monospace"),
+								s.FontSize(9.5),
+								s.FontWeight(s.Semibold),
+								s.TextColor(s.Palette.Accent),
+								s.Background(s.Palette.Accent.Alpha(0.14)),
+								s.Padding(1, 5),
+								s.Radius(0),
+							)
+							ui.Text(func() string {
+								return fmt.Sprintf("%d lines", len(linesMemo.Get()))
+							}).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+						})
+						renderSquareHeaderBtn("Copy", icons.Copy, "Copy preview text to clipboard", func() {
+							wb.CopyTextToClipboard("preview text", wb.PreviewText.Peek())
+						})
+					})
+
+					// Virtualized full-height code list (expands automatically to fill entire preview panel height!)
+					ui.List(
+						linesMemo.Get,
+						func(ln previewCodeLine) string { return fmt.Sprintf("ln:%d", ln.Num) },
+						func(ln previewCodeLine, _ ui.ListRow) {
+							lang := wb.PreviewLang.Peek()
+							if lang == "" {
+								lang = "text"
+							}
+							toks := code.TokenizeLine(ln.Text, lang)
+							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Height(19),
+								s.Padding(0, 8),
+								s.Gap(10),
+								s.Align(s.Center),
+							).Children(func() {
+								ui.Text(fmt.Sprintf("%4d", ln.Num)).Style(
+									s.Width(34),
+									s.Font("monospace"),
+									s.FontSize(10.5),
+									s.TextAlign(s.End),
+									s.TextColor(s.Palette.TextMuted.Alpha(0.55)),
+									s.Shrink(0),
+								)
+								if len(toks) == 0 {
+									ui.Text(" ").Style(s.Font("monospace"), s.FontSize(11))
+									return
+								}
+								ui.RichText(func() {
+									for _, tk := range toks {
+										ui.Text(tk.Text).Style(s.TextColor(previewTokenColor(tk.Kind)))
+									}
+								}).Style(s.Font("monospace"), s.FontSize(11), s.NoWrap(true))
+							})
+						},
+					).RowHeight(19).Style(
+						s.Width(s.Fill),
+						s.Height(0),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Padding(4, 0),
+					)
+				})
+		})
+}
+
+func renderCompactVFSMetadata(e vfs.Entry) {
+	rows := []struct {
+		k1, v1 string
+		k2, v2 string
+	}{
+		{"Codec", e.Method, "Stream ID", fmt.Sprintf("%d", e.StreamID)},
+		{"Offset", fmt.Sprintf("0x%X (%d)", max(e.PhysicalOffset, 0), e.PhysicalOffset), "CRC-32", fmt.Sprintf("%08X", e.CRC32)},
+		{"POSIX Mode", e.Mode.String(), "Raw Size", explorer.FormatSize(max(e.UncompressedSize, 0))},
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+		ui.Text("VFS ENTRY METADATA").
+			Style(s.FontSize(9.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+		for _, r := range rows {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center)).Children(func() {
+				ui.Row().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Text(r.k1).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+					ui.Text(r.v1).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				})
+				ui.Row().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Text(r.k2).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+					ui.Text(r.v2).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				})
+			})
+		}
+	})
 }
 
 // ToggleTransferPanel toggles the Transfer Queue either as a docked/floating composable panel or bottom drawer.

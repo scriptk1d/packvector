@@ -1228,9 +1228,8 @@ func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 
 	var lastEmitNs atomic.Int64
 	go func() {
-		defer cancel()
 		res, err := wb.Session.RunScopedSecurityAudit(auditCtx, cleanScope, maxEntries, func(done, total int) {
-			if total <= 0 {
+			if total <= 0 || auditCtx.Err() != nil {
 				return
 			}
 			now := time.Now().UnixNano()
@@ -1244,13 +1243,14 @@ func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 			}
 			pct := float32(done) / float32(total) * 100.0
 			wb.postUI(func() {
-				if auditCtx.Err() != nil {
+				if !wb.AuditRunning.Peek() {
 					return
 				}
 				wb.AuditProgressPct.Set(pct)
 				wb.AuditProgressText.Set(fmt.Sprintf("Scanning %s: %d / %d file streams (%.0f%%)", scopeDesc, done, total, pct))
 			})
 		})
+		cancel()
 		wb.postUI(func() {
 			wb.auditMu.Lock()
 			wb.auditCancel = nil

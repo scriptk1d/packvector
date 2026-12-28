@@ -162,7 +162,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 						wb.AddPackSourcePaths(paths)
 					}).
 					Style(
-						s.Width(560),
+						s.Width(600),
 						s.MaxWidth(s.Percent(94)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
@@ -303,7 +303,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 								}{
 									{"tar.zst", ".tar.zst", "Multi-Core Zstd"},
 									{"zip", ".zip", "Universal Deflate"},
-									{"zip.zst", ".zip (Zstd)", "High-Speed Method 93"},
+									{"zip.zst", ".zip (Zstd)", "Zstd Method 93"},
 									{"tar.xz", ".tar.xz", "Max Ratio LZMA2"},
 									{"tar.gz", ".tar.gz", "Parallel pgzip"},
 								}
@@ -355,7 +355,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 
 								ui.Dynamic(func() {
 									if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
-										input.Switch(wb.PackEncryptAES, "Encrypt AES-256", nil)
+										renderSquareSwitch(wb.PackEncryptAES, "Encrypt AES-256", nil)
 									}
 								})
 							})

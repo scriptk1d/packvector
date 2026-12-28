@@ -172,6 +172,10 @@ func (wb *Workbench) IsPaneVisible(paneID string) bool {
 
 // DockPanel ensures paneID is docked inside the SplitTree in dir relative to the active pane.
 func (wb *Workbench) DockPanel(paneID string, dir layout.Direction) {
+	wb.dockPanelInternal(paneID, dir, true)
+}
+
+func (wb *Workbench) dockPanelInternal(paneID string, dir layout.Direction, triggerPreviewLoad bool) {
 	wb.FloatMgr.Close(paneID)
 	if wb.IsPaneDocked(paneID) {
 		wb.SplitTree.ActivePaneID.Set(paneID)
@@ -207,12 +211,18 @@ func (wb *Workbench) DockPanel(paneID string, dir layout.Direction) {
 	}
 	if paneID == PanePreview {
 		wb.PreviewPreferFloat.Set(false)
-		wb.loadFocusedPreviewIfNeeded()
+		if triggerPreviewLoad {
+			wb.loadFocusedPreviewIfNeeded()
+		}
 	}
 }
 
 // FloatPanel detaches paneID from SplitTree (if docked and not the sole remaining pane) and opens it as a square floating window.
 func (wb *Workbench) FloatPanel(paneID string) {
+	wb.floatPanelInternal(paneID, true)
+}
+
+func (wb *Workbench) floatPanelInternal(paneID string, triggerPreviewLoad bool) {
 	if wb.IsPaneDocked(paneID) && wb.SplitTree.Count() > 1 {
 		wb.SplitTree.Remove(paneID)
 	} else if wb.IsPaneDocked(paneID) && wb.SplitTree.Count() == 1 && paneID != PaneFiles {
@@ -245,7 +255,9 @@ func (wb *Workbench) FloatPanel(paneID string) {
 	})
 	if paneID == PanePreview {
 		wb.PreviewPreferFloat.Set(true)
-		wb.loadFocusedPreviewIfNeeded()
+		if triggerPreviewLoad {
+			wb.loadFocusedPreviewIfNeeded()
+		}
 	}
 }
 
@@ -285,6 +297,22 @@ func (wb *Workbench) EnsurePreviewOpen() {
 		wb.FloatPanel(PanePreview)
 	} else {
 		wb.DockPanel(PanePreview, layout.SplitRight)
+	}
+}
+
+func (wb *Workbench) ensurePreviewVisibleWithoutLoad() {
+	if wb.IsPaneVisible(PanePreview) {
+		if sw := wb.FloatMgr.Find(PanePreview); sw != nil {
+			sw.Minimized.Set(false)
+			sw.Shaded.Set(false)
+			wb.FloatMgr.BringToFront(PanePreview)
+		}
+		return
+	}
+	if wb.PreviewPreferFloat.Peek() {
+		wb.floatPanelInternal(PanePreview, false)
+	} else {
+		wb.dockPanelInternal(PanePreview, layout.SplitRight, false)
 	}
 }
 

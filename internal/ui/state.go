@@ -132,6 +132,7 @@ type Workbench struct {
 	PreviewText    *ui.Signal[string]
 	previewMu      sync.Mutex
 	previewCancel  context.CancelFunc
+	previewSeq     uint64
 
 	// Non-blocking archive loading / mutation progress bar signals
 	LoadingActive  *ui.Signal[bool]
@@ -677,7 +678,7 @@ func (wb *Workbench) NavigateForward() bool {
 func (wb *Workbench) StartPendingInitialArchive() {
 	wb.initialOnce.Do(func() {
 		if wb.initialPending != "" {
-			wb.OpenArchivePathAsync(wb.initialPending)
+			wb.openArchivePathAsync(wb.initialPending, wb.ActiveView.Peek() == ViewBrowser)
 		}
 	})
 }
@@ -980,11 +981,31 @@ func (wb *Workbench) TriggerNativeOpenArchive() {
 	}()
 }
 
-// OpenArchivePathAsync mounts filePath on a worker goroutine with live byte & entry progress.
+func (wb *Workbench) returnToBrowserMainView() {
+	wb.PackModal.Set(false)
+	wb.EncryptModal.Set(false)
+	wb.NamePromptModal.Set(false)
+	wb.DeleteConfirmModal.Set(false)
+	wb.InfoModal.Set(false)
+	wb.RuleEditorModal.Set(false)
+	if wb.ActiveView.Peek() != ViewBrowser || !wb.IsPaneDocked(PaneFiles) {
+		wb.ApplyWorkspacePreset(ViewBrowser)
+	}
+}
+
+// OpenArchivePathAsync mounts filePath on a worker goroutine with live byte & entry progress
+// and always returns the workspace to the main Browser view.
 func (wb *Workbench) OpenArchivePathAsync(filePath string) {
+	wb.openArchivePathAsync(filePath, true)
+}
+
+func (wb *Workbench) openArchivePathAsync(filePath string, returnToBrowser bool) {
 	cleanPath := filepath.Clean(strings.TrimSpace(filePath))
 	if cleanPath == "" {
 		return
+	}
+	if returnToBrowser {
+		wb.postUI(wb.returnToBrowserMainView)
 	}
 	wb.LastDir = filepath.Dir(cleanPath)
 	baseName := filepath.Base(cleanPath)
@@ -1008,6 +1029,9 @@ func (wb *Workbench) OpenArchivePathAsync(filePath string) {
 				return
 			}
 			wb.afterLayerChanged()
+			if returnToBrowser {
+				wb.returnToBrowserMainView()
+			}
 		})
 	}
 
@@ -2037,6 +2061,7 @@ func (wb *Workbench) afterLayerChangedKeepHistory(restoreDir string) {
 	wb.HashRows.Set(nil)
 	wb.AuditProgressPct.Set(0)
 	wb.AuditProgressText.Set("")
+	wb.cancelActivePreview()
 	wb.PreviewLoading.Set(false)
 	wb.PreviewKind.Set(PreviewEmpty)
 	wb.PreviewTitle.Set("No entry selected")
@@ -2066,9 +2091,17 @@ func (wb *Workbench) SelectEntryByPath(relPath string) {
 	}
 	wb.NavigateToDir(parent)
 	wb.SelectedRow.Set(fmt.Sprintf("id:%d", e.ID))
-	wb.FocusedID.Set(int(e.ID))
-	wb.EnsurePreviewOpen()
-	wb.LoadPreviewAsync(e.ID)
+	wb.OpenPreviewForEntry(e.ID, false)
+}
+
+func (wb *Workbench) cancelActivePreview() {
+	wb.previewMu.Lock()
+	wb.previewSeq++
+	if wb.previewCancel != nil {
+		wb.previewCancel()
+		wb.previewCancel = nil
+	}
+	wb.previewMu.Unlock()
 }
 
 func (wb *Workbench) loadFocusedPreviewIfNeeded() {
@@ -2078,28 +2111,62 @@ func (wb *Workbench) loadFocusedPreviewIfNeeded() {
 	}
 }
 
+// OpenPreviewForEntry opens the Preview Inspector (floating or docked per preference)
+// and streams entry id once without triggering a duplicate background load.
+func (wb *Workbench) OpenPreviewForEntry(id vfs.EntryID, forceHex bool) {
+	wb.FocusedID.Set(int(id))
+	wb.ensurePreviewVisibleWithoutLoad()
+	wb.loadPreview(id, forceHex, wb.MainWin != nil)
+}
+
 // LoadPreviewSync loads up to 64 KiB of entry id synchronously (useful for deterministic screenshot tests).
 func (wb *Workbench) LoadPreviewSync(id vfs.EntryID) {
-	data, entry, isBin, err := wb.Session.ReadEntryPreview(context.Background(), id)
-	wb.PreviewLoading.Set(false)
-	wb.applyPreviewResult(id, data, entry, isBin, err)
+	wb.loadPreview(id, false, false)
 }
 
 // LoadPreviewAsync streams up to 64 KiB of entry id on a background goroutine with cancellation and loading feedback.
 func (wb *Workbench) LoadPreviewAsync(id vfs.EntryID) {
+	wb.loadPreview(id, false, wb.MainWin != nil)
+}
+
+// LoadPreviewHexAsync streams up to 64 KiB of entry id in raw 16-byte HexView mode off the UI thread.
+func (wb *Workbench) LoadPreviewHexAsync(id vfs.EntryID) {
+	wb.loadPreview(id, true, wb.MainWin != nil)
+}
+
+// LoadPreviewForceAsync forces the asynchronous background worker + postUI delivery path (used by regression tests).
+func (wb *Workbench) LoadPreviewForceAsync(id vfs.EntryID, forceHex bool) <-chan struct{} {
+	return wb.loadPreview(id, forceHex, true)
+}
+
+func (wb *Workbench) loadPreview(id vfs.EntryID, forceHex bool, async bool) <-chan struct{} {
 	wb.FocusedID.Set(int(id))
-	if wb.MainWin == nil {
-		wb.LoadPreviewSync(id)
-		return
-	}
 
 	wb.previewMu.Lock()
 	if wb.previewCancel != nil {
 		wb.previewCancel()
+		wb.previewCancel = nil
 	}
+	wb.previewSeq++
+	seq := wb.previewSeq
 	pCtx, cancel := context.WithCancel(context.Background())
 	wb.previewCancel = cancel
 	wb.previewMu.Unlock()
+
+	doneCh := make(chan struct{})
+	if !async {
+		data, entry, isBin, err := wb.Session.ReadEntryPreview(pCtx, id)
+		cancel()
+		wb.previewMu.Lock()
+		if wb.previewSeq == seq {
+			wb.previewCancel = nil
+		}
+		wb.previewMu.Unlock()
+		wb.PreviewLoading.Set(false)
+		wb.applyPreviewResult(id, data, entry, isBin, forceHex, err)
+		close(doneCh)
+		return doneCh
+	}
 
 	if e, ok := wb.Session.EntryAt(id); ok {
 		wb.PreviewTitle.Set("Loading " + e.Path + " ...")
@@ -2107,16 +2174,30 @@ func (wb *Workbench) LoadPreviewAsync(id vfs.EntryID) {
 	wb.PreviewLoading.Set(true)
 
 	go func() {
-		defer cancel()
+		defer close(doneCh)
 		data, entry, isBin, err := wb.Session.ReadEntryPreview(pCtx, id)
+		canceled := pCtx.Err() != nil
+		cancel()
+		if canceled {
+			return
+		}
+		// Never check pCtx.Err() inside postUI after cancel() has already released the context;
+		// sequence matching guarantees freshness without dropping completed previews!
 		wb.postUI(func() {
-			if pCtx.Err() != nil || wb.FocusedID.Peek() != int(id) {
+			wb.previewMu.Lock()
+			stale := wb.previewSeq != seq
+			if !stale {
+				wb.previewCancel = nil
+			}
+			wb.previewMu.Unlock()
+			if stale || wb.FocusedID.Peek() != int(id) {
 				return
 			}
 			wb.PreviewLoading.Set(false)
-			wb.applyPreviewResult(id, data, entry, isBin, err)
+			wb.applyPreviewResult(id, data, entry, isBin, forceHex, err)
 		})
 	}()
+	return doneCh
 }
 
 func capPreviewTextForInstantUI(data []byte) string {
@@ -2130,7 +2211,7 @@ func capPreviewTextForInstantUI(data []byte) string {
 	return string(data[:cut]) + "\n\n--- [Preview truncated at 24 KB to keep UI & Float/Restore instant; switch to Hex or Extract for full file] ---"
 }
 
-func (wb *Workbench) applyPreviewResult(id vfs.EntryID, data []byte, entry vfs.Entry, isBin bool, err error) {
+func (wb *Workbench) applyPreviewResult(id vfs.EntryID, data []byte, entry vfs.Entry, isBin bool, forceHex bool, err error) {
 	wb.FocusedID.Set(int(id))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -2147,6 +2228,12 @@ func (wb *Workbench) applyPreviewResult(id vfs.EntryID, data []byte, entry vfs.E
 		explorer.FormatSize(max(entry.UncompressedSize, int64(len(data)))),
 		entry.Method,
 	))
+
+	if forceHex {
+		wb.HexState.SetData(data)
+		wb.PreviewKind.Set(PreviewHex)
+		return
+	}
 
 	ext := strings.ToLower(path.Ext(entry.Path))
 	switch {

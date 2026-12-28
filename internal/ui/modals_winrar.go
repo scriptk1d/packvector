@@ -62,13 +62,14 @@ func (wb *Workbench) renderEncryptConvertModal() {
 				ui.Column().
 					OnClick(func() {}).
 					Style(
-						s.Width(540),
+						s.Width(620),
 						s.MaxWidth(s.Percent(94)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
 						s.BorderWidth(1),
 						s.BorderColor(s.Palette.BorderStrong),
 						s.Shadow(s.BoxShadow{Y: 12, Blur: 32, Color: s.RGBA(0, 0, 0, 0.5)}),
+						s.Overflow(s.Clip),
 					).
 					Children(func() {
 						ui.Row().Style(
@@ -124,13 +125,13 @@ func (wb *Workbench) renderEncryptConvertModal() {
 											ui.Text("Atomically rewrites current .zip file without picking a new output path").
 												Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 										})
-										input.Switch(wb.EncryptInPlace, "In-Place", nil)
+										renderSquareSwitch(wb.EncryptInPlace, "In-Place", nil)
 									})
 								}
 							})
 
 							// Speed + Split Volume
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 								ui.Column().Style(s.Gap(4)).Children(func() {
 									ui.Text("COMPRESSION SPEED").Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 									renderSquareSegmented([]input.SegmentOption{
@@ -169,7 +170,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 										ui.Text("WinZip AE-2 AES-256 Password Protection").
 											Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-										input.Switch(wb.EncryptEnablePwd, "Encrypt", nil)
+										renderSquareSwitch(wb.EncryptEnablePwd, "Encrypt", nil)
 									})
 									if wb.EncryptEnablePwd.Get() {
 										input.Password(wb.EncryptPassword, input.PasswordOptions{
@@ -540,7 +541,7 @@ func (wb *Workbench) renderRuleEditorModal() {
 										})
 									})
 									ui.Row().Style(s.Height(28), s.Align(s.Center)).Children(func() {
-										input.Switch(wb.RuleEditEnabled, "Active", nil)
+										renderSquareSwitch(wb.RuleEditEnabled, "Active", nil)
 									})
 								})
 
@@ -576,7 +577,7 @@ func (wb *Workbench) renderRuleEditorModal() {
 											{Key: "all", Label: "Require All"},
 										}, wb.RuleEditCondition, nil)
 									})
-									input.Switch(wb.RuleEditCaseInsensitive, "Ignore Case", nil)
+									renderSquareSwitch(wb.RuleEditCaseInsensitive, "Ignore Case", nil)
 								})
 
 								// Section A: Fast Metadata Matchers (Zero I/O)
