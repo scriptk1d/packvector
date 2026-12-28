@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+package rar
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"slices"
+	"strings"
+
+	"github.com/nwaples/rardecode/v2"
+	"github.com/scriptk1d/void/pkg/vfs"
+)
+
+var (
+	rar4Magic = []byte{'R', 'a', 'r', '!', 0x1A, 0x07, 0x00}
+	rar5Magic = []byte{'R', 'a', 'r', '!', 0x1A, 0x07, 0x01, 0x00}
+)
+
+func init() {
+	vfs.Register(Driver{})
+}
+
+// Driver implements pure-Go read and extraction for RAR4 and RAR5 archives without proprietary unRAR code.
+type Driver struct{}
+
+func (Driver) ID() string           { return "rar" }
+func (Driver) Extensions() []string { return []string{".rar"} }
+
+func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
+	if len(p.Header) >= 8 && bytes.Equal(p.Header[:8], rar5Magic) {
+		return 100
+	}
+	if len(p.Header) >= 7 && bytes.Equal(p.Header[:7], rar4Magic) {
+		return 100
+	}
+	if strings.HasSuffix(strings.ToLower(p.Name), ".rar") {
+		return 45
+	}
+	return 0
+}
+
+func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	ar := &archiveReader{
+		src:      r,
+		size:     opts.Size,
+		archName: opts.Name,
+		pwdProv:  opts.Password,
+	}
+	if err := ar.indexEntries(ctx); err != nil {
+		return nil, err
+	}
+	return ar, nil
+}
+
+type archiveReader struct {
+	src           io.ReaderAt
+	size          int64
+	archName      string
+	pwdProv       vfs.PasswordProvider
+	activePwd     string
+	headerCrypted bool
+	hasSolid      bool
+	entries       []vfs.Entry
+}
+
+func (r *archiveReader) newDecoder(pwd string) (*rardecode.Reader, error) {
+	var rOpts []rardecode.Option
+	if pwd != "" {
+		rOpts = append(rOpts, rardecode.Password(pwd))
+	}
+	return rardecode.NewReader(io.NewSectionReader(r.src, 0, r.size), rOpts...)
+}
+
+func (r *archiveReader) indexEntries(ctx context.Context) error {
+	dec, err := r.newDecoder(r.activePwd)
+	if err != nil {
+		return err
+	}
+	var list []vfs.Entry
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if isRarPasswordErr(err) {
+				r.headerCrypted = true
+				if r.pwdProv == nil {
+					return vfs.ErrPasswordRequired
+				}
+				return r.retryIndexWithPassword(ctx)
+			}
+			return err
+		}
+		list = append(list, rarHeaderToEntry(vfs.EntryID(len(list)), hdr))
+		if hdr.Solid {
+			r.hasSolid = true
+		}
+		if hdr.HeaderEncrypted {
+			r.headerCrypted = true
+		}
+	}
+	r.entries = list
+	return nil
+}
+
+func (r *archiveReader) retryIndexWithPassword(ctx context.Context) error {
+	for attempt := 1; attempt <= 3; attempt++ {
+		pwdBytes, err := r.pwdProv(ctx, vfs.PasswordRequest{
+			ArchiveName: r.archName,
+			Scope:       vfs.PasswordForHeader,
+			Attempt:     attempt,
+		})
+		if err != nil {
+			return err
+		}
+		cand := string(pwdBytes)
+		clear(pwdBytes)
+
+		dec, err := r.newDecoder(cand)
+		if err != nil {
+			continue
+		}
+		var list []vfs.Entry
+		var failed bool
+		for {
+			hdr, nErr := dec.Next()
+			if errors.Is(nErr, io.EOF) {
+				break
+			}
+			if nErr != nil {
+				failed = true
+				break
+			}
+			list = append(list, rarHeaderToEntry(vfs.EntryID(len(list)), hdr))
+			if hdr.Solid {
+				r.hasSolid = true
+			}
+		}
+		if !failed {
+			r.activePwd = cand
+			r.entries = list
+			return nil
+		}
+	}
+	return vfs.ErrInvalidPassword
+}
+
+func rarHeaderToEntry(id vfs.EntryID, hdr *rardecode.FileHeader) vfs.Entry {
+	var flags vfs.EntryFlags = vfs.EntryFlagRawUTF8
+	if hdr.Encrypted {
+		flags |= vfs.EntryFlagEncrypted
+	}
+	if hdr.HeaderEncrypted {
+		flags |= vfs.EntryFlagHeaderCrypt | vfs.EntryFlagEncrypted
+	}
+	if hdr.Solid {
+		flags |= vfs.EntryFlagSolid
+	}
+	cleanName := strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
+	mode := hdr.Mode()
+	if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
+		flags |= vfs.EntryFlagNestedHint
+	}
+	uncomp := hdr.UnPackedSize
+	if hdr.UnKnownSize {
+		uncomp = -1
+	}
+	uid, gid := -1, -1
+	if hdr.UnixOwnerUserID != nil {
+		uid = int(*hdr.UnixOwnerUserID)
+	}
+	if hdr.UnixOwnerGroupID != nil {
+		gid = int(*hdr.UnixOwnerGroupID)
+	}
+	method := "RAR5"
+	if hdr.Version < 5 {
+		method = "RAR4"
+	}
+	return vfs.Entry{
+		ID:               id,
+		StreamID:         0,
+		RawName:          []byte(hdr.Name),
+		Path:             cleanName,
+		LinkTarget:       hdr.LinkTarget,
+		UncompressedSize: uncomp,
+		CompressedSize:   hdr.PackedSize,
+		PhysicalOffset:   int64(id),
+		ModTime:          hdr.ModificationTime,
+		Mode:             mode,
+		UID:              uid,
+		GID:              gid,
+		Method:           method,
+		Flags:            flags,
+	}
+}
+
+func isRarPasswordErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, rardecode.ErrBadPassword) || strings.Contains(strings.ToLower(err.Error()), "password")
+}
+
+func (r *archiveReader) Caps() vfs.ReaderCaps {
+	return vfs.ReaderCaps{
+		FormatID:        "rar",
+		Topology:        vfs.TopologySequential,
+		HeaderEncrypted: r.headerCrypted,
+		VolumeCount:     1,
+		SupportsFastIdx: false,
+	}
+}
+
+func (r *archiveReader) Comment() string      { return "" }
+func (r *archiveReader) Entries() []vfs.Entry { return r.entries }
+func (r *archiveReader) Close() error         { return nil }
+
+func (r *archiveReader) Open(name string) (fs.File, error) {
+	return vfs.OpenFSByPath(r, name)
+}
+
+func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadCloser, error) {
+	if int(id) >= len(r.entries) {
+		return nil, vfs.ErrEntryNotFound
+	}
+	if err := r.ensureEntryPassword(ctx, r.entries[id]); err != nil {
+		return nil, err
+	}
+	dec, err := r.newDecoder(r.activePwd)
+	if err != nil {
+		return nil, err
+	}
+	var cur vfs.EntryID
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		_, err := dec.Next()
+		if err != nil {
+			if isRarPasswordErr(err) {
+				return nil, vfs.ErrInvalidPassword
+			}
+			return nil, err
+		}
+		if cur == id {
+			return io.NopCloser(dec), nil
+		}
+		cur++
+	}
+}
+
+func (r *archiveReader) ensureEntryPassword(ctx context.Context, e vfs.Entry) error {
+	if e.Flags&vfs.EntryFlagEncrypted == 0 || r.activePwd != "" {
+		return nil
+	}
+	if r.pwdProv == nil {
+		return vfs.ErrPasswordRequired
+	}
+	sec, err := r.pwdProv(ctx, vfs.PasswordRequest{
+		ArchiveName: r.archName,
+		EntryPath:   e.Path,
+		Scope:       vfs.PasswordForEntry,
+		Attempt:     1,
+	})
+	if err != nil {
+		return err
+	}
+	r.activePwd = string(sec)
+	clear(sec)
+	return nil
+}
+
+func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	for _, e := range r.entries {
+		if e.Flags&vfs.EntryFlagEncrypted != 0 {
+			if err := r.ensureEntryPassword(ctx, e); err != nil {
+				return err
+			}
+			break
+		}
+	}
+
+	wantAll := len(targets) == 0
+	var sorted []vfs.EntryID
+	if !wantAll {
+		sorted = slices.Clone(targets)
+		slices.Sort(sorted)
+	}
+
+	dec, err := r.newDecoder(r.activePwd)
+	if err != nil {
+		return err
+	}
+	var (
+		curID vfs.EntryID
+		pos   int
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !wantAll && pos >= len(sorted) {
+			break
+		}
+		_, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if isRarPasswordErr(err) {
+				return vfs.ErrInvalidPassword
+			}
+			return err
+		}
+
+		matched := wantAll
+		if !wantAll {
+			for pos < len(sorted) && sorted[pos] < curID {
+				pos++
+			}
+			if pos < len(sorted) && sorted[pos] == curID {
+				matched = true
+				pos++
+			}
+		}
+
+		if matched && int(curID) < len(r.entries) {
+			entry := r.entries[curID]
+			var payload io.Reader
+			if !entry.IsDir() && entry.LinkTarget == "" {
+				payload = dec
+			}
+			if err := sink.ConsumeEntry(ctx, &entry, payload); err != nil {
+				if isRarPasswordErr(err) {
+					return vfs.ErrInvalidPassword
+				}
+				return err
+			}
+		}
+		curID++
+	}
+	return nil
+}
+
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+
+func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return nil, vfs.ErrReadOnlyFormat
+}

@@ -1,0 +1,16 @@
+# Binaries and build outputs
+/void
+/void.exe
+/dist/
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Screenshots and temporary artifacts
+/screenshots/
+/tmp/
+.DS_Store

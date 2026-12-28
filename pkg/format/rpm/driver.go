@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+package rpm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"strings"
+	"time"
+
+	crpm "github.com/cavaliergopher/rpm"
+	"github.com/scriptk1d/void/pkg/vfs"
+)
+
+var rpmMagic = []byte{0xED, 0xAB, 0xEE, 0xDB}
+
+func init() {
+	vfs.Register(Driver{})
+}
+
+// Driver implements pure-Go RPM package metadata inspection and payload extraction.
+type Driver struct{}
+
+func (Driver) ID() string           { return "rpm" }
+func (Driver) Extensions() []string { return []string{".rpm"} }
+
+func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
+	if len(p.Header) >= 4 && bytes.Equal(p.Header[:4], rpmMagic) {
+		return 100
+	}
+	if strings.HasSuffix(strings.ToLower(p.Name), ".rpm") {
+		return 45
+	}
+	return 0
+}
+
+func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	sec := io.NewSectionReader(r, 0, opts.Size)
+	pkg, err := crpm.Read(sec)
+	if err != nil {
+		return nil, err
+	}
+	payloadOff, err := sec.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	payloadSize := opts.Size - payloadOff
+	if payloadSize <= 0 {
+		return nil, vfs.ErrCorruptArchive
+	}
+
+	comp := strings.ToLower(pkg.PayloadCompression())
+	syntheticName := "payload.cpio"
+	if comp != "" && comp != "none" {
+		syntheticName += "." + comp
+	}
+
+	payloadReaderAt := io.NewSectionReader(r, payloadOff, payloadSize)
+	subAr, err := vfs.DefaultRegistry.Open(ctx, payloadReaderAt, vfs.OpenOptions{
+		Name:        syntheticName,
+		Size:        payloadSize,
+		Concurrency: opts.Concurrency,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	metaJSON := buildRPMMetadataJSON(pkg)
+	entries := make([]vfs.Entry, 0, len(subAr.Entries())+1)
+	entries = append(entries, vfs.Entry{
+		ID:               0,
+		StreamID:         -1,
+		RawName:          []byte("RPM-META/package.json"),
+		Path:             "RPM-META/package.json",
+		UncompressedSize: int64(len(metaJSON)),
+		CompressedSize:   int64(len(metaJSON)),
+		ModTime:          pkg.BuildTime(),
+		Mode:             0o444,
+		UID:              0,
+		GID:              0,
+		Method:           "RPM/Header",
+		Flags:            vfs.EntryFlagRawUTF8,
+	})
+
+	for _, se := range subAr.Entries() {
+		cp := se
+		cp.ID = vfs.EntryID(len(entries))
+		cp.Method = "RPM/" + se.Method
+		entries = append(entries, cp)
+	}
+
+	return &archiveReader{
+		metaJSON: metaJSON,
+		payload:  subAr,
+		entries:  entries,
+	}, nil
+}
+
+func buildRPMMetadataJSON(pkg *crpm.Package) []byte {
+	doc := map[string]any{
+		"name":                pkg.Name(),
+		"version":             pkg.Version(),
+		"release":             pkg.Release(),
+		"architecture":        pkg.Architecture(),
+		"summary":             pkg.Summary(),
+		"license":             pkg.License(),
+		"vendor":              pkg.Vendor(),
+		"url":                 pkg.URL(),
+		"payload_format":      pkg.PayloadFormat(),
+		"payload_compression": pkg.PayloadCompression(),
+		"build_time":          pkg.BuildTime().UTC().Format(time.RFC3339),
+	}
+	b, _ := json.MarshalIndent(doc, "", "  ")
+	return b
+}
+
+type archiveReader struct {
+	metaJSON []byte
+	payload  vfs.ArchiveReader
+	entries  []vfs.Entry
+}
+
+func (r *archiveReader) Caps() vfs.ReaderCaps {
+	return vfs.ReaderCaps{
+		FormatID:    "rpm",
+		Topology:    vfs.TopologySequential,
+		VolumeCount: 1,
+	}
+}
+
+func (r *archiveReader) Comment() string      { return "" }
+func (r *archiveReader) Entries() []vfs.Entry { return r.entries }
+func (r *archiveReader) Close() error         { return r.payload.Close() }
+
+func (r *archiveReader) Open(name string) (fs.File, error) {
+	return vfs.OpenFSByPath(r, name)
+}
+
+func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadCloser, error) {
+	if id == 0 {
+		return io.NopCloser(bytes.NewReader(r.metaJSON)), nil
+	}
+	if int(id) >= len(r.entries) {
+		return nil, vfs.ErrEntryNotFound
+	}
+	return r.payload.OpenEntry(ctx, id-1)
+}
+
+func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if len(targets) == 0 {
+		targets = make([]vfs.EntryID, len(r.entries))
+		for i := range r.entries {
+			targets[i] = vfs.EntryID(i)
+		}
+	}
+	var subTargets []vfs.EntryID
+	for _, id := range targets {
+		if id == 0 {
+			e := r.entries[0]
+			if err := sink.ConsumeEntry(ctx, &e, bytes.NewReader(r.metaJSON)); err != nil {
+				return err
+			}
+			continue
+		}
+		if int(id) < len(r.entries) {
+			subTargets = append(subTargets, id-1)
+		}
+	}
+	if len(subTargets) == 0 {
+		return nil
+	}
+	return r.payload.ExtractBatch(ctx, subTargets, &rpmOffsetSink{
+		entries: r.entries,
+		inner:   sink,
+	})
+}
+
+type rpmOffsetSink struct {
+	entries []vfs.Entry
+	inner   vfs.EntrySink
+}
+
+func (s *rpmOffsetSink) ThreadSafe() bool { return s.inner.ThreadSafe() }
+
+func (s *rpmOffsetSink) ConsumeEntry(ctx context.Context, subEntry *vfs.Entry, r io.Reader) error {
+	pid := int(subEntry.ID) + 1
+	if pid >= len(s.entries) {
+		return nil
+	}
+	pe := s.entries[pid]
+	return s.inner.ConsumeEntry(ctx, &pe, r)
+}
+
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+
+func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return nil, vfs.ErrReadOnlyFormat
+}

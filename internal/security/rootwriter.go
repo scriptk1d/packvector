@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+package security
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/scriptk1d/void/pkg/vfs"
+)
+
+// ConflictAction specifies how RootWriter resolves an existing destination path collision.
+type ConflictAction uint8
+
+const (
+	ConflictOverwrite ConflictAction = iota + 1
+	ConflictSkip
+	ConflictAutoRename
+	ConflictAbort
+)
+
+// ConflictResolver decides how to handle an existing file path inside the extraction root.
+type ConflictResolver func(ctx context.Context, relPath string) (ConflictAction, error)
+
+// RootWriterOptions configures confinement quotas, bomb thresholds, and conflict callbacks.
+type RootWriterOptions struct {
+	MaxTotalBytes int64
+	MaxBombRatio  float64
+	StrictThreats bool
+	OnConflict    ConflictResolver
+	OnProgress    func(bytesDelta, filesDelta int64)
+}
+
+type dirMeta struct {
+	relPath string
+	perm    fs.FileMode
+	modTime time.Time
+}
+
+type pendingLink struct {
+	relPath    string
+	target     string
+	isHardlink bool
+}
+
+const bombGraceBytes = 16 << 20
+
+type bombGuardReader struct {
+	r             io.Reader
+	compFloor     int64
+	maxRatio      float64
+	maxTotalBytes int64
+	entryWritten  int64
+	totalWritten  *atomic.Int64
+	onBytes       func(delta int64)
+}
+
+func (b *bombGuardReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 {
+		delta := int64(n)
+		b.entryWritten += delta
+		globalTotal := b.totalWritten.Add(delta)
+		if b.onBytes != nil {
+			b.onBytes(delta)
+		}
+		if globalTotal > b.maxTotalBytes {
+			return n, ErrBombQuota
+		}
+		if b.entryWritten > bombGraceBytes && b.compFloor > 0 {
+			if float64(b.entryWritten)/float64(b.compFloor) > b.maxRatio {
+				return n, ErrBombRatio
+			}
+		}
+	}
+	return n, err
+}
+
+// RootWriter implements vfs.EntrySink backed by Go's kernel-confined os.Root handle.
+type RootWriter struct {
+	root         *os.Root
+	opts         RootWriterOptions
+	totalWritten atomic.Int64
+	skippedRisk  atomic.Int64
+
+	dirCache sync.Map
+
+	dirMu sync.Mutex
+	dirs  map[string]dirMeta
+
+	linkMu sync.Mutex
+	links  []pendingLink
+}
+
+// NewRootWriter opens a traversal-resistant os.Root handle rooted at destDir.
+func NewRootWriter(destDir string, opts RootWriterOptions) (*RootWriter, error) {
+	if opts.MaxTotalBytes <= 0 {
+		opts.MaxTotalBytes = 64 << 30
+	}
+	if opts.MaxBombRatio <= 0 {
+		opts.MaxBombRatio = 200.0
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return nil, err
+	}
+	return &RootWriter{
+		root: root,
+		opts: opts,
+		dirs: make(map[string]dirMeta, 128),
+	}, nil
+}
+
+func (w *RootWriter) ThreadSafe() bool { return true }
+
+// SkippedThreats returns the count of suspicious entries skipped in non-strict mode.
+func (w *RootWriter) SkippedThreats() int64 { return w.skippedRisk.Load() }
+
+func (w *RootWriter) ensureParentDir(relDir string) error {
+	if relDir == "" || relDir == "." {
+		return nil
+	}
+	if _, ok := w.dirCache.Load(relDir); ok {
+		return nil
+	}
+	if err := w.root.MkdirAll(filepath.FromSlash(relDir), 0o700); err != nil {
+		return err
+	}
+	w.dirCache.Store(relDir, struct{}{})
+	return nil
+}
+
+func sanitizePerm(mode fs.FileMode, defaultPerm fs.FileMode) fs.FileMode {
+	p := mode.Perm() & 0o777
+	if p == 0 {
+		return defaultPerm
+	}
+	return p
+}
+
+// ConsumeEntry validates, confines, and writes a single archive entry into the os.Root sandbox.
+func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rawCandidate := entry.Path
+	if len(entry.RawName) > 0 && strings.Contains(string(entry.RawName), "..") {
+		rawCandidate = string(entry.RawName)
+	}
+	relPath, err := SanitizeRelPath(rawCandidate)
+	if err != nil {
+		w.skippedRisk.Add(1)
+		if w.opts.StrictThreats {
+			return err
+		}
+		return nil
+	}
+	if relPath == "" {
+		return nil
+	}
+
+	if entry.Mode.IsDir() {
+		if err := w.ensureParentDir(relPath); err != nil {
+			return err
+		}
+		w.dirMu.Lock()
+		w.dirs[relPath] = dirMeta{
+			relPath: relPath,
+			perm:    sanitizePerm(entry.Mode, 0o755),
+			modTime: entry.ModTime,
+		}
+		w.dirMu.Unlock()
+		return nil
+	}
+
+	if err := w.ensureParentDir(path.Dir(relPath)); err != nil {
+		return err
+	}
+
+	isSymlink := entry.IsSymlink()
+	isHardlink := entry.IsHardlink()
+	if isSymlink || isHardlink {
+		safeTarget, lErr := ValidateLinkTarget(relPath, entry.LinkTarget, isHardlink)
+		if lErr != nil {
+			w.skippedRisk.Add(1)
+			if w.opts.StrictThreats {
+				return lErr
+			}
+			return nil
+		}
+		w.linkMu.Lock()
+		w.links = append(w.links, pendingLink{
+			relPath:    relPath,
+			target:     safeTarget,
+			isHardlink: isHardlink,
+		})
+		w.linkMu.Unlock()
+		return nil
+	}
+
+	if !entry.Mode.IsRegular() {
+		return nil
+	}
+
+	perm := sanitizePerm(entry.Mode, 0o644)
+	targetRel, outFile, skipped, err := w.openTargetFile(ctx, relPath, perm)
+	if err != nil || skipped {
+		return err
+	}
+
+	compFloor := entry.CompressedSize
+	if compFloor <= 0 && entry.UncompressedSize > 0 {
+		compFloor = max(entry.UncompressedSize/16, 1)
+	}
+	guarded := &bombGuardReader{
+		r:             r,
+		compFloor:     compFloor,
+		maxRatio:      w.opts.MaxBombRatio,
+		maxTotalBytes: w.opts.MaxTotalBytes,
+		totalWritten:  &w.totalWritten,
+		onBytes: func(delta int64) {
+			if w.opts.OnProgress != nil {
+				w.opts.OnProgress(delta, 0)
+			}
+		},
+	}
+
+	var buf []byte
+	useLarge := entry.UncompressedSize >= 256<<10 || entry.UncompressedSize < 0
+	if useLarge {
+		buf = vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(buf)
+	} else {
+		buf = vfs.GetSmallBuf()
+		defer vfs.PutSmallBuf(buf)
+	}
+
+	_, copyErr := io.CopyBuffer(outFile, guarded, buf)
+	closeErr := outFile.Close()
+	if copyErr != nil {
+		_ = w.root.Remove(filepath.FromSlash(targetRel))
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if !entry.ModTime.IsZero() {
+		_ = w.root.Chtimes(filepath.FromSlash(targetRel), entry.ModTime, entry.ModTime)
+	}
+	if w.opts.OnProgress != nil {
+		w.opts.OnProgress(0, 1)
+	}
+	return nil
+}
+
+func (w *RootWriter) openTargetFile(ctx context.Context, relPath string, perm fs.FileMode) (string, *os.File, bool, error) {
+	osPath := filepath.FromSlash(relPath)
+	f, err := w.root.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err == nil {
+		return relPath, f, false, nil
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return "", nil, false, err
+	}
+
+	action := ConflictOverwrite
+	if w.opts.OnConflict != nil {
+		action, err = w.opts.OnConflict(ctx, relPath)
+		if err != nil {
+			return "", nil, false, err
+		}
+	}
+
+	switch action {
+	case ConflictSkip:
+		return "", nil, true, nil
+	case ConflictAbort:
+		return "", nil, false, context.Canceled
+	case ConflictOverwrite:
+		_ = w.root.Remove(osPath)
+		f, err = w.root.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		return relPath, f, false, err
+	case ConflictAutoRename:
+		ext := path.Ext(relPath)
+		base := strings.TrimSuffix(relPath, ext)
+		for seq := 1; seq < 10000; seq++ {
+			candRel := fmt.Sprintf("%s (%d)%s", base, seq, ext)
+			candOS := filepath.FromSlash(candRel)
+			f, err = w.root.OpenFile(candOS, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+			if err == nil {
+				return candRel, f, false, nil
+			}
+			if !errors.Is(err, fs.ErrExist) {
+				return "", nil, false, err
+			}
+		}
+		return "", nil, false, fmt.Errorf("auto-rename exhausted for %q", relPath)
+	default:
+		return "", nil, false, fmt.Errorf("unknown conflict action %d", action)
+	}
+}
+
+// Finalize materializes validated deferred links, restores directory timestamps and permissions
+// in bottom-up reverse topological order, and closes the os.Root handle.
+func (w *RootWriter) Finalize(ctx context.Context) error {
+	defer w.root.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, passHard := range []bool{false, true} {
+		for _, lnk := range w.links {
+			if lnk.isHardlink != passHard {
+				continue
+			}
+			osRel := filepath.FromSlash(lnk.relPath)
+			_ = w.root.Remove(osRel)
+			var err error
+			if lnk.isHardlink {
+				err = w.root.Link(filepath.FromSlash(lnk.target), osRel)
+			} else {
+				err = w.root.Symlink(filepath.FromSlash(lnk.target), osRel)
+			}
+			if err != nil {
+				return err
+			}
+			if w.opts.OnProgress != nil {
+				w.opts.OnProgress(0, 1)
+			}
+		}
+	}
+
+	dirList := make([]dirMeta, 0, len(w.dirs))
+	for _, dm := range w.dirs {
+		dirList = append(dirList, dm)
+	}
+	slices.SortFunc(dirList, func(a, b dirMeta) int {
+		da := strings.Count(a.relPath, "/")
+		db := strings.Count(b.relPath, "/")
+		if da != db {
+			return cmp.Compare(db, da)
+		}
+		return cmp.Compare(b.relPath, a.relPath)
+	})
+
+	for _, dm := range dirList {
+		osDir := filepath.FromSlash(dm.relPath)
+		if !dm.modTime.IsZero() {
+			_ = w.root.Chtimes(osDir, dm.modTime, dm.modTime)
+		}
+		_ = w.root.Chmod(osDir, dm.perm)
+	}
+	return nil
+}
