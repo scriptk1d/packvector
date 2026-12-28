@@ -7,7 +7,7 @@ import (
 	"io"
 
 	abrotli "github.com/andybalholm/brotli"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 func init() {

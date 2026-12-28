@@ -8,7 +8,7 @@ import (
 	"io"
 
 	dsbz2 "github.com/dsnet/compress/bzip2"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 func init() {

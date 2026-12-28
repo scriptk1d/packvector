@@ -9,7 +9,7 @@ import (
 	"runtime"
 
 	plz4 "github.com/pierrec/lz4/v4"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 var lz4FrameMagic = []byte{0x04, 0x22, 0x4D, 0x18}

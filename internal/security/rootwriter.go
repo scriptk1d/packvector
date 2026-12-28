@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // ConflictAction specifies how RootWriter resolves an existing destination path collision.

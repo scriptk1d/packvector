@@ -9,7 +9,7 @@ import (
 	"runtime"
 
 	kpzstd "github.com/klauspost/compress/zstd"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 var zstdMagic = []byte{0x28, 0xB5, 0x2F, 0xFD}

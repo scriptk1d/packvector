@@ -13,7 +13,7 @@ import (
 	"time"
 
 	crpm "github.com/cavaliergopher/rpm"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var rpmMagic = []byte{0xED, 0xAB, 0xEE, 0xDB}

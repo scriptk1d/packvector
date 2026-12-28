@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -18,11 +17,11 @@ import (
 
 	"github.com/scriptk1d/nothing/zoom"
 
-	"github.com/scriptk1d/void/internal/cli"
-	"github.com/scriptk1d/void/internal/engine"
-	"github.com/scriptk1d/void/internal/security"
-	voidui "github.com/scriptk1d/void/internal/ui"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/internal/cli"
+	"github.com/scriptk1d/packvector/internal/engine"
+	"github.com/scriptk1d/packvector/internal/security"
+	pvui "github.com/scriptk1d/packvector/internal/ui"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 func main() {
@@ -31,13 +30,13 @@ func main() {
 	}
 
 	hudMode := flag.Bool("hud", false, "extract archive with frameless Quick-Extract HUD capsule")
-	initialView := flag.String("view", voidui.ViewBrowser, "initial workspace view (browser, structure, audit)")
+	initialView := flag.String("view", pvui.ViewBrowser, "initial workspace view (browser, structure, audit)")
 	shotsDir := flag.String("screenshots", "", "render UI verification screenshots into directory and exit")
 	flag.Parse()
 
 	if *shotsDir != "" {
-		if err := voidui.CaptureVerificationScreenshots(*shotsDir); err != nil {
-			fmt.Fprintf(os.Stderr, "void: screenshot generation failed: %v\n", err)
+		if err := pvui.CaptureVerificationScreenshots(*shotsDir); err != nil {
+			fmt.Fprintf(os.Stderr, "packvector: screenshot generation failed: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -53,25 +52,29 @@ func main() {
 		return
 	}
 
-	wb := voidui.NewWorkbench(archiveArg, *initialView)
+	wb := pvui.NewWorkbench(archiveArg, *initialView)
 	defer wb.Session.Close()
 
 	mygo.App.OnReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:             "Void Archiver",
-			Width:             1360,
-			Height:            840,
-			MinWidth:          940,
-			MinHeight:         580,
-			TitleBarStyle:     mygo.TitleBarHiddenInset,
-			HideWindowButtons: runtime.GOOS != "darwin",
-			CornerRadius:      0,
-			Page:              zoom.BuildPageOptions(false),
-			Content:           ui.View(wb.RenderRootView),
+			Title:        "PackVector Archiver",
+			Width:        1360,
+			Height:       840,
+			MinWidth:     960,
+			MinHeight:    580,
+			Frameless:    true,
+			CornerRadius: 0,
+			Page:         zoom.BuildPageOptions(false),
+			Content:      ui.View(wb.RenderRootView),
 		})
 		wb.MainWin = win
 		win.OnMaximize(func() { wb.WinMaximized.Set(true) })
 		win.OnUnmaximize(func() { wb.WinMaximized.Set(false) })
+		win.OnFileDrop(func(ev *mygo.FileDropEvent) {
+			if ev != nil && len(ev.Paths) > 0 {
+				wb.HandleDroppedPaths(ev.Paths)
+			}
+		})
 	})
 
 	mygo.App.OnWindowAllClosed(func() {
@@ -82,7 +85,7 @@ func main() {
 
 func runQuickExtractHUDWindow(archivePath string) {
 	destDir := filepath.Dir(archivePath)
-	hud := voidui.NewHUDCapsuleState(archivePath, destDir)
+	hud := pvui.NewHUDCapsuleState(archivePath, destDir)
 	hud.Percent.Set(0)
 	hud.DetailLine.Set("Scanning VFS headers...")
 
@@ -105,7 +108,7 @@ func runQuickExtractHUDWindow(archivePath string) {
 		}
 
 		win = mygo.NewWindow(mygo.WindowOptions{
-			Title:        "Void Extract",
+			Title:        "PackVector Extract",
 			Width:        440,
 			Height:       132,
 			Frameless:    true,
@@ -132,7 +135,7 @@ func executeHUDJob(
 	ctx context.Context,
 	c *ui.Context,
 	win *mygo.Window,
-	hud *voidui.HUDCapsuleState,
+	hud *pvui.HUDCapsuleState,
 	pwdCh <-chan string,
 ) {
 	sess := engine.NewSession()
@@ -140,7 +143,7 @@ func executeHUDJob(
 
 	pwdProv := func(pCtx context.Context, _ vfs.PasswordRequest) ([]byte, error) {
 		c.Post(func() {
-			hud.Phase.Set(voidui.HUDPassword)
+			hud.Phase.Set(pvui.HUDPassword)
 			win.SetSize(440, 184)
 		})
 		select {
@@ -148,7 +151,7 @@ func executeHUDJob(
 			return nil, pCtx.Err()
 		case pwd := <-pwdCh:
 			c.Post(func() {
-				hud.Phase.Set(voidui.HUDRunning)
+				hud.Phase.Set(pvui.HUDRunning)
 				win.SetSize(440, 132)
 			})
 			return []byte(pwd), nil
@@ -157,7 +160,7 @@ func executeHUDJob(
 
 	if err := sess.OpenRootFile(ctx, hud.ArchivePath, pwdProv); err != nil {
 		c.Post(func() {
-			hud.Phase.Set(voidui.HUDError)
+			hud.Phase.Set(pvui.HUDError)
 			hud.ErrorText.Set(err.Error())
 			win.SetSize(440, 168)
 		})
@@ -178,7 +181,7 @@ func executeHUDJob(
 			return
 		}
 		c.Post(func() {
-			hud.Phase.Set(voidui.HUDError)
+			hud.Phase.Set(pvui.HUDError)
 			hud.ErrorText.Set(err.Error())
 			win.SetSize(440, 168)
 		})
@@ -187,7 +190,7 @@ func executeHUDJob(
 
 	c.Post(func() {
 		hud.Percent.Set(100)
-		hud.Phase.Set(voidui.HUDDone)
+		hud.Phase.Set(pvui.HUDDone)
 		hud.TargetBadge.Set("-> " + filepath.Base(res.FinalDestDir))
 		hud.DetailLine.Set("Extraction finished cleanly")
 	})

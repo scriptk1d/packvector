@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"github.com/nwaples/rardecode/v2"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var (

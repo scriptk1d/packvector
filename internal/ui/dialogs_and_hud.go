@@ -19,11 +19,9 @@ import (
 
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/badge"
-	"github.com/scriptk1d/nothing/button"
 	"github.com/scriptk1d/nothing/chart"
-	"github.com/scriptk1d/nothing/dialog"
+	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/feedback"
-	"github.com/scriptk1d/nothing/form"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
 	"github.com/scriptk1d/nothing/panel"
@@ -31,17 +29,17 @@ import (
 	"github.com/scriptk1d/nothing/transfer"
 	"github.com/scriptk1d/nothing/zoom"
 
-	"github.com/scriptk1d/void/internal/engine"
-	"github.com/scriptk1d/void/internal/security"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/internal/engine"
+	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 func (wb *Workbench) renderBottomStatusBar() {
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Height(26),
+		s.Height(25),
 		s.Shrink(0),
-		s.Padding(0, 12),
+		s.Padding(0, 10),
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 		s.Background(s.Palette.Surface),
@@ -49,26 +47,22 @@ func (wb *Workbench) renderBottomStatusBar() {
 		s.BorderColor(s.Palette.Border),
 	).Children(func() {
 		ui.Text(func() string { return wb.StatusText.Get() }).
-			Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+			Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 
-		ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Shrink(0)).Children(func() {
 			ui.Dynamic(func() {
 				wave := wb.RateHistory.Get()
 				chart.Sparkline(wave, s.Hex("#10b981"), chart.SparklineOptions{
 					Width:       72,
-					Height:      15,
+					Height:      14,
 					Smooth:      true,
 					FillArea:    true,
 					StrokeWidth: 1.4,
 				})
 			})
-			button.GhostIconTextPill(
-				icons.PanelBottom,
-				"Transfers (Ctrl+J)",
-				"Open background transfer queue drawer",
-				wb.DrawerOpen.Peek(),
-				func() { wb.DrawerOpen.Update(func(v bool) bool { return !v }) },
-			)
+			renderSquareHeaderBtn("Transfers (Ctrl+J)", icons.PanelBottom, "Toggle background transfer queue", func() {
+				wb.ToggleTransferPanel()
+			})
 			ui.Text(func() string {
 				return fmt.Sprintf("Theme: %s · %d%%", wb.ThemeMgr.Name.Get(), wb.ZoomCtrl.Percent.Get())
 			}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
@@ -76,108 +70,56 @@ func (wb *Workbench) renderBottomStatusBar() {
 	})
 }
 
+// TriggerExtractHere extracts the active archive directly into its own directory (using SmartRoot anti-scatter)
+// with zero manual path typing. If the archive only exists in memory, it falls back to the native folder chooser.
+func (wb *Workbench) TriggerExtractHere() {
+	if !wb.Session.HasActive() {
+		wb.ToastMgr.Push("No Archive Mounted", "Open or drop an archive first", feedback.ToneWarning)
+		return
+	}
+	diskPath := wb.Session.ActiveDiskPath()
+	if diskPath != "" {
+		wb.runWorkbenchExtract(filepath.Dir(diskPath))
+		return
+	}
+	wb.TriggerExtractToFolder()
+}
+
+// TriggerExtractToFolder opens the native OS directory chooser and immediately extracts into the chosen folder.
+func (wb *Workbench) TriggerExtractToFolder() {
+	if !wb.Session.HasActive() {
+		wb.ToastMgr.Push("No Archive Mounted", "Open or drop an archive first", feedback.ToneWarning)
+		return
+	}
+	if wb.PickExtractDir == nil {
+		return
+	}
+	defaultDir := wb.LastDir
+	if diskPath := wb.Session.ActiveDiskPath(); diskPath != "" {
+		defaultDir = filepath.Dir(diskPath)
+	}
+	go func() {
+		dest, err := wb.PickExtractDir(defaultDir)
+		if err != nil || strings.TrimSpace(dest) == "" {
+			return
+		}
+		wb.LastDir = dest
+		wb.postUI(func() {
+			wb.runWorkbenchExtract(dest)
+		})
+	}()
+}
+
 func (wb *Workbench) renderModalsAndDrawers() {
-	droppedSig := input.NewTagList()
-	dialog.Render(dialog.Config{
-		Open:     wb.OpenArchiveModal,
-		Title:    "Open Archive",
-		Subtitle: "Mount .zip, .tar.zst, .tar.xz, .tar.gz, .7z, .rar, .deb, .rpm, .cpio, .ar, or single streams",
-		Width:    500,
-		Body: func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				input.Field("Archive File Path", "Absolute or relative local file path", "", func() {
-					input.Text(wb.OpenPathInput, input.TextOptions{
-						Placeholder: "/path/to/archive.tar.zst",
-					})
-				})
-				input.Field("Optional Password", "Leave empty unless archive header is encrypted", "", func() {
-					input.Password(wb.OpenPwdInput, input.PasswordOptions{
-						Placeholder: "Password for encrypted 7z / RAR / ZIP",
-					})
-				})
-				input.Dropzone(droppedSig, input.DropzoneOptions{
-					Title:       "Or Drop Archive File Here",
-					Hint:        "Drag any archive directly from your desktop file manager",
-					ActionLabel: "Clear",
-					OnDrop: func(paths []string) {
-						if len(paths) > 0 {
-							wb.OpenPathInput.Set(paths[0])
-						}
-					},
-				})
-			})
-		},
-		Footer: func() {
-			button.Secondary("Cancel", func() { wb.OpenArchiveModal.Set(false) })
-			button.Primary("Mount VFS", func() {
-				targetPath := strings.TrimSpace(wb.OpenPathInput.Peek())
-				if targetPath == "" {
-					return
-				}
-				pwd := wb.OpenPwdInput.Peek()
-				wb.OpenPwdInput.Set("")
-				err := wb.Session.OpenRootFile(context.Background(), targetPath, vfs.StaticPassword(pwd))
-				if err != nil {
-					if errors.Is(err, vfs.ErrPasswordRequired) || errors.Is(err, vfs.ErrInvalidPassword) {
-						wb.ToastMgr.Push("Password Required", "Supply the valid password to decrypt archive headers", feedback.ToneWarning)
-						return
-					}
-					wb.ToastMgr.Push("Open Failed", err.Error(), feedback.ToneDanger)
-					return
-				}
-				wb.OpenArchiveModal.Set(false)
-				wb.afterLayerChanged()
-			})
-		},
-	})
-
-	dialog.Render(dialog.Config{
-		Open:     wb.ExtractModal,
-		Title:    "Extract Archive",
-		Subtitle: "Confined inside Go os.OpenRoot with real-time decompression bomb protection",
-		Width:    480,
-		Body: func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				input.Field("Destination Directory", "Base directory for extracted output", "", func() {
-					input.Text(wb.ExtractDestInput, input.TextOptions{
-						Placeholder: "/path/to/destination",
-					})
-				})
-				input.Switch(wb.ExtractSmartRoot, "SmartRoot Guard (auto-wrap scattered top-level files; never double-nest single root folder)", nil)
-			})
-		},
-		Footer: func() {
-			button.Secondary("Cancel", func() { wb.ExtractModal.Set(false) })
-			button.Primary("Extract Now", func() {
-				wb.ExtractModal.Set(false)
-				wb.runWorkbenchExtract()
-			})
-		},
-	})
-
-	dialog.Render(dialog.Config{
-		Open:     wb.PackModal,
-		Title:    "Create New Archive",
-		Subtitle: "Multi-core pure-Go compression (.tar.zst, .zip WinZip AE-2 AES-256, .tar.xz, .tar.gz)",
-		Width:    540,
-		Body: func() {
-			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(540)).Children(func() {
-				form.Render(wb.PackForm, form.RenderOptions{
-					OnSubmit: func(values map[string]string) {
-						wb.PackModal.Set(false)
-						wb.runWorkbenchPack(values)
-					},
-				})
-			})
-		},
-	})
+	wb.renderZeroPathPackModal()
+	wb.renderOnDemandPasswordModal()
 
 	panel.Drawer(panel.DrawerConfig{
 		Open:     wb.DrawerOpen,
 		Side:     panel.DrawerBottom,
-		Size:     260,
+		Size:     250,
 		Title:    "Background Extraction & Packing Queue",
-		Subtitle: "Live multi-core throughput and job lifecycle management",
+		Subtitle: "Multi-core throughput and job lifecycle",
 		Body: func() {
 			transfer.Render(wb.XferQueue, transfer.Options{
 				Title: "Active & Completed Archive Operations",
@@ -186,8 +128,325 @@ func (wb *Workbench) renderModalsAndDrawers() {
 	})
 }
 
-func (wb *Workbench) runWorkbenchExtract() {
-	dest := strings.TrimSpace(wb.ExtractDestInput.Peek())
+func (wb *Workbench) renderZeroPathPackModal() {
+	ui.Show(wb.PackModal.Get, func() {
+		// Square-cornered backdrop + modal sheet (zero manual path inputs!)
+		ui.Box().
+			OnClick(func() { wb.PackModal.Set(false) }).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.RGBA(0, 0, 0, 0.56)),
+			).
+			Children(func() {
+				ui.Column().
+					OnClick(func() {}).
+					OnFileDrop(func(paths []string) {
+						wb.AddPackSourcePaths(paths)
+					}).
+					Style(
+						s.Width(560),
+						s.MaxWidth(s.Percent(94)),
+						s.Radius(0),
+						s.Background(s.Palette.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.BorderStrong),
+						s.Shadow(s.BoxShadow{Y: 12, Blur: 32, Color: s.RGBA(0, 0, 0, 0.5)}),
+						s.Overflow(s.Clip),
+					).
+					Children(func() {
+						// Modal Header
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(12, 16),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(0, 0, 1, 0),
+							s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							ui.Column().Style(s.Gap(2)).Children(func() {
+								ui.Text("Create New Archive").
+									Style(s.FontSize(13.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+								ui.Text("Select or drop files and folders — destination is chosen via system Save dialog").
+									Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+							})
+							renderSquareHeaderBtn("", icons.Close, "Close Pack Dialog", func() {
+								wb.PackModal.Set(false)
+							})
+						})
+
+						// Modal Body
+						ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(12)).Children(func() {
+							// 1. Visual Source Picker & Drop List (Zero path typing!)
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								ui.Text("1. ITEMS TO PACK").
+									Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Row().Style(s.Gap(6)).Children(func() {
+									renderSquareToolbarButton("Add Files...", "Pick files from system file chooser", icons.FilePlus, false, func() {
+										if wb.PickPackFiles == nil {
+											return
+										}
+										go func() {
+											files, err := wb.PickPackFiles()
+											if err == nil && len(files) > 0 {
+												wb.postUI(func() { wb.AddPackSourcePaths(files) })
+											}
+										}()
+									})
+									renderSquareToolbarButton("Add Folder...", "Pick folder from system directory chooser", icons.FolderOpen, false, func() {
+										if wb.PickPackFolder == nil {
+											return
+										}
+										go func() {
+											dir, err := wb.PickPackFolder()
+											if err == nil && dir != "" {
+												wb.postUI(func() { wb.AddPackSourcePaths([]string{dir}) })
+											}
+										}()
+									})
+									ui.Dynamic(func() {
+										if len(wb.PackSources.Get()) > 0 {
+											renderSquareToolbarButton("Clear", "Clear selected items", icons.Close, false, func() {
+												wb.PackSources.Set(nil)
+											})
+										}
+									})
+								})
+							})
+
+							ui.Box().Style(
+								s.Width(s.Fill),
+								s.Height(124),
+								s.Radius(0),
+								s.Background(s.Palette.Background),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border),
+								s.Overflow(s.Scroll),
+							).Children(func() {
+								ui.Dynamic(func() {
+									items := wb.PackSources.Get()
+									if len(items) == 0 {
+										ui.Column().Style(
+											s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+										).Children(func() {
+											ui.Icon(icons.ArchiveZip).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.TextMuted))
+											ui.Text("Drop files or folders here, or click Add Files / Add Folder above").
+												Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										return
+									}
+									ui.Column().Style(s.Width(s.Fill)).Children(func() {
+										for idx, src := range items {
+											itemCopy := src
+											rowIdx := idx
+											ui.Row().Style(
+												s.Width(s.Fill),
+												s.Height(28),
+												s.Padding(0, 10),
+												s.Gap(8),
+												s.Align(s.Center),
+												s.BorderWidth(0, 0, 1, 0),
+												s.BorderColor(s.Palette.Border),
+											).Children(func() {
+												ic := icons.File
+												if itemCopy.IsDir {
+													ic = icons.Folder
+												}
+												ui.Icon(ic).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.Accent), s.Shrink(0))
+												ui.Text(itemCopy.Name).
+													Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+												kindTag := explorer.FormatSize(itemCopy.Bytes)
+												if itemCopy.IsDir {
+													kindTag = "Folder · " + kindTag
+												}
+												ui.Text(kindTag).
+													Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+												renderSquareHeaderBtn("", icons.Close, "Remove "+itemCopy.Name, func() {
+													cur := slices.Clone(wb.PackSources.Peek())
+													if rowIdx >= 0 && rowIdx < len(cur) {
+														wb.PackSources.Set(slices.Delete(cur, rowIdx, rowIdx+1))
+													}
+												})
+											})
+										}
+									})
+								})
+							})
+
+							// 2. Format Preset Selector
+							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+								ui.Text("2. ARCHIVE FORMAT").
+									Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+
+								presets := []struct {
+									key  string
+									name string
+									desc string
+								}{
+									{"tar.zst", ".tar.zst", "Multi-Core Zstd"},
+									{"zip", ".zip", "Universal Deflate"},
+									{"zip.zst", ".zip (Zstd)", "High-Speed Method 93"},
+									{"tar.xz", ".tar.xz", "Max Ratio LZMA2"},
+									{"tar.gz", ".tar.gz", "Parallel pgzip"},
+								}
+								ui.Dynamic(func() {
+									curPreset := wb.PackPreset.Get()
+									ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+										for _, pr := range presets {
+											pCopy := pr
+											active := curPreset == pCopy.key
+											bg := s.Palette.Background
+											border := s.Palette.Border
+											fg := s.Palette.Text
+											if active {
+												bg = s.Palette.Accent.Alpha(0.16)
+												border = s.Palette.Accent
+												fg = s.Palette.Accent
+											}
+											ui.ButtonBase().
+												Label(pCopy.name).
+												OnClick(func() { wb.PackPreset.Set(pCopy.key) }).
+												Style(
+													s.Grow(1), s.Basis(0), s.Padding(6, 6), s.Gap(2), s.Radius(0),
+													s.Align(s.Start), s.Background(bg),
+													s.BorderWidth(1), s.BorderColor(border),
+													s.Hover(s.Background(s.Palette.SurfaceHover)),
+													s.Cursor(s.CursorPointer),
+												).
+												Children(func() {
+													ui.Column().Style(s.Gap(1)).Children(func() {
+														ui.Text(pCopy.name).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(fg), s.SingleLine(true))
+														ui.Text(pCopy.desc).Style(s.FontSize(9.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+													})
+												})
+										}
+									})
+								})
+							})
+
+							// 3. Compression Speed & Optional AES-256 Encryption
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Text("SPEED").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "fast", Label: "Fast"},
+										{Key: "balanced", Label: "Balanced"},
+										{Key: "ultra", Label: "Max Ratio"},
+									}, wb.PackSpeed, nil)
+								})
+
+								ui.Dynamic(func() {
+									if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
+										input.Switch(wb.PackEncryptAES, "Encrypt AES-256", nil)
+									}
+								})
+							})
+
+							ui.Dynamic(func() {
+								if strings.HasPrefix(wb.PackPreset.Get(), "zip") && wb.PackEncryptAES.Get() {
+									input.Password(wb.PackPassword, input.PasswordOptions{
+										Placeholder: "Set archive password (WinZip AE-2 AES-256)",
+										OuterStyle:  []s.Attr{s.Radius(0)},
+									})
+								}
+							})
+						})
+
+						// Modal Footer
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(10, 16),
+							s.Gap(8),
+							s.Align(s.Center),
+							s.Justify(s.End),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1, 0, 0, 0),
+							s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							renderSquareToolbarButton("Cancel", "Close dialog", nil, false, func() {
+								wb.PackModal.Set(false)
+							})
+							renderSquareToolbarButton("Save Archive...", "Choose output location and compress across all CPU cores", icons.ArchiveZip, true, func() {
+								wb.triggerSaveAndExecutePack()
+							})
+						})
+					})
+			})
+	})
+}
+
+func (wb *Workbench) renderOnDemandPasswordModal() {
+	ui.Show(wb.PasswordModal.Get, func() {
+		ui.Box().
+			OnClick(func() { wb.SubmitPasswordModal(true) }).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.RGBA(0, 0, 0, 0.58)),
+			).
+			Children(func() {
+				ui.Column().
+					OnClick(func() {}).
+					Style(
+						s.Width(420),
+						s.MaxWidth(s.Percent(92)),
+						s.Radius(0),
+						s.Background(s.Palette.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.BorderStrong),
+						s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.5)}),
+					).
+					Children(func() {
+						ui.Row().Style(
+							s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Align(s.Center),
+							s.Background(s.Palette.Background), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							ui.Icon(icons.Lock).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Warning))
+							ui.Text("Unlock Encrypted Archive").
+								Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.Grow(1))
+						})
+
+						ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(8)).Children(func() {
+							ui.Text(func() string { return wb.PasswordTarget.Get() }).
+								Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent), s.SingleLine(true))
+							ui.Text(func() string { return wb.PasswordHint.Get() }).
+								Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							input.Password(wb.PasswordInput, input.PasswordOptions{
+								Placeholder: "Enter decryption password",
+								AutoFocus:   true,
+								OuterStyle:  []s.Attr{s.Radius(0)},
+								OnSubmit: func() {
+									wb.SubmitPasswordModal(false)
+								},
+							})
+						})
+
+						ui.Row().Style(
+							s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Justify(s.End),
+							s.Background(s.Palette.Background), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							renderSquareToolbarButton("Cancel", "Cancel encrypted operation", nil, false, func() {
+								wb.SubmitPasswordModal(true)
+							})
+							renderSquareToolbarButton("Unlock", "Decrypt and continue", icons.Lock, true, func() {
+								wb.SubmitPasswordModal(false)
+							})
+						})
+					})
+			})
+	})
+}
+
+func (wb *Workbench) runWorkbenchExtract(dest string) {
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		return
+	}
 	smart := wb.ExtractSmartRoot.Peek()
 	frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
 	if !ok {
@@ -213,38 +472,33 @@ func (wb *Workbench) runWorkbenchExtract() {
 		BytesTotal: max(frame.Audit.TotalUncompressed, 1),
 		Status:     transfer.StatusRunning,
 	})
+	wb.StatusText.Set(fmt.Sprintf("Extracting %s -> %s ...", frame.Name, dest))
 
-	c := ui.Current()
 	go func() {
 		start := time.Now()
 		res, err := wb.Session.ExtractActive(context.Background(), dest, smart, targets, security.RootWriterOptions{
 			OnProgress: func(_, _ int64) {
 				snap := wb.Session.Telemetry().Snapshot()
-				if c != nil {
-					c.Post(func() {
-						wb.XferQueue.UpdateProgress(jobID, snap.BytesDone, int64(snap.MBPerSec*1024*1024))
-						wb.ThroughputMB.Set(snap.MBPerSec)
-						wb.RateHistory.Update(func(prev []float64) []float64 {
-							next := slices.Clone(prev)
-							if len(next) >= 24 {
-								next = next[1:]
-							}
-							return append(next, max(snap.MBPerSec, 0.1))
-						})
+				wb.postUI(func() {
+					wb.XferQueue.UpdateProgress(jobID, snap.BytesDone, int64(snap.MBPerSec*1024*1024))
+					wb.ThroughputMB.Set(snap.MBPerSec)
+					wb.RateHistory.Update(func(prev []float64) []float64 {
+						next := slices.Clone(prev)
+						if len(next) >= 24 {
+							next = next[1:]
+						}
+						return append(next, max(snap.MBPerSec, 0.1))
 					})
-				}
+				})
 			},
 		})
 		elapsed := time.Since(start)
-		postUI := func(fn func()) {
-			if c != nil {
-				c.Post(fn)
-			} else {
-				fn()
-			}
-		}
-		postUI(func() {
+		wb.postUI(func() {
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					wb.StatusText.Set("Extraction canceled")
+					return
+				}
 				wb.ToastMgr.Push("Extraction Failed", err.Error(), feedback.ToneDanger)
 				wb.StatusText.Set("Extract failed: " + err.Error())
 				return
@@ -255,16 +509,48 @@ func (wb *Workbench) runWorkbenchExtract() {
 				fmt.Sprintf("Saved to %s in %s", res.FinalDestDir, elapsed.Round(time.Millisecond)),
 				feedback.ToneSuccess,
 			)
-			wb.StatusText.Set(fmt.Sprintf("Extracted %s -> %s", frame.Name, res.FinalDestDir))
+			wb.StatusText.Set(fmt.Sprintf("Extracted %s -> %s (%s)", frame.Name, res.FinalDestDir, elapsed.Round(time.Millisecond)))
 		})
 	}()
 }
 
-func (wb *Workbench) runWorkbenchPack(vals map[string]string) {
-	srcPath := strings.TrimSpace(vals["source_path"])
-	outPath := strings.TrimSpace(vals["output_path"])
-	preset := vals["preset"]
-	lvl := wb.PackForm.Int("level", 5)
+func (wb *Workbench) triggerSaveAndExecutePack() {
+	sources := slices.Clone(wb.PackSources.Peek())
+	if len(sources) == 0 {
+		wb.ToastMgr.Push("No Items Selected", "Click Add Files / Add Folder or drop items into the list first", feedback.ToneWarning)
+		return
+	}
+
+	preset := wb.PackPreset.Peek()
+	encryptAES := strings.HasPrefix(preset, "zip") && wb.PackEncryptAES.Peek()
+	pwd := wb.PackPassword.Peek()
+	if encryptAES && len(pwd) < 4 {
+		wb.ToastMgr.Push("Password Too Short", "AES-256 encryption password must be at least 4 characters", feedback.ToneWarning)
+		return
+	}
+
+	ext := "." + preset
+	if preset == "zip.zst" {
+		ext = ".zip"
+	}
+	baseStem := strings.TrimSuffix(sources[0].Name, filepath.Ext(sources[0].Name))
+	if sources[0].IsDir || baseStem == "" {
+		baseStem = sources[0].Name
+	}
+	if len(sources) > 1 {
+		baseStem += "-bundle"
+	}
+	defaultOut := filepath.Join(filepath.Dir(sources[0].Path), baseStem+ext)
+
+	var lvl int
+	switch wb.PackSpeed.Peek() {
+	case "fast":
+		lvl = 2
+	case "ultra":
+		lvl = 9
+	default:
+		lvl = 5
+	}
 
 	var formatID, codecID string
 	switch preset {
@@ -280,26 +566,46 @@ func (wb *Workbench) runWorkbenchPack(vals map[string]string) {
 		formatID, codecID = "tar", "zstd"
 	}
 
-	encMode := vfs.EncryptNone
-	var pwdBytes []byte
-	if strings.HasPrefix(preset, "zip") && vals["encrypt_aes"] == "true" {
-		encMode = vfs.EncryptAES256
-		pwdBytes = []byte(vals["password"])
+	inputs := make([]string, len(sources))
+	for i, s := range sources {
+		inputs[i] = s.Path
 	}
 
-	jobID := wb.XferQueue.Enqueue(transfer.Job{
-		Title:     "Pack " + filepath.Base(outPath),
-		Subtitle:  fmt.Sprintf("%s (%s, level %d)", preset, srcPath, lvl),
-		Direction: transfer.DirUpload,
-		Status:    transfer.StatusRunning,
-	})
+	if wb.PickSaveArchive == nil {
+		return
+	}
 
-	c := ui.Current()
 	go func() {
-		res, err := engine.ExecutePack(context.Background(), engine.PackJob{
+		outPath, err := wb.PickSaveArchive(defaultOut)
+		if err != nil || strings.TrimSpace(outPath) == "" {
+			return
+		}
+		wb.LastDir = filepath.Dir(outPath)
+
+		var jobID string
+		wb.postUI(func() {
+			wb.PackPassword.Set("")
+			wb.PackModal.Set(false)
+			jobID = wb.XferQueue.Enqueue(transfer.Job{
+				Title:     "Pack " + filepath.Base(outPath),
+				Subtitle:  fmt.Sprintf("%d source(s) · %s/%s", len(inputs), formatID, codecID),
+				Direction: transfer.DirUpload,
+				Status:    transfer.StatusRunning,
+			})
+			wb.StatusText.Set("Packing " + filepath.Base(outPath) + " across all CPU cores...")
+		})
+
+		encMode := vfs.EncryptNone
+		var pwdBytes []byte
+		if encryptAES {
+			encMode = vfs.EncryptAES256
+			pwdBytes = []byte(pwd)
+		}
+
+		res, pErr := engine.ExecutePack(context.Background(), engine.PackJob{
 			OutputPath: outPath,
 			FormatID:   formatID,
-			Inputs:     []string{srcPath},
+			Inputs:     inputs,
 			WriteOpts: vfs.WriteOptions{
 				CodecID:    codecID,
 				Level:      lvl,
@@ -308,22 +614,17 @@ func (wb *Workbench) runWorkbenchPack(vals map[string]string) {
 			},
 			Telemetry: wb.Session.Telemetry(),
 		})
-		postUI := func(fn func()) {
-			if c != nil {
-				c.Post(fn)
-			} else {
-				fn()
-			}
-		}
-		postUI(func() {
-			if err != nil {
-				wb.ToastMgr.Push("Packing Failed", err.Error(), feedback.ToneDanger)
+
+		wb.postUI(func() {
+			if pErr != nil {
+				wb.ToastMgr.Push("Packing Failed", pErr.Error(), feedback.ToneDanger)
+				wb.StatusText.Set("Pack failed: " + pErr.Error())
 				return
 			}
 			wb.XferQueue.UpdateProgress(jobID, max(res.RawBytes, 1), 0)
 			wb.ToastMgr.Push(
 				"Archive Created",
-				fmt.Sprintf("Packed %d entries -> %s", res.EntriesCount, outPath),
+				fmt.Sprintf("Packed %d entries -> %s", res.EntriesCount, filepath.Base(outPath)),
 				feedback.ToneSuccess,
 			)
 			wb.StatusText.Set(fmt.Sprintf("Created %s (%d entries)", outPath, res.EntriesCount))
@@ -341,7 +642,7 @@ const (
 	HUDError    HUDPhase = "error"
 )
 
-// HUDCapsuleState holds isolated reactive signals for the frameless right-click Quick-Extract HUD.
+// HUDCapsuleState holds isolated reactive signals for the frameless square-cornered Quick-Extract HUD.
 type HUDCapsuleState struct {
 	ThemeMgr     *theme.Manager
 	ZoomCtrl     *zoom.Controller
@@ -363,7 +664,7 @@ type HUDCapsuleState struct {
 func NewHUDCapsuleState(archivePath, destDir string) *HUDCapsuleState {
 	base := filepath.Base(archivePath)
 	if base == "" || base == "." {
-		base = "void-release-bundle.zip"
+		base = "packvector-release-bundle.zip"
 	}
 	return &HUDCapsuleState{
 		ThemeMgr:     nothing.NewThemeManager("Catppuccin Mocha"),
@@ -381,7 +682,7 @@ func NewHUDCapsuleState(archivePath, destDir string) *HUDCapsuleState {
 	}
 }
 
-// RenderView renders the frameless floating Quick-Extract HUD capsule.
+// RenderView renders the frameless square-cornered Quick-Extract HUD capsule.
 func (h *HUDCapsuleState) RenderView() {
 	nothing.BindThemeAndZoom(h.ThemeMgr, h.ZoomCtrl)
 
@@ -390,6 +691,7 @@ func (h *HUDCapsuleState) RenderView() {
 		Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
+			s.Radius(0),
 			s.Padding(12, 14),
 			s.Gap(8),
 			s.Background(s.Palette.Surface),
@@ -406,7 +708,7 @@ func (h *HUDCapsuleState) RenderView() {
 					ui.Dynamic(func() {
 						badge.Pill(h.TargetBadge.Get(), badge.ToneAccent)
 					})
-					button.GhostIcon(icons.Close, "Cancel Extraction (Esc)", false, func() {
+					renderSquareHeaderBtn("", icons.Close, "Cancel Extraction (Esc)", func() {
 						if h.OnCancel != nil {
 							h.OnCancel()
 						}
@@ -451,6 +753,7 @@ func (h *HUDCapsuleState) RenderView() {
 							input.Password(h.PasswordBuf, input.PasswordOptions{
 								Placeholder: "Encrypted archive - enter password",
 								AutoFocus:   true,
+								OuterStyle:  []s.Attr{s.Radius(0)},
 								OnSubmit: func() {
 									if h.OnSubmitPwd != nil {
 										h.OnSubmitPwd(h.PasswordBuf.Peek())
@@ -458,7 +761,7 @@ func (h *HUDCapsuleState) RenderView() {
 								},
 							})
 						})
-						button.PrimarySM("Unlock", func() {
+						renderSquareToolbarButton("Unlock", "Submit decryption password", nil, true, func() {
 							if h.OnSubmitPwd != nil {
 								h.OnSubmitPwd(h.PasswordBuf.Peek())
 							}
@@ -472,8 +775,13 @@ func (h *HUDCapsuleState) RenderView() {
 		})
 }
 
-// CaptureVerificationScreenshots renders Retina PNG snapshots of all three Workbench views,
-// drilled nested tar.zst inspection, Create Archive modal, and Quick-Extract HUD capsule.
+// CaptureVerificationScreenshots renders Retina PNG snapshots verifying:
+// 01: Clean zero-sample Welcome Drop Canvas on default startup
+// 02: Browser with collapsed lazy tree + floating square-cornered Hex/Markdown Inspector
+// 03: Structure space & largest-files analytics (without topology graph)
+// 04: YAML Malware & Security Audit (PackVector / Sigma / Nuclei compatible)
+// 05: Zero-path-input visual Pack sheet
+// 06: Square-cornered Quick-Extract HUD
 func CaptureVerificationScreenshots(outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
@@ -499,54 +807,68 @@ func CaptureVerificationScreenshots(outDir string) error {
 		return f.Close()
 	}
 
-	wb1 := NewWorkbench("", ViewBrowser)
-	defer wb1.Session.Close()
-	if err := savePNG("01-browser-markdown.png", wb1.RenderRootView, w, h); err != nil {
+	// 01: Default clean startup (no sample archive mounted)
+	wb0 := NewWorkbench("", ViewBrowser)
+	defer wb0.Session.Close()
+	if err := savePNG("01-clean-welcome-dropzone.png", wb0.RenderRootView, w, h); err != nil {
 		return err
 	}
 
+	// 02: Browser with collapsed tree + floating Preview Inspector
 	wb2 := NewWorkbench("", ViewBrowser)
 	defer wb2.Session.Close()
+	_ = wb2.MountSampleArchive()
+	wb2.PreviewPreferFloat.Set(true)
 	if frame, _, _, ok := wb2.Session.ActiveLayerSnapshot(); ok {
 		for _, e := range frame.Entries {
 			if strings.HasSuffix(e.Path, "rootfs.tar.zst") {
 				_ = wb2.Session.DrillIntoNested(context.Background(), e.ID, nil)
 				wb2.afterLayerChanged()
-				wb2.SelectEntryByPath("bin/void-agent")
+				wb2.FloatPanel(PanePreview)
+				wb2.SelectEntryByPath("bin/packvector-agent")
 				break
 			}
 		}
 	}
-	if err := savePNG("02-nested-drill-hexview.png", wb2.RenderRootView, w, h); err != nil {
+	if err := savePNG("02-composable-floating-inspector.png", wb2.RenderRootView, w, h); err != nil {
 		return err
 	}
 
+	// 03: Structure space & largest-files analytics (no topology DAG)
 	wb3 := NewWorkbench("", ViewStructure)
 	defer wb3.Session.Close()
-	if err := savePNG("03-structure-topology.png", wb3.RenderRootView, w, h); err != nil {
+	_ = wb3.MountSampleArchive()
+	if err := savePNG("03-structure-space-analytics.png", wb3.RenderRootView, w, h); err != nil {
 		return err
 	}
 
+	// 04: YAML Malware & Security Audit
 	wb4 := NewWorkbench("", ViewAudit)
 	defer wb4.Session.Close()
-	if frame, _, _, ok := wb4.Session.ActiveLayerSnapshot(); ok {
-		if rows, err := security.AuditHashes(context.Background(), frame.Reader, nil, 20); err == nil {
-			wb4.HashRows.Set(rows)
-		}
+	_ = wb4.MountSampleArchive()
+	wb4.ShowRuleCatalog.Set(true)
+	if res, err := wb4.Session.RunDeepSecurityAudit(context.Background(), 20, nil); err == nil {
+		wb4.HashRows.Set(res.Rows)
 	}
-	if err := savePNG("04-security-charset-audit.png", wb4.RenderRootView, w, h); err != nil {
+	if err := savePNG("04-yaml-malware-security-audit.png", wb4.RenderRootView, w, h); err != nil {
 		return err
 	}
 
+	// 05: Zero-path-input visual Pack sheet
 	wb5 := NewWorkbench("", ViewBrowser)
 	defer wb5.Session.Close()
-	wb5.PackForm.Set("preset", "zip.zst")
-	wb5.PackForm.Set("encrypt_aes", "true")
+	wb5.PackSources.Set([]PackSourceItem{
+		{Path: "/workspace/cmd", Name: "cmd", IsDir: true, Bytes: 18432},
+		{Path: "/workspace/README.md", Name: "README.md", IsDir: false, Bytes: 3620},
+	})
+	wb5.PackPreset.Set("zip.zst")
+	wb5.PackEncryptAES.Set(true)
 	wb5.PackModal.Set(true)
-	if err := savePNG("05-pack-aes256-modal.png", wb5.RenderRootView, w, h); err != nil {
+	if err := savePNG("05-zero-path-pack-dialog.png", wb5.RenderRootView, w, h); err != nil {
 		return err
 	}
 
+	// 06: Square-cornered Quick-Extract HUD
 	hud := NewHUDCapsuleState("linux-6.12.8.tar.zst", ".")
 	if err := savePNG("06-quick-extract-hud.png", hud.RenderView, 440, 132); err != nil {
 		return err

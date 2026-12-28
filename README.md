@@ -1,19 +1,19 @@
-# Void
+# PackVector
 
-**Void** is a pure-Go (`CGO_ENABLED=0`), zero-wrapper cross-platform GPU desktop and CLI archive manager built on [`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.4.1`) and [`github.com/egoist/mygo`](https://github.com/egoist/mygo).
+**PackVector** is a pure-Go (`CGO_ENABLED=0`), zero-wrapper cross-platform GPU desktop and CLI archive manager built on [`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.4.1`) and [`github.com/egoist/mygo`](https://github.com/egoist/mygo).
 
-Unlike traditional Linux graphical archivers that shell out to fragile external CLI binaries (`7z`, `unrar`, `tar`, `unzip`) or pull in heavy desktop toolkit dependencies (Qt6 / GTK4 / WebView), Void compiles into a **single standalone executable** across Linux, macOS, and Windows with in-process streaming codecs and kernel-confined extraction.
+Unlike traditional Linux graphical archivers that shell out to fragile external CLI binaries (`7z`, `unrar`, `tar`, `unzip`) or pull in heavy desktop toolkit dependencies (Qt6 / GTK4 / WebView), PackVector compiles into a **single standalone executable** across Linux, macOS, and Windows with in-process streaming codecs and kernel-confined extraction.
 
 ## Core Design Principles
 
-1. **Inspect-First Virtual Filesystem (`Archive-as-VFS`)**: Browse 100k+ entries instantaneously, preview source code (`nothing/code`), CommonMark + GFM documents (`nothing/markdown`), JSON trees (`nothing/inspector`), or 16-byte/row binary headers (`nothing/hexview`), and double-click nested archives (e.g., `bundle.zip -> rootfs.tar.zst -> bin/void-agent`) directly in memory with **zero temporary `/tmp` files**.
-2. **Deterministic Pre-Flight Security & `os.OpenRoot` Sandbox**: Every archive undergoes zero-I/O static threat scanning (ZipSlip `../` traversal, escaping symbolic/hard links, privileged `setuid`/`setgid` bits, and high expansion ratios) before extraction. Disk writes are strictly confined inside Go's `os.OpenRoot` handle with a real-time decompression bomb circuit breaker (`bombGuardReader`), deferred link materialization, bottom-up reverse-topological directory `mtime`/permission restoration, and **SmartRoot** anti-scatter folder protection.
-3. **Topology-Aware Multi-Core Throughput**:
-   - **RandomAccess (`ZIP`, `AR`)**: Offset-sorted dual-bucket (`>= 4 MiB` dedicated large streams + `64`-entry small-file batches) parallel worker pool.
-   - **SolidStream (`7z`)**: Grouped by `StreamID` so each solid dictionary block decompresses in a single monotonic pass while independent solid blocks execute concurrently across CPU cores.
+1. **O(1) Pre-Indexed & Virtualized `Archive-as-VFS`**: Mounts 100k+ entry archives without random local-header disk seeks; directory trees stay **collapsed by default** and render via virtualized `ui.List` rows (`O(visible)`), with on-demand collapsible or floating code/Markdown/JSON/HexView inspection and zero temporary `/tmp` files.
+2. **YAML Malware Engine & `os.OpenRoot` Sandbox**: Ships with a multi-threaded YAML threat detection engine natively compatible with **PackVector YAML**, **Sigma**, and **Nuclei `file:`** malware rules (detecting double-extension masquerading, PE/ELF headers disguised inside documents, webshells, encoded PowerShell cradles, reverse shells, and persistence targets) alongside ZipSlip/symlink/bomb pre-flight gates and `os.OpenRoot` kernel-confined extraction.
+3. **Composable Square-Cornered Workbench & Zero-Path-Input UX**: Strictly square-cornered (`CornerRadius: 0`) frameless desktop geometry where every panel (`Directory Tree`, `Archive Files`, `Inspector Preview`, `Space Analytics`, `YAML Security Audit`, `Transfers`) can be freely docked, split, swapped, collapsed, floated, or popped out to independent OS windows. All file/folder workflows use native OS file choosers, whole-window drag-and-drop, and on-demand password prompts — zero manual path typing.
+4. **Topology-Aware Multi-Core Throughput**:
+   - **RandomAccess (`ZIP`, `AR`)**: Pooled `zstd` codecs, multi-core `WriteBatch` (`CreateRaw`) parallel ZIP packing, and offset-sorted parallel extraction/hashing workers.
+   - **SolidStream (`7z`)**: Grouped by `StreamID` so independent solid dictionary blocks execute concurrently across CPU cores.
    - **Sequential (`TAR.*`, `CPIO.*`, `RAR4/RAR5`)**: Single-pass demuxing backed by multi-frame parallel `zstd` and `pgzip` stream codecs.
-4. **Zero-Fork Native WinZip AE-1 / AE-2 (`AES-256`)**: Built directly over `klauspost/compress/zip` (`OpenRaw` / `CreateRaw`) and Go's standard `crypto/*` primitives (`PBKDF2-HMAC-SHA1`, little-endian `AES-256-CTR`, constant-time `HMAC-SHA1-80`), retaining full upstream Zip64 and security updates without stale `archive/zip` forks.
-5. **Zero-I/O Legacy Filename Charset Healer**: Preserves raw header bytes (`RawName`) to auto-detect and live-preview `GB18030`, `Shift-JIS`, `Big5`, `EUC-KR`, `CP437`, and `UTF-8` transcoding side-by-side (`nothing/inspector.DiffViewer`) in `< 2 ms` without re-reading disk.
+5. **Zero-Fork Native WinZip AE-1 / AE-2 (`AES-256`) & Legacy Charset Healer**: Native `PBKDF2-HMAC-SHA1` + `AES-256-CTR` + `HMAC-SHA1-80` ZIP encryption and zero-I/O `GB18030` / `Shift-JIS` / `Big5` / `EUC-KR` / `CP437` filename transcoding.
 
 ## Supported Formats
 
@@ -28,22 +28,22 @@ Unlike traditional Linux graphical archivers that shell out to fragile external 
 ## Building & Running (`CGO_ENABLED=0`)
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o void ./cmd/void
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
 
 # Launch interactive GPU Workbench (mounts built-in sample archive when no path is given)
-./void
-./void release.tar.zst
+./packvector
+./packvector release.tar.zst
 
 # Launch frameless Quick-Extract HUD floating capsule (ideal for file-manager context menus)
-./void --hud release.tar.zst
+./packvector --hud release.tar.zst
 
 # Headless CLI mode (skips GPU initialization completely)
-./void ls release.tar.zst
-./void audit suspicious.zip
-./void hash release.tar.zst
-./void extract -o ./out -p "secret" encrypted.zip
-./void pack -o backup.tar.zst ./project
-./void desktop-entry /usr/local/bin/void > ~/.local/share/applications/void.desktop
+./packvector ls release.tar.zst
+./packvector audit suspicious.zip
+./packvector hash release.tar.zst
+./packvector extract -o ./out -p "secret" encrypted.zip
+./packvector pack -o backup.tar.zst ./project
+./packvector desktop-entry /usr/local/bin/packvector > ~/.local/share/applications/packvector.desktop
 ```
 
 ## License

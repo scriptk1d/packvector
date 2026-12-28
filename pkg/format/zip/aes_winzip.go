@@ -24,7 +24,7 @@ import (
 	"github.com/klauspost/compress/flate"
 	kpzip "github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 const (

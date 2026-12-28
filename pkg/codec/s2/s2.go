@@ -9,7 +9,7 @@ import (
 	"runtime"
 
 	kps2 "github.com/klauspost/compress/s2"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 // Snappy/S2 stream identifier chunk magic: 0xff 0x06 0x00 0x00 "sNaPpY" or "S2sTwO".

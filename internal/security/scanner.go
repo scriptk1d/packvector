@@ -4,6 +4,7 @@
 package security
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,8 +12,12 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // RiskLevel summarizes the pre-flight security posture of an archive.
@@ -24,16 +29,28 @@ const (
 	RiskBlocked RiskLevel = "HIGH_RISK"
 )
 
-// ThreatIssue describes one static pre-flight finding on an archive entry.
+func maxRisk(a, b RiskLevel) RiskLevel {
+	if a == RiskBlocked || b == RiskBlocked {
+		return RiskBlocked
+	}
+	if a == RiskWarning || b == RiskWarning {
+		return RiskWarning
+	}
+	return RiskClean
+}
+
+// ThreatIssue describes one static metadata or streaming YAML malware finding on an archive entry.
 type ThreatIssue struct {
 	EntryID  vfs.EntryID
 	Path     string
+	RuleID   string
+	Category string
 	Kind     string
 	Severity RiskLevel
 	Detail   string
 }
 
-// AuditReport aggregates pre-flight security findings across all entries in an archive.
+// AuditReport aggregates pre-flight security and YAML malware findings across all entries in an archive.
 type AuditReport struct {
 	Level             RiskLevel
 	TotalEntries      int
@@ -44,14 +61,74 @@ type AuditReport struct {
 	LinkEscapeCount   int
 	BombSuspectCount  int
 	SetuidModeCount   int
+	RuleHitCount      int
 	Issues            []ThreatIssue
 }
 
-// ScanEntries performs zero-I/O static threat inspection across indexed archive metadata.
+// ScanEntries performs zero-I/O static threat and YAML metadata rule inspection across indexed archive metadata.
 func ScanEntries(entries []vfs.Entry, maxRatio float64) AuditReport {
+	return ScanEntriesWithEngine(entries, maxRatio, DefaultRuleEngine())
+}
+
+// ScanEntriesWithEngine performs multi-core parallel static threat and YAML metadata inspection.
+func ScanEntriesWithEngine(entries []vfs.Entry, maxRatio float64, eng *RuleEngine) AuditReport {
 	if maxRatio <= 0 {
 		maxRatio = 200.0
 	}
+	var rules []CompiledRule
+	if eng != nil {
+		rules = eng.RulesSnapshot()
+	}
+
+	n := len(entries)
+	workers := max(runtime.GOMAXPROCS(0), 1)
+	if n < 1024 || workers <= 1 {
+		return scanEntryChunk(entries, maxRatio, rules)
+	}
+
+	chunkSize := (n + workers - 1) / workers
+	partials := make([]AuditReport, workers)
+	var wg sync.WaitGroup
+	actualWorkers := 0
+	for w := 0; w < workers; w++ {
+		lo := w * chunkSize
+		if lo >= n {
+			break
+		}
+		hi := min(lo+chunkSize, n)
+		idx := actualWorkers
+		actualWorkers++
+		wg.Add(1)
+		go func(slot int, sub []vfs.Entry) {
+			defer wg.Done()
+			partials[slot] = scanEntryChunk(sub, maxRatio, rules)
+		}(idx, entries[lo:hi])
+	}
+	wg.Wait()
+
+	merged := AuditReport{
+		Level:        RiskClean,
+		TotalEntries: n,
+	}
+	for i := 0; i < actualWorkers; i++ {
+		p := &partials[i]
+		merged.Level = maxRisk(merged.Level, p.Level)
+		merged.TotalUncompressed += p.TotalUncompressed
+		merged.TotalCompressed += p.TotalCompressed
+		if p.MaxRatio > merged.MaxRatio {
+			merged.MaxRatio = p.MaxRatio
+		}
+		merged.TraversalCount += p.TraversalCount
+		merged.LinkEscapeCount += p.LinkEscapeCount
+		merged.BombSuspectCount += p.BombSuspectCount
+		merged.SetuidModeCount += p.SetuidModeCount
+		merged.RuleHitCount += p.RuleHitCount
+		merged.Issues = append(merged.Issues, p.Issues...)
+	}
+	return merged
+}
+
+func scanEntryChunk(entries []vfs.Entry, maxRatio float64, rules []CompiledRule) AuditReport {
 	rep := AuditReport{
 		Level:        RiskClean,
 		TotalEntries: len(entries),
@@ -78,6 +155,8 @@ func ScanEntries(entries []vfs.Entry, maxRatio float64) AuditReport {
 			rep.Issues = append(rep.Issues, ThreatIssue{
 				EntryID:  e.ID,
 				Path:     rawStr,
+				RuleID:   "PV-CORE-ZIPSLIP",
+				Category: "archive-safety",
 				Kind:     "ZipSlip / Path Traversal",
 				Severity: RiskBlocked,
 				Detail:   err.Error(),
@@ -96,6 +175,8 @@ func ScanEntries(entries []vfs.Entry, maxRatio float64) AuditReport {
 				rep.Issues = append(rep.Issues, ThreatIssue{
 					EntryID:  e.ID,
 					Path:     e.Path,
+					RuleID:   "PV-CORE-LINKESC",
+					Category: "archive-safety",
 					Kind:     "Link Escape",
 					Severity: RiskBlocked,
 					Detail:   fmt.Sprintf("target %q escapes root", e.LinkTarget),
@@ -105,12 +186,12 @@ func ScanEntries(entries []vfs.Entry, maxRatio float64) AuditReport {
 
 		if e.Mode&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
 			rep.SetuidModeCount++
-			if rep.Level == RiskClean {
-				rep.Level = RiskWarning
-			}
+			rep.Level = maxRisk(rep.Level, RiskWarning)
 			rep.Issues = append(rep.Issues, ThreatIssue{
 				EntryID:  e.ID,
 				Path:     e.Path,
+				RuleID:   "PV-CORE-SETUID",
+				Category: "archive-safety",
 				Kind:     "Privileged Mode Bits",
 				Severity: RiskWarning,
 				Detail:   "setuid/setgid bits will be stripped on extraction",
@@ -125,35 +206,68 @@ func ScanEntries(entries []vfs.Entry, maxRatio float64) AuditReport {
 			if ratio > maxRatio {
 				e.Flags |= vfs.EntryFlagThreatFlagged
 				rep.BombSuspectCount++
-				if rep.Level != RiskBlocked {
-					rep.Level = RiskWarning
-				}
+				rep.Level = maxRisk(rep.Level, RiskWarning)
 				rep.Issues = append(rep.Issues, ThreatIssue{
 					EntryID:  e.ID,
 					Path:     e.Path,
+					RuleID:   "PV-CORE-BOMB",
+					Category: "archive-safety",
 					Kind:     "High Expansion Ratio",
 					Severity: RiskWarning,
 					Detail:   fmt.Sprintf("declared ratio %.1fx exceeds %.0fx threshold", ratio, maxRatio),
 				})
 			}
 		}
+
+		if len(rules) > 0 {
+			ruleHits := matchMetadataRulesSlice(rules, e)
+			for _, iss := range ruleHits {
+				e.Flags |= vfs.EntryFlagThreatFlagged
+				rep.RuleHitCount++
+				rep.Level = maxRisk(rep.Level, iss.Severity)
+				rep.Issues = append(rep.Issues, iss)
+			}
+		}
 	}
 	return rep
 }
 
-// HashAuditRow holds computed stream checksums for an audited archive member.
+// HashAuditRow holds computed stream checksums, entropy, and matched YAML rule IDs for an audited entry.
 type HashAuditRow struct {
-	EntryID   vfs.EntryID
-	Path      string
-	Bytes     int64
-	HeaderCRC string
-	ActualCRC string
-	SHA256    string
-	Status    string
+	EntryID     vfs.EntryID
+	Path        string
+	Bytes       int64
+	HeaderCRC   string
+	ActualCRC   string
+	SHA256      string
+	Entropy     float64
+	MatchedRule string
+	Status      string
 }
 
-// AuditHashes streams target entries in memory (zero disk writes) to verify CRC-32 and compute SHA-256 digests.
+// StreamAuditResult bundles single-pass CRC32/SHA256 digests and deep YAML payload malware hits.
+type StreamAuditResult struct {
+	Rows   []HashAuditRow
+	Issues []ThreatIssue
+}
+
+// AuditHashes streams target entries in memory (zero disk writes) across multi-core workers
+// to verify CRC-32 and compute SHA-256 digests.
 func AuditHashes(ctx context.Context, r vfs.ArchiveReader, targets []vfs.EntryID, maxEntries int) ([]HashAuditRow, error) {
+	res, err := AuditStreamWithRules(ctx, r, DefaultRuleEngine(), targets, maxEntries, nil)
+	return res.Rows, err
+}
+
+// AuditStreamWithRules performs a single-pass multi-core in-memory audit computing CRC-32, SHA-256,
+// Shannon entropy, and matching all enabled YAML payload malware rules without writing to disk.
+func AuditStreamWithRules(
+	ctx context.Context,
+	r vfs.ArchiveReader,
+	eng *RuleEngine,
+	targets []vfs.EntryID,
+	maxEntries int,
+	onProgress func(done, total int),
+) (StreamAuditResult, error) {
 	entries := r.Entries()
 	if len(targets) == 0 {
 		for i := range entries {
@@ -166,35 +280,251 @@ func AuditHashes(ctx context.Context, r vfs.ArchiveReader, targets []vfs.EntryID
 		}
 	}
 	if len(targets) == 0 {
-		return nil, nil
+		return StreamAuditResult{}, nil
 	}
 
-	sink := &hashAuditSink{}
-	if err := r.ExtractBatch(ctx, targets, sink); err != nil {
-		return sink.rows, err
+	var rules []CompiledRule
+	var maxRuleBytes int64
+	if eng != nil {
+		rules = eng.RulesSnapshot()
+		for i := range rules {
+			if rules[i].Enabled && rules[i].NeedsPayload() {
+				capB := rules[i].MaxScanBytes
+				if capB <= 0 {
+					capB = defaultMaxContentScanBytes
+				}
+				if capB > maxRuleBytes {
+					maxRuleBytes = capB
+				}
+			}
+		}
 	}
-	return sink.rows, nil
+
+	sink := &parallelAuditSink{
+		rules:        rules,
+		maxSampleCap: maxRuleBytes,
+		totalTargets: len(targets),
+		onProgress:   onProgress,
+	}
+
+	workers := max(runtime.GOMAXPROCS(0), 1)
+	var runErr error
+
+	switch r.Caps().Topology {
+	case vfs.TopologyRandomAccess:
+		runErr = auditRandomAccessParallel(ctx, r, entries, targets, sink, workers)
+	case vfs.TopologySolidStream:
+		runErr = auditSolidParallel(ctx, r, entries, targets, sink, workers)
+	default:
+		runErr = r.ExtractBatch(ctx, targets, sink)
+	}
+
+	slices.SortFunc(sink.rows, func(a, b HashAuditRow) int {
+		return cmp.Compare(a.EntryID, b.EntryID)
+	})
+	slices.SortFunc(sink.issues, func(a, b ThreatIssue) int {
+		return cmp.Compare(a.EntryID, b.EntryID)
+	})
+
+	return StreamAuditResult{
+		Rows:   sink.rows,
+		Issues: sink.issues,
+	}, runErr
 }
 
-type hashAuditSink struct {
-	rows []HashAuditRow
+func auditRandomAccessParallel(
+	ctx context.Context,
+	r vfs.ArchiveReader,
+	all []vfs.Entry,
+	targets []vfs.EntryID,
+	sink *parallelAuditSink,
+	workers int,
+) error {
+	ordered := make([]*vfs.Entry, 0, len(targets))
+	for _, id := range targets {
+		if int(id) < len(all) && all[id].Mode.IsRegular() {
+			ordered = append(ordered, &all[id])
+		}
+	}
+	if len(ordered) == 0 {
+		return nil
+	}
+	slices.SortFunc(ordered, func(a, b *vfs.Entry) int {
+		if a.PhysicalOffset != b.PhysicalOffset {
+			return cmp.Compare(a.PhysicalOffset, b.PhysicalOffset)
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	ch := make(chan *vfs.Entry, min(len(ordered), workers*4))
+	for _, e := range ordered {
+		ch <- e
+	}
+	close(ch)
+
+	workerCount := min(workers, len(ordered))
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer wg.Done()
+			for e := range ch {
+				if runCtx.Err() != nil {
+					return
+				}
+				rc, err := r.OpenEntry(runCtx, e.ID)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel(err)
+					})
+					return
+				}
+				cErr := sink.ConsumeEntry(runCtx, e, rc)
+				_ = rc.Close()
+				if cErr != nil {
+					errOnce.Do(func() {
+						firstErr = cErr
+						cancel(cErr)
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
-func (s *hashAuditSink) ThreadSafe() bool { return false }
+func auditSolidParallel(
+	ctx context.Context,
+	r vfs.ArchiveReader,
+	all []vfs.Entry,
+	targets []vfs.EntryID,
+	sink *parallelAuditSink,
+	workers int,
+) error {
+	groups := make(map[int32][]vfs.EntryID)
+	for _, id := range targets {
+		if int(id) < len(all) {
+			sid := all[id].StreamID
+			groups[sid] = append(groups[sid], id)
+		}
+	}
+	if len(groups) <= 1 {
+		return r.ExtractBatch(ctx, targets, sink)
+	}
 
-func (s *hashAuditSink) ConsumeEntry(_ context.Context, entry *vfs.Entry, r io.Reader) error {
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	ch := make(chan []vfs.EntryID, len(groups))
+	for _, g := range groups {
+		slices.Sort(g)
+		ch <- g
+	}
+	close(ch)
+
+	workerCount := min(workers, len(groups))
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer wg.Done()
+			for ids := range ch {
+				if runCtx.Err() != nil {
+					return
+				}
+				if err := r.ExtractBatch(runCtx, ids, sink); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel(err)
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+type parallelAuditSink struct {
+	rules        []CompiledRule
+	maxSampleCap int64
+	totalTargets int
+	doneCount    atomic.Int64
+	onProgress   func(done, total int)
+
+	mu     sync.Mutex
+	rows   []HashAuditRow
+	issues []ThreatIssue
+}
+
+func (s *parallelAuditSink) ThreadSafe() bool { return true }
+
+func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
 	if r == nil || !entry.Mode.IsRegular() {
 		return nil
 	}
-	crcH := crc32.NewIEEE()
-	shaH := sha256.New()
-	buf := vfs.GetSmallBuf()
-	defer vfs.PutSmallBuf(buf)
-
-	n, err := io.CopyBuffer(io.MultiWriter(crcH, shaH), r, buf)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	crcH := crc32.NewIEEE()
+	shaH := sha256.New()
+
+	useLarge := entry.UncompressedSize >= 256<<10 || entry.UncompressedSize < 0
+	var buf []byte
+	if useLarge {
+		buf = vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(buf)
+	} else {
+		buf = vfs.GetSmallBuf()
+		defer vfs.PutSmallBuf(buf)
+	}
+
+	var sample []byte
+	sampleCap := s.maxSampleCap
+	if sampleCap <= 0 {
+		sampleCap = 64 << 10 // Capture 64 KiB for entropy metric even if no payload rules active
+	}
+	if entry.UncompressedSize > 0 && entry.UncompressedSize < sampleCap {
+		sample = make([]byte, 0, entry.UncompressedSize)
+	}
+
+	var totalRead int64
+	for {
+		n, rErr := r.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			_, _ = crcH.Write(chunk)
+			_, _ = shaH.Write(chunk)
+			totalRead += int64(n)
+			if int64(len(sample)) < sampleCap {
+				rem := int(min(sampleCap-int64(len(sample)), int64(n)))
+				sample = append(sample, chunk[:rem]...)
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return rErr
+		}
+	}
+
 	actualCRC := crcH.Sum32()
 	status := "OK"
 	hdrCRC := "-"
@@ -204,14 +534,42 @@ func (s *hashAuditSink) ConsumeEntry(_ context.Context, entry *vfs.Entry, r io.R
 			status = "CRC_MISMATCH"
 		}
 	}
-	s.rows = append(s.rows, HashAuditRow{
-		EntryID:   entry.ID,
-		Path:      entry.Path,
-		Bytes:     n,
-		HeaderCRC: hdrCRC,
-		ActualCRC: fmt.Sprintf("%08X", actualCRC),
-		SHA256:    hex.EncodeToString(shaH.Sum(nil)),
-		Status:    status,
-	})
+
+	ent := ShannonEntropy(sample)
+	hits := matchPayloadRulesSlice(s.rules, entry, sample, ent)
+	matchedLabel := "-"
+	if len(hits) > 0 {
+		matchedLabel = hits[0].RuleID
+		if len(hits) > 1 {
+			matchedLabel = fmt.Sprintf("%s (+%d)", hits[0].RuleID, len(hits)-1)
+		}
+		if status == "OK" {
+			status = "RULE_HIT"
+		}
+	}
+
+	row := HashAuditRow{
+		EntryID:     entry.ID,
+		Path:        entry.Path,
+		Bytes:       totalRead,
+		HeaderCRC:   hdrCRC,
+		ActualCRC:   fmt.Sprintf("%08X", actualCRC),
+		SHA256:      hex.EncodeToString(shaH.Sum(nil)),
+		Entropy:     ent,
+		MatchedRule: matchedLabel,
+		Status:      status,
+	}
+
+	s.mu.Lock()
+	s.rows = append(s.rows, row)
+	if len(hits) > 0 {
+		s.issues = append(s.issues, hits...)
+	}
+	s.mu.Unlock()
+
+	done := int(s.doneCount.Add(1))
+	if s.onProgress != nil {
+		s.onProgress(done, s.totalTargets)
+	}
 	return nil
 }

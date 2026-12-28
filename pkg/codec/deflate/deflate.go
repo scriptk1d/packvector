@@ -7,7 +7,7 @@ import (
 	"io"
 
 	"github.com/klauspost/compress/flate"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 func init() {

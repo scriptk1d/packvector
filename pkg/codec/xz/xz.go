@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"io"
 
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 	uxz "github.com/ulikunitz/xz"
 	"github.com/ulikunitz/xz/lzma"
 )

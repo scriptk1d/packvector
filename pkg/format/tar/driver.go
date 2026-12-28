@@ -13,8 +13,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/scriptk1d/void/pkg/codec"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 func init() {

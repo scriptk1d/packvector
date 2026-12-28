@@ -1,0 +1,116 @@
+# Built-in YAML Malware & Archive Threat Detection Rules for PackVector
+# Compatible with PackVector Native YAML, Sigma YAML, and Nuclei File YAML rules.
+
+rules:
+  - id: PV-MAL-001
+    name: Double-Extension Executable Masquerade
+    category: masquerade
+    severity: high
+    description: Detects executable or script payloads disguised with benign document or media extensions (e.g. invoice.pdf.exe).
+    tags: [attack.t1036.007, masquerading, dropper]
+    path_regex: '(?i)\.(pdf|doc|docx|xls|xlsx|ppt|pptx|RTF|txt|jpg|jpeg|png|gif|mp4|zip)\.(exe|scr|pif|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|cpl|msi)$'
+
+  - id: PV-MAL-002
+    name: Binary Executable Disguised as Document or Image
+    category: masquerade
+    severity: high
+    description: Detects Windows PE (MZ) or Linux ELF binary headers hidden inside non-executable document, text, or image files.
+    tags: [attack.t1036, header-mismatch, pe, elf]
+    target_extensions: [".txt", ".md", ".csv", ".json", ".xml", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".doc", ".docx"]
+    hex_magic: ["4D5A", "7F454C46"]
+
+  - id: PV-MAL-003
+    name: High-Risk Windows Script or Shortcut Dropper
+    category: script-dropper
+    severity: medium
+    description: Flags HTML Applications (.hta), Screensavers (.scr), Windows Script Host (.vbs/.vbe/.jse/.wsf), and Control Panel applets (.cpl) commonly abused in phishing archives.
+    tags: [attack.t1204.002, phishing, initial-access]
+    extensions: [".hta", ".scr", ".pif", ".cpl", ".vbe", ".jse", ".wsf", ".wsh"]
+
+  - id: PV-MAL-004
+    name: PHP / JSP / ASPX Obfuscated Webshell Signature
+    category: webshell
+    severity: high
+    description: Detects common webshell execution primitives combined with obfuscation or dynamic request evaluation.
+    tags: [attack.t1505.003, webshell, backdoor]
+    target_extensions: [".php", ".phtml", ".php5", ".php7", ".phps", ".inc", ".jsp", ".jspx", ".asp", ".aspx", ".ashx"]
+    words:
+      - "eval(base64_decode("
+      - "eval(gzinflate("
+      - "eval(gzuncompress("
+      - "eval(str_rot13("
+      - "assert($_POST["
+      - "assert($_REQUEST["
+      - "system($_GET["
+      - "system($_POST["
+      - "shell_exec($_"
+      - "passthru($_"
+      - "Runtime.getRuntime().exec("
+      - "ProcessBuilder("
+      - "JScript.Encode"
+    case_insensitive: true
+
+  - id: PV-MAL-005
+    name: PowerShell Encoded or Download-Cradle Execution
+    category: script-dropper
+    severity: high
+    description: Detects obfuscated PowerShell commands, AMSI bypass patterns, and in-memory remote download cradles.
+    tags: [attack.t1059.001, powershell, fileless]
+    words:
+      - "-EncodedCommand"
+      - "-enc "
+      - "FromBase64String("
+      - "Net.WebClient"
+      - "DownloadString("
+      - "Invoke-Expression"
+      - "AmsiUtils"
+      - "amsiInitFailed"
+      - "ExecutionPolicy Bypass"
+    case_insensitive: true
+
+  - id: PV-MAL-006
+    name: Unix Reverse Shell & Remote Pipe Execution
+    category: reverse-shell
+    severity: high
+    description: Detects interactive reverse shells over /dev/tcp, netcat -e, socat, python pty spawn, or curl/wget pipe-to-shell payloads.
+    tags: [attack.t1059.004, reverse-shell, c2]
+    regex:
+      - '(?i)(/dev/tcp/[0-9a-z.\-]+/[0-9]{2,5})'
+      - '(?i)\b(nc|ncat|netcat)\s+.*-e\s+/(bin/)?(ba)?sh'
+      - '(?i)(curl|wget)\s+[^|\n]+\|\s*(sudo\s+)?(ba|z|da)?sh\b'
+      - '(?i)pty\.spawn\(\s*["'']/(bin/)?(ba)?sh["'']\s*\)'
+      - '(?i)bash\s+-i\s+>&\s*/dev/tcp/'
+
+  - id: PV-MAL-007
+    name: Sensitive Persistence or Preload Hijack Target
+    category: persistence
+    severity: high
+    description: Flags archive entries targeting SSH authorized_keys, ld.so.preload rootkits, cron jobs, shell profiles, or systemd units.
+    tags: [attack.t1574.006, attack.t1098.004, persistence]
+    path_contains:
+      - ".ssh/authorized_keys"
+      - "etc/ld.so.preload"
+      - "etc/cron."
+      - "var/spool/cron"
+      - "etc/systemd/system/"
+      - ".bashrc"
+      - ".zshrc"
+      - ".profile"
+      - "Startup/"
+
+  - id: PV-MAL-008
+    name: Windows WScript / ActiveX Dropper & Registry Persistence
+    category: script-dropper
+    severity: high
+    description: Detects VBScript/JScript/Batch droppers spawning WScript.Shell, ADODB.Stream, or CurrentVersion\Run persistence keys.
+    tags: [attack.t1059.005, attack.t1547.001, dropper]
+    words:
+      - "WScript.Shell"
+      - "ADODB.Stream"
+      - "MSXML2.XMLHTTP"
+      - "Scripting.FileSystemObject"
+      - "CurrentVersion\\Run"
+      - "regsvr32 /s /n /u /i:"
+      - "mshta.exe"
+      - "certutil -urlcache -split -f"
+    case_insensitive: true

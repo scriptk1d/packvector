@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var arMagic = []byte("!<arch>\n")

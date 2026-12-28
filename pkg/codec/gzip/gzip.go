@@ -9,7 +9,7 @@ import (
 
 	kpgzip "github.com/klauspost/compress/gzip"
 	"github.com/klauspost/pgzip"
-	"github.com/scriptk1d/void/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 const parallelThresholdBytes = 1 << 20

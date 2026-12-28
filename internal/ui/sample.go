@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"time"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // BuildSampleWorkspaceArchive generates an in-memory multi-layer .zip archive containing
@@ -50,7 +50,7 @@ func BuildSampleWorkspaceArchive() ([]byte, error) {
 	}
 
 	_ = writeMember(innerW, "etc/", fs.ModeDir|0o755, "", nil)
-	_ = writeMember(innerW, "etc/void.toml", 0o644, "", []byte(`# Embedded RootFS Runtime Policy
+	_ = writeMember(innerW, "etc/packvector.toml", 0o644, "", []byte(`# Embedded RootFS Runtime Policy
 [sandbox]
 use_open_root = true
 max_bomb_ratio = 200.0
@@ -61,16 +61,16 @@ strip_setuid = true
 		0x7F, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x03, 0x00, 0x3E, 0x00, 0x01, 0x00, 0x00, 0x00, 0x40, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		'V', 'O', 'I', 'D', '-', 'P', 'U', 'R', 'E', '-', 'G', 'O', '-', 'E', 'L', 'F',
+		'P', 'A', 'C', 'K', 'V', 'E', 'C', 'T', 'O', 'R', '-', 'E', 'L', 'F', '6', '4',
 	}
 	_ = writeMember(innerW, "bin/", fs.ModeDir|0o755, "", nil)
-	_ = writeMember(innerW, "bin/void-agent", 0o755, "", elfStub)
-	_ = writeMember(innerW, "bin/agent-current", fs.ModeSymlink|0o777, "void-agent", nil)
+	_ = writeMember(innerW, "bin/packvector-agent", 0o755, "", elfStub)
+	_ = writeMember(innerW, "bin/agent-current", fs.ModeSymlink|0o777, "packvector-agent", nil)
 	if err := innerW.Close(); err != nil {
 		return nil, err
 	}
 
-	// 2. Build the outer void-release-bundle.zip archive with Zstd compression.
+	// 2. Build the outer packvector-release-bundle.zip archive with Zstd compression.
 	var outerBuf bytes.Buffer
 	outerW, err := vfs.DefaultRegistry.Create(ctx, "zip", &outerBuf, vfs.WriteOptions{
 		CodecID: "zstd",
@@ -79,9 +79,9 @@ strip_setuid = true
 	if err != nil {
 		return nil, err
 	}
-	_ = outerW.SetComment("Void Archiver v0.1.0 Sample Multi-Layer Release Bundle")
+	_ = outerW.SetComment("PackVector Archiver v0.1.0 Sample Multi-Layer Release Bundle")
 
-	_ = writeMember(outerW, "README.md", 0o644, "", []byte(`# Void Release Bundle
+	_ = writeMember(outerW, "README.md", 0o644, "", []byte(`# PackVector Release Bundle
 
 > [!TIP]
 > Double-click **bundles/rootfs.tar.zst** in the table to drill directly into the nested Zstandard tarball in memory without writing temporary files.
@@ -93,7 +93,7 @@ strip_setuid = true
 `))
 
 	_ = writeMember(outerW, "manifest.json", 0o644, "", []byte(`{
-  "product": "void",
+  "product": "packvector",
   "version": "0.1.0",
   "cgo_enabled": false,
   "ui_framework": "github.com/scriptk1d/nothing@v0.4.1",
@@ -104,7 +104,7 @@ strip_setuid = true
 	_ = writeMember(outerW, "src/", fs.ModeDir|0o755, "", nil)
 	_ = writeMember(outerW, "src/dispatcher.go", 0o644, "", []byte(`package engine
 
-import "github.com/scriptk1d/void/pkg/vfs"
+import "github.com/scriptk1d/packvector/pkg/vfs"
 
 // SelectStrategy picks the multi-core worker layout matching the archive topology.
 func SelectStrategy(top vfs.TopologyKind) string {

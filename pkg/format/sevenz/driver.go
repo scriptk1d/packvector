@@ -14,7 +14,7 @@ import (
 	"strings"
 
 	"github.com/bodgit/sevenzip"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var sevenzMagic = []byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}

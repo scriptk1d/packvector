@@ -4,11 +4,14 @@
 package charset
 
 import (
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/japanese"
@@ -176,28 +179,56 @@ func DecodeRawPath(raw []byte, encName string) string {
 }
 
 // ApplyEntries re-decodes Entry.Path across entries in-place without disk access,
-// returning the resolved encoding name and the number of paths modified.
+// utilizing multi-core workers on large archives and returning the resolved encoding and modified count.
 func ApplyEntries(entries []vfs.Entry, requested string) (resolved string, changed int) {
 	resolved = requested
 	if resolved == "" || strings.EqualFold(resolved, EncodingAuto) {
 		resolved = DetectBest(entries)
 	}
-	for i := range entries {
-		if strings.EqualFold(resolved, EncodingUTF8) && utf8.Valid(entries[i].RawName) {
-			next := DecodeRawPath(entries[i].RawName, EncodingUTF8)
-			if next != entries[i].Path {
-				entries[i].Path = next
-				changed++
+	isUTF8 := strings.EqualFold(resolved, EncodingUTF8)
+
+	processRange := func(sub []vfs.Entry) int {
+		localChanged := 0
+		for i := range sub {
+			e := &sub[i]
+			if isUTF8 && e.Path != "" && !strings.ContainsRune(e.Path, '\\') && e.Path[0] != '/' &&
+				(e.Flags&vfs.EntryFlagRawUTF8 != 0 || utf8.Valid(e.RawName)) {
+				continue
 			}
-			continue
+			next := DecodeRawPath(e.RawName, resolved)
+			if next != e.Path {
+				e.Path = next
+				localChanged++
+			}
 		}
-		next := DecodeRawPath(entries[i].RawName, resolved)
-		if next != entries[i].Path {
-			entries[i].Path = next
-			changed++
-		}
+		return localChanged
 	}
-	return resolved, changed
+
+	n := len(entries)
+	workers := max(runtime.GOMAXPROCS(0), 1)
+	if n < 2048 || workers <= 1 {
+		return resolved, processRange(entries)
+	}
+
+	var totalChanged atomic.Int64
+	chunkSize := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		lo := w * chunkSize
+		if lo >= n {
+			break
+		}
+		hi := min(lo+chunkSize, n)
+		wg.Add(1)
+		go func(sub []vfs.Entry) {
+			defer wg.Done()
+			if c := processRange(sub); c > 0 {
+				totalChanged.Add(int64(c))
+			}
+		}(entries[lo:hi])
+	}
+	wg.Wait()
+	return resolved, int(totalChanged.Load())
 }
 
 // PreviewDiff builds newline-separated before/after path lists for non-ASCII filenames

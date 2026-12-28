@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var debArMagic = []byte("!<arch>\n")

@@ -34,13 +34,13 @@ var supportedMIMETypes = []string{
 // main workbench launch and right-click Quick-Extract HUD desktop actions on Linux.
 func FreedesktopEntry(execPath string) string {
 	if execPath == "" {
-		execPath = "void"
+		execPath = "packvector"
 	}
 	mimes := strings.Join(supportedMIMETypes, ";") + ";"
 	return fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Version=1.5
-Name=Void Archiver
+Name=PackVector Archiver
 GenericName=Archive Manager
 Comment=Zero-wrapper GPU archive inspector and high-speed extractor
 Exec=%s %%F
@@ -52,7 +52,7 @@ Actions=ExtractHere;InspectAudit;
 StartupNotify=true
 
 [Desktop Action ExtractHere]
-Name=Extract Here (Void HUD)
+Name=Extract Here (PackVector HUD)
 Exec=%s --hud %%f
 
 [Desktop Action InspectAudit]

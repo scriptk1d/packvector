@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // PackJob describes an archive creation task over one or more local files or directories.
@@ -38,6 +38,8 @@ type sourceFileItem struct {
 }
 
 // ExecutePack walks input paths, resolves the container/codec pipeline, and streams entries into the output archive.
+// When the target writer implements vfs.BatchArchiveWriter (such as multi-core parallel ZIP compression),
+// regular files are compressed concurrently across CPU cores.
 func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	if len(job.Inputs) == 0 {
 		return PackResult{}, fmt.Errorf("engine/pack: at least one input path is required")
@@ -89,50 +91,87 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		_ = aw.SetComment(job.Comment)
 	}
 
-	buf := vfs.GetLargeBuf()
-	defer vfs.PutLargeBuf(buf)
-
 	var writtenRaw int64
-	for _, item := range items {
-		if err := ctx.Err(); err != nil {
+
+	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && wOpts.Encryption == vfs.EncryptNone && len(items) > 1 {
+		batchCh := make(chan vfs.BatchItem, min(len(items), 128))
+		go func() {
+			defer close(batchCh)
+			for _, it := range items {
+				itemCopy := it
+				var openFn func(context.Context) (io.ReadCloser, error)
+				if itemCopy.hdr.Mode.IsRegular() {
+					openFn = func(_ context.Context) (io.ReadCloser, error) {
+						return os.Open(itemCopy.diskPath)
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case batchCh <- vfs.BatchItem{
+					Header: itemCopy.hdr,
+					Open:   openFn,
+				}:
+				}
+			}
+		}()
+
+		bErr := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
+			writtenRaw += rawDelta
+			if job.Telemetry != nil {
+				job.Telemetry.Add(rawDelta, 1)
+			}
+		})
+		if bErr != nil {
 			_ = aw.Close()
 			_ = rawOut.Close()
-			return PackResult{}, err
+			return PackResult{}, bErr
 		}
-		ew, cErr := aw.CreateEntry(ctx, item.hdr)
-		if cErr != nil {
-			_ = aw.Close()
-			_ = rawOut.Close()
-			return PackResult{}, cErr
-		}
-		if item.hdr.Mode.IsRegular() {
-			sf, oErr := os.Open(item.diskPath)
-			if oErr != nil {
-				_ = ew.Close()
+	} else {
+		buf := vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(buf)
+
+		for _, item := range items {
+			if err := ctx.Err(); err != nil {
 				_ = aw.Close()
 				_ = rawOut.Close()
-				return PackResult{}, oErr
+				return PackResult{}, err
 			}
-			n, cpErr := io.CopyBuffer(&telemetryWriter{
-				dst: ew,
-				tel: job.Telemetry,
-			}, sf, buf)
-			_ = sf.Close()
-			writtenRaw += n
-			if cpErr != nil {
-				_ = ew.Close()
+			ew, cErr := aw.CreateEntry(ctx, item.hdr)
+			if cErr != nil {
 				_ = aw.Close()
 				_ = rawOut.Close()
-				return PackResult{}, cpErr
+				return PackResult{}, cErr
 			}
-		}
-		if err := ew.Close(); err != nil {
-			_ = aw.Close()
-			_ = rawOut.Close()
-			return PackResult{}, err
-		}
-		if job.Telemetry != nil {
-			job.Telemetry.Add(0, 1)
+			if item.hdr.Mode.IsRegular() {
+				sf, oErr := os.Open(item.diskPath)
+				if oErr != nil {
+					_ = ew.Close()
+					_ = aw.Close()
+					_ = rawOut.Close()
+					return PackResult{}, oErr
+				}
+				n, cpErr := io.CopyBuffer(&telemetryWriter{
+					dst: ew,
+					tel: job.Telemetry,
+				}, sf, buf)
+				_ = sf.Close()
+				writtenRaw += n
+				if cpErr != nil {
+					_ = ew.Close()
+					_ = aw.Close()
+					_ = rawOut.Close()
+					return PackResult{}, cpErr
+				}
+			}
+			if err := ew.Close(); err != nil {
+				_ = aw.Close()
+				_ = rawOut.Close()
+				return PackResult{}, err
+			}
+			if job.Telemetry != nil {
+				job.Telemetry.Add(0, 1)
+			}
 		}
 	}
 
@@ -214,6 +253,7 @@ func collectPackItems(inputs []string) ([]sourceFileItem, int64, error) {
 	var (
 		items      []sourceFileItem
 		totalBytes int64
+		seenRel    = make(map[string]bool)
 	)
 	for _, rawInput := range inputs {
 		cleanIn := filepath.Clean(rawInput)
@@ -231,9 +271,10 @@ func collectPackItems(inputs []string) ([]sourceFileItem, int64, error) {
 				return err
 			}
 			slashRel := filepath.ToSlash(rel)
-			if slashRel == "." || slashRel == "" {
+			if slashRel == "." || slashRel == "" || seenRel[slashRel] {
 				return nil
 			}
+			seenRel[slashRel] = true
 			hdr := vfs.EntryHeader{
 				Path:    slashRel,
 				ModTime: info.ModTime(),

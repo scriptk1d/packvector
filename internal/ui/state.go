@@ -5,12 +5,14 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -19,22 +21,21 @@ import (
 	"github.com/scriptk1d/nothing"
 	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/feedback"
-	"github.com/scriptk1d/nothing/form"
 	"github.com/scriptk1d/nothing/hexview"
 	"github.com/scriptk1d/nothing/keymap"
 	"github.com/scriptk1d/nothing/layout"
 	"github.com/scriptk1d/nothing/palette"
 	"github.com/scriptk1d/nothing/table"
 	"github.com/scriptk1d/nothing/theme"
-	"github.com/scriptk1d/nothing/topology"
 	"github.com/scriptk1d/nothing/transfer"
 	"github.com/scriptk1d/nothing/tree"
+	"github.com/scriptk1d/nothing/window"
 	"github.com/scriptk1d/nothing/zoom"
 
-	"github.com/scriptk1d/void/internal/charset"
-	"github.com/scriptk1d/void/internal/engine"
-	"github.com/scriptk1d/void/internal/security"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/internal/charset"
+	"github.com/scriptk1d/packvector/internal/engine"
+	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 const (
@@ -43,7 +44,7 @@ const (
 	ViewAudit     = "audit"
 )
 
-// PreviewKind selects which zero-temp-file inspector renders in the right split pane.
+// PreviewKind selects which zero-temp-file inspector renders inside the preview panel.
 type PreviewKind string
 
 const (
@@ -54,88 +55,129 @@ const (
 	PreviewHex      PreviewKind = "hex"
 )
 
-// Workbench holds all isolated root Signals and decoupled nothing controllers for the main window.
+// PackSourceItem represents one user-picked or dropped local file/directory queued for packing.
+type PackSourceItem struct {
+	Path  string
+	Name  string
+	IsDir bool
+	Bytes int64
+}
+
+type passwordReply struct {
+	password string
+	canceled bool
+}
+
+// Workbench holds all reactive signals, composable panel managers, and native dialog hooks.
 type Workbench struct {
 	Session *engine.Session
 	MainWin *mygo.Window
+	UICtx   *ui.Context
 
 	ThemeMgr   *theme.Manager
 	ZoomCtrl   *zoom.Controller
 	SplitTree  *layout.SplitTree
+	FloatMgr   *window.Manager
 	CmdPalette *palette.Controller
 	Keys       *keymap.Registry
 	ToastMgr   *feedback.ToastManager
 	XferQueue  *transfer.Queue
 	HexState   *hexview.State
-	TopoState  *topology.State
-	PackForm   *form.State
 	DblClick   *tree.DoubleClickTracker
 
-	// Coarse structural signals (drive ui.DynamicOn transitions only)
-	ActiveView   *ui.Signal[string]
-	ArchiveEpoch *ui.Signal[uint64]
-	WinMaximized *ui.Signal[bool]
+	// Coarse structural signals
+	ActiveView         *ui.Signal[string]
+	ArchiveEpoch       *ui.Signal[uint64]
+	RulesEpoch         *ui.Signal[uint64]
+	WinMaximized       *ui.Signal[bool]
+	PreviewPreferFloat *ui.Signal[bool]
 
-	// Navigation and table signals (drive view-local Memos and leaf bindings)
+	// Navigation, lazy tree expansion, and virtualized table signals
 	CurrentDir    *ui.Signal[string]
+	ExpandedDirs  *ui.Signal[map[string]bool]
 	FilterQuery   *ui.Signal[string]
 	SortBy        *ui.Signal[string]
 	SortDesc      *ui.Signal[bool]
-	TablePage     *ui.Signal[int]
 	SelectedRow   *ui.Signal[string]
 	SelectedRows  *ui.Signal[map[string]bool]
 	ColWidths     *ui.Signal[map[string]float32]
 	FocusedID     *ui.Signal[int]
 	CharsetChoice *ui.Signal[string]
 
-	// Zero-temp-file inline preview signals
-	ShowPreview  *ui.Signal[bool]
+	// Zero-temp-file inline/floating preview signals
 	PreviewKind  *ui.Signal[PreviewKind]
 	PreviewTitle *ui.Signal[string]
 	PreviewLang  *ui.Signal[string]
 	PreviewText  *ui.Signal[string]
 
-	// Audit and hash verification signals
-	HashRows    *ui.Signal[[]security.HashAuditRow]
-	AuditFilter *ui.Signal[string]
+	// YAML malware & stream integrity audit signals
+	HashRows          *ui.Signal[[]security.HashAuditRow]
+	AuditRunning      *ui.Signal[bool]
+	AuditProgressPct  *ui.Signal[float32]
+	AuditProgressText *ui.Signal[string]
+	ShowRuleCatalog   *ui.Signal[bool]
 
-	// Modals, drawer, and 30Hz telemetry leaf signals
-	OpenArchiveModal *ui.Signal[bool]
-	OpenPathInput    *ui.Signal[string]
-	OpenPwdInput     *ui.Signal[string]
-	ExtractModal     *ui.Signal[bool]
-	ExtractDestInput *ui.Signal[string]
+	// Zero-path-input Pack workflow signals
+	PackModal      *ui.Signal[bool]
+	PackSources    *ui.Signal[[]PackSourceItem]
+	PackPreset     *ui.Signal[string]
+	PackSpeed      *ui.Signal[string]
+	PackEncryptAES *ui.Signal[bool]
+	PackPassword   *ui.Signal[string]
+
+	// SmartRoot preference & on-demand delayed Password Unlock signals
 	ExtractSmartRoot *ui.Signal[bool]
-	PackModal        *ui.Signal[bool]
 	PasswordModal    *ui.Signal[bool]
-	PasswordPrompt   *ui.Signal[string]
+	PasswordTarget   *ui.Signal[string]
+	PasswordHint     *ui.Signal[string]
 	PasswordInput    *ui.Signal[string]
-	DrawerOpen       *ui.Signal[bool]
-	StatusText       *ui.Signal[string]
-	ThroughputMB     *ui.Signal[float64]
-	RateHistory      *ui.Signal[[]float64]
+	pwdMu            sync.Mutex
+	pwdWaitCh        chan passwordReply
+
+	// Status bar & telemetry signals
+	DrawerOpen   *ui.Signal[bool]
+	StatusText   *ui.Signal[string]
+	ThroughputMB *ui.Signal[float64]
+	RateHistory  *ui.Signal[[]float64]
+	LastDir      string
+
+	// Pluggable native OS dialog hooks (default to mygo.Dialog; overridable in headless tests)
+	PickOpenArchive func() (string, error)
+	PickExtractDir  func(defaultDir string) (string, error)
+	PickPackFiles   func() ([]string, error)
+	PickPackFolder  func() (string, error)
+	PickSaveArchive func(defaultPath string) (string, error)
+	PickYAMLFile    func() (string, error)
 }
 
-// NewWorkbench initializes the Workbench controllers, three-pane SplitTree, and built-in sample session.
+var archiveDialogFilters = []mygo.FileFilter{
+	{
+		Name: "Archives & Packages",
+		Extensions: []string{
+			"zip", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz", "bz2", "tbz2",
+			"lz4", "br", "s2", "sz", "7z", "rar", "deb", "udeb", "ipk", "rpm",
+			"cpio", "ar", "a", "jar", "whl", "apk", "ipa", "xpi", "nupkg",
+		},
+	},
+	{
+		Name:       "All Files",
+		Extensions: []string{"*"},
+	},
+}
+
+// NewWorkbench initializes an unmounted, square-cornered, freely composable archive workbench.
+// No sample archive is loaded by default unless initialArchivePath is explicitly passed on the CLI.
 func NewWorkbench(initialArchivePath, initialView string) *Workbench {
-	splits := nothing.NewSplitTree("dir-tree")
-	splits.Split("dir-tree", "entry-table", layout.SplitRight)
-	splits.Split("entry-table", "inline-preview", layout.SplitRight)
-	if root := splits.Root.Peek(); root != nil && root.Pct != nil {
-		base := root.Pct.Peek()
-		if base > 1.0 {
-			root.Pct.Set(16.5)
-			if root.Second != nil && root.Second.Pct != nil {
-				root.Second.Pct.Set(53.0)
-			}
-		} else {
-			root.Pct.Set(0.165)
-			if root.Second != nil && root.Second.Pct != nil {
-				root.Second.Pct.Set(0.53)
-			}
-		}
-	}
-	splits.ActivePaneID.Set("entry-table")
+	splits := nothing.NewSplitTree(PaneDirTree)
+	splits.SnapCollapse = false
+	splits.Root.Set(&layout.SplitNode{
+		ID:     "sp-default-browser",
+		Axis:   "horizontal",
+		Pct:    ui.NewSignal[float32](18.5),
+		First:  layout.NewLeaf(PaneDirTree),
+		Second: layout.NewLeaf(PaneFiles),
+	})
+	splits.ActivePaneID.Set(PaneFiles)
 
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -152,207 +194,588 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		ThemeMgr:   nothing.NewThemeManager("Catppuccin Mocha"),
 		ZoomCtrl:   nothing.NewZoomController(100),
 		SplitTree:  splits,
+		FloatMgr:   window.NewManager(),
 		CmdPalette: nothing.NewPaletteController(),
 		ToastMgr:   nothing.NewToastManager(4),
 		XferQueue:  transfer.NewQueue(),
 		HexState:   hexview.NewState(nil),
-		TopoState:  nothing.NewTopologyState(),
-		PackForm:   form.NewState(buildPackFormSchema(cwd)),
 		DblClick:   &tree.DoubleClickTracker{Window: 420 * time.Millisecond},
+		LastDir:    cwd,
 
 		Keys: nothing.NewKeymapRegistry([]keymap.ActionSpec{
-			{ID: "command_palette", Label: "Command Palette", Description: "Search archive actions and 617 themes", DefaultBinding: "Ctrl+K"},
-			{ID: "open_archive", Label: "Open Archive", Description: "Open a local archive file", DefaultBinding: "Ctrl+O"},
-			{ID: "new_archive", Label: "Create Archive", Description: "Pack files into .tar.zst, .zip, or .tar.xz", DefaultBinding: "Ctrl+N"},
-			{ID: "extract_archive", Label: "Extract Archive", Description: "Extract all or selected entries", DefaultBinding: "Ctrl+E"},
-			{ID: "toggle_preview", Label: "Toggle Preview Pane", Description: "Show or hide right inline inspector", DefaultBinding: "Ctrl+P"},
-			{ID: "toggle_transfers", Label: "Transfer Queue Drawer", Description: "Show or hide background transfer drawer", DefaultBinding: "Ctrl+J"},
-			{ID: "view_browser", Label: "Browser View", Description: "Switch to VFS browser & preview", DefaultBinding: "Ctrl+1"},
-			{ID: "view_structure", Label: "Structure & Topology View", Description: "Switch to space charts & nested DAG", DefaultBinding: "Ctrl+2"},
-			{ID: "view_audit", Label: "Security & Charset Audit", Description: "Switch to pre-flight security & charset healer", DefaultBinding: "Ctrl+3"},
+			{ID: "command_palette", Label: "Command Palette", Description: "Search archive actions, panel layouts, and themes", DefaultBinding: "Ctrl+K"},
+			{ID: "open_archive", Label: "Open Archive", Description: "Choose an archive via native file picker", DefaultBinding: "Ctrl+O"},
+			{ID: "new_archive", Label: "Create Archive", Description: "Pack selected files or folders", DefaultBinding: "Ctrl+N"},
+			{ID: "extract_archive", Label: "Extract To Folder", Description: "Choose destination folder and extract", DefaultBinding: "Ctrl+E"},
+			{ID: "toggle_preview", Label: "Toggle Preview Inspector", Description: "Collapse, dock, or float the inspector", DefaultBinding: "Ctrl+P"},
+			{ID: "toggle_transfers", Label: "Toggle Transfer Queue", Description: "Show or hide background transfer panel", DefaultBinding: "Ctrl+J"},
+			{ID: "view_browser", Label: "Browser Workspace", Description: "Switch to file tree & archive browser", DefaultBinding: "Ctrl+1"},
+			{ID: "view_structure", Label: "Structure Analytics", Description: "Switch to space, extension & largest files analysis", DefaultBinding: "Ctrl+2"},
+			{ID: "view_audit", Label: "YAML Malware & Security Audit", Description: "Switch to YAML threat engine & charset healer", DefaultBinding: "Ctrl+3"},
 		}),
 
-		ActiveView:       ui.NewSignal(startView),
-		ArchiveEpoch:     ui.NewSignal[uint64](1),
-		WinMaximized:     ui.NewSignal(false),
-		CurrentDir:       ui.NewSignal(""),
-		FilterQuery:      ui.NewSignal(""),
-		SortBy:           ui.NewSignal("name"),
-		SortDesc:         ui.NewSignal(false),
-		TablePage:        ui.NewSignal(0),
-		SelectedRow:      ui.NewSignal(""),
-		SelectedRows:     table.NewSelectedKeys(),
-		ColWidths:        table.NewColumnWidths(),
-		FocusedID:        ui.NewSignal(-1),
-		CharsetChoice:    ui.NewSignal(charset.EncodingAuto),
-		ShowPreview:      ui.NewSignal(true),
-		PreviewKind:      ui.NewSignal(PreviewEmpty),
-		PreviewTitle:     ui.NewSignal("No entry selected"),
-		PreviewLang:      ui.NewSignal("text"),
-		PreviewText:      ui.NewSignal(""),
-		HashRows:         ui.NewSignalFunc([]security.HashAuditRow(nil), nil),
-		AuditFilter:      ui.NewSignal(""),
-		OpenArchiveModal: ui.NewSignal(false),
-		OpenPathInput:    ui.NewSignal(initialArchivePath),
-		OpenPwdInput:     ui.NewSignal(""),
-		ExtractModal:     ui.NewSignal(false),
-		ExtractDestInput: ui.NewSignal(filepath.Join(cwd, "extracted")),
+		ActiveView:         ui.NewSignal(startView),
+		ArchiveEpoch:       ui.NewSignal[uint64](1),
+		RulesEpoch:         ui.NewSignal[uint64](1),
+		WinMaximized:       ui.NewSignal(false),
+		PreviewPreferFloat: ui.NewSignal(false),
+
+		CurrentDir:    ui.NewSignal(""),
+		ExpandedDirs:  ui.NewSignalFunc(map[string]bool{"": true}, nil),
+		FilterQuery:   ui.NewSignal(""),
+		SortBy:        ui.NewSignal("name"),
+		SortDesc:      ui.NewSignal(false),
+		SelectedRow:   ui.NewSignal(""),
+		SelectedRows:  table.NewSelectedKeys(),
+		ColWidths:     table.NewColumnWidths(),
+		FocusedID:     ui.NewSignal(-1),
+		CharsetChoice: ui.NewSignal(charset.EncodingAuto),
+
+		PreviewKind:  ui.NewSignal(PreviewEmpty),
+		PreviewTitle: ui.NewSignal("No entry selected"),
+		PreviewLang:  ui.NewSignal("text"),
+		PreviewText:  ui.NewSignal(""),
+
+		HashRows:          ui.NewSignalFunc([]security.HashAuditRow(nil), nil),
+		AuditRunning:      ui.NewSignal(false),
+		AuditProgressPct:  ui.NewSignal[float32](0),
+		AuditProgressText: ui.NewSignal(""),
+		ShowRuleCatalog:   ui.NewSignal(false),
+
+		PackModal:      ui.NewSignal(false),
+		PackSources:    ui.NewSignalFunc([]PackSourceItem(nil), nil),
+		PackPreset:     ui.NewSignal("tar.zst"),
+		PackSpeed:      ui.NewSignal("balanced"),
+		PackEncryptAES: ui.NewSignal(false),
+		PackPassword:   ui.NewSignal(""),
+
 		ExtractSmartRoot: ui.NewSignal(true),
-		PackModal:        ui.NewSignal(false),
 		PasswordModal:    ui.NewSignal(false),
-		PasswordPrompt:   ui.NewSignal(""),
+		PasswordTarget:   ui.NewSignal(""),
+		PasswordHint:     ui.NewSignal(""),
 		PasswordInput:    ui.NewSignal(""),
-		DrawerOpen:       ui.NewSignal(false),
-		StatusText:       ui.NewSignal("Ready - drop any archive or press Ctrl+K for commands"),
-		ThroughputMB:     ui.NewSignal(0.0),
-		RateHistory:      ui.NewSignalFunc([]float64{0, 0, 0, 0, 0, 0, 0, 0}, slices.Equal),
+
+		DrawerOpen:   ui.NewSignal(false),
+		StatusText:   ui.NewSignal("Ready - click Open (Ctrl+O) or drop any archive onto the window"),
+		ThroughputMB: ui.NewSignal(0.0),
+		RateHistory:  ui.NewSignalFunc([]float64{0, 0, 0, 0, 0, 0, 0, 0}, slices.Equal),
+	}
+
+	wb.configureFloatingManager()
+	wb.installDefaultNativePickers()
+
+	if startView != ViewBrowser {
+		wb.ApplyWorkspacePreset(startView)
 	}
 
 	if initialArchivePath != "" {
+		wb.LastDir = filepath.Dir(initialArchivePath)
 		if err := wb.Session.OpenRootFile(context.Background(), initialArchivePath, nil); err != nil {
-			wb.StatusText.Set(fmt.Sprintf("Open %s: %v", filepath.Base(initialArchivePath), err))
-			wb.OpenArchiveModal.Set(true)
+			wb.StatusText.Set(fmt.Sprintf("Encrypted or unreadable archive %s: %v", filepath.Base(initialArchivePath), err))
 		} else {
 			wb.afterLayerChanged()
-		}
-	} else {
-		if sampleBytes, err := BuildSampleWorkspaceArchive(); err == nil {
-			if err := wb.Session.OpenRootMemory(context.Background(), "void-release-bundle.zip", sampleBytes, nil); err == nil {
-				wb.afterLayerChanged()
-				wb.SelectEntryByPath("README.md")
-			}
 		}
 	}
 	return wb
 }
 
-func buildPackFormSchema(defaultDir string) form.Schema {
-	return form.Schema{
-		Title:       "Create New Archive",
-		Subtitle:    "Pure-Go multi-core streaming compression with optional WinZip AE-2 AES-256 encryption",
-		SubmitLabel: "Start Packing",
-		ResetLabel:  "Reset",
-		Sections: []form.Section{
-			{
-				ID:       "pack-main",
-				Title:    "Archive Preset & Paths",
-				Subtitle: "Choose scenario preset and source/output locations",
-				Fields: []form.FieldSpec{
-					{
-						Key:      "source_path",
-						Label:    "Source File or Directory",
-						Default:  defaultDir,
-						Kind:     form.FieldText,
-						Required: true,
-					},
-					{
-						Key:      "output_path",
-						Label:    "Output Archive Path",
-						Default:  filepath.Join(defaultDir, "bundle.tar.zst"),
-						Kind:     form.FieldText,
-						Required: true,
-					},
-					{
-						Key:     "preset",
-						Label:   "Compression Preset",
-						Default: "tar.zst",
-						Kind:    form.FieldSelect,
-						Choices: []form.Choice{
-							{Key: "tar.zst", Label: "Fast Multi-Core (.tar.zst - Zstandard)"},
-							{Key: "zip", Label: "Cross-Platform Universal (.zip - Deflate)"},
-							{Key: "zip.zst", Label: "Modern High-Speed ZIP (.zip - Zstd Method 93)"},
-							{Key: "tar.xz", Label: "Maximum Ratio (.tar.xz - LZMA2)"},
-							{Key: "tar.gz", Label: "Legacy Parallel Unix (.tar.gz - pgzip)"},
-						},
-					},
-					{
-						Key:     "level",
-						Label:   "Compression Level (1-9)",
-						Default: "5",
-						Kind:    form.FieldSlider,
-						Min:     1,
-						Max:     9,
-						Step:    1,
-					},
-					{
-						Key:         "encrypt_aes",
-						Label:       "Enable WinZip AE-2 (AES-256-CTR + HMAC-SHA1-80)",
-						Description: "Available when creating .zip archives",
-						Default:     "false",
-						Kind:        form.FieldSwitch,
-						VisibleWhen: func(values map[string]string) bool {
-							return strings.HasPrefix(values["preset"], "zip")
-						},
-					},
-					{
-						Key:         "password",
-						Label:       "Archive Password",
-						Placeholder: "At least 4 characters",
-						Kind:        form.FieldPassword,
-						Required:    true,
-						VisibleWhen: func(values map[string]string) bool {
-							return strings.HasPrefix(values["preset"], "zip") && values["encrypt_aes"] == "true"
-						},
-						Validate: func(val string, _ map[string]string) string {
-							if len(val) < 4 {
-								return "Password must be at least 4 characters"
-							}
-							return ""
-						},
-					},
-				},
-			},
-		},
+// MountSampleArchive mounts the synthetic multi-layer archive in memory (used exclusively by unit tests and -screenshots).
+func (wb *Workbench) MountSampleArchive() error {
+	sampleBytes, err := BuildSampleWorkspaceArchive()
+	if err != nil {
+		return err
 	}
+	if err := wb.Session.OpenRootMemory(context.Background(), "packvector-release-bundle.zip", sampleBytes, nil); err != nil {
+		return err
+	}
+	wb.afterLayerChanged()
+	return nil
+}
+
+func (wb *Workbench) installDefaultNativePickers() {
+	wb.PickOpenArchive = func() (string, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:          wb.MainWin,
+			Title:           "Open Archive",
+			DefaultPath:     wb.LastDir,
+			ButtonLabel:     "Open",
+			Filters:         archiveDialogFilters,
+			ShowHiddenFiles: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return "", err
+		}
+		return paths[0], nil
+	}
+
+	wb.PickExtractDir = func(defaultDir string) (string, error) {
+		if defaultDir == "" {
+			defaultDir = wb.LastDir
+		}
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:            wb.MainWin,
+			Title:             "Choose Extraction Folder",
+			DefaultPath:       defaultDir,
+			ButtonLabel:       "Extract Here",
+			Directory:         true,
+			CreateDirectories: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return "", err
+		}
+		return paths[0], nil
+	}
+
+	wb.PickPackFiles = func() ([]string, error) {
+		return mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:          wb.MainWin,
+			Title:           "Select Files to Pack",
+			DefaultPath:     wb.LastDir,
+			ButtonLabel:     "Add Files",
+			Multiple:        true,
+			ShowHiddenFiles: true,
+		})
+	}
+
+	wb.PickPackFolder = func() (string, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      wb.MainWin,
+			Title:       "Select Folder to Pack",
+			DefaultPath: wb.LastDir,
+			ButtonLabel: "Add Folder",
+			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 {
+			return "", err
+		}
+		return paths[0], nil
+	}
+
+	wb.PickSaveArchive = func(defaultPath string) (string, error) {
+		return mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:            wb.MainWin,
+			Title:             "Save New Archive",
+			DefaultPath:       defaultPath,
+			ButtonLabel:       "Start Packing",
+			CreateDirectories: true,
+			Filters:           archiveDialogFilters,
+		})
+	}
+
+	wb.PickYAMLFile = func() (string, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      wb.MainWin,
+			Title:       "Import YAML Security / Malware Rules (PackVector, Sigma, Nuclei)",
+			DefaultPath: wb.LastDir,
+			ButtonLabel: "Import Rules",
+			Filters: []mygo.FileFilter{
+				{Name: "YAML Rule Files", Extensions: []string{"yaml", "yml"}},
+				{Name: "All Files", Extensions: []string{"*"}},
+			},
+		})
+		if err != nil || len(paths) == 0 {
+			return "", err
+		}
+		return paths[0], nil
+	}
+}
+
+func (wb *Workbench) postUI(fn func()) {
+	if wb.UICtx != nil {
+		wb.UICtx.Post(fn)
+	} else {
+		fn()
+	}
+}
+
+// TriggerNativeOpenArchive immediately opens the native OS file picker and mounts the chosen archive.
+func (wb *Workbench) TriggerNativeOpenArchive() {
+	if wb.PickOpenArchive == nil {
+		return
+	}
+	go func() {
+		chosen, err := wb.PickOpenArchive()
+		if err != nil || strings.TrimSpace(chosen) == "" {
+			return
+		}
+		wb.OpenArchivePathAsync(chosen)
+	}()
+}
+
+// OpenArchivePathAsync mounts filePath on a worker goroutine, prompting for a password ONLY if required.
+func (wb *Workbench) OpenArchivePathAsync(filePath string) {
+	cleanPath := filepath.Clean(strings.TrimSpace(filePath))
+	if cleanPath == "" {
+		return
+	}
+	wb.LastDir = filepath.Dir(cleanPath)
+	wb.postUI(func() {
+		wb.StatusText.Set("Opening " + filepath.Base(cleanPath) + "...")
+	})
+
+	go func() {
+		err := wb.Session.OpenRootFile(context.Background(), cleanPath, wb.InteractivePasswordProvider())
+		wb.postUI(func() {
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					wb.StatusText.Set("Archive unlock canceled")
+					return
+				}
+				wb.ToastMgr.Push("Open Failed", err.Error(), feedback.ToneDanger)
+				wb.StatusText.Set("Open failed: " + err.Error())
+				return
+			}
+			wb.afterLayerChanged()
+		})
+	}()
+}
+
+// HandleDroppedPaths routes files or directories dropped anywhere on the window:
+//   - .yaml / .yml -> imports security rules immediately
+//   - Single archive file (when Pack sheet is closed) -> mounts archive immediately
+//   - Otherwise -> adds files/folders to the visual Pack sheet
+func (wb *Workbench) HandleDroppedPaths(paths []string) {
+	var cleaned []string
+	for _, p := range paths {
+		if tp := strings.TrimSpace(p); tp != "" {
+			cleaned = append(cleaned, filepath.Clean(tp))
+		}
+	}
+	if len(cleaned) == 0 {
+		return
+	}
+
+	if !wb.PackModal.Peek() && len(cleaned) == 1 {
+		single := cleaned[0]
+		lower := strings.ToLower(single)
+		if strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
+			wb.ImportYAMLRulesFromPath(single)
+			return
+		}
+		if info, err := os.Stat(single); err == nil && !info.IsDir() && looksOpenableArchive(single) {
+			wb.OpenArchivePathAsync(single)
+			return
+		}
+	}
+
+	wb.AddPackSourcePaths(cleaned)
+	wb.PackModal.Set(true)
+}
+
+func looksOpenableArchive(filePath string) bool {
+	if vfs.LooksLikeNestedArchive(filePath) {
+		return true
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() || st.Size() < 4 {
+		return false
+	}
+	probe := vfs.BuildProbeContext(filepath.Base(filePath), st.Size(), f)
+	for _, drv := range vfs.DefaultRegistry.Drivers() {
+		if drv.Probe(context.Background(), probe) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AddPackSourcePaths stats and deduplicates local file/directory paths into wb.PackSources.
+func (wb *Workbench) AddPackSourcePaths(paths []string) {
+	cur := slices.Clone(wb.PackSources.Peek())
+	seen := make(map[string]bool, len(cur))
+	for _, item := range cur {
+		seen[item.Path] = true
+	}
+	added := 0
+	for _, raw := range paths {
+		p := filepath.Clean(strings.TrimSpace(raw))
+		if p == "" || seen[p] {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		seen[p] = true
+		wb.LastDir = filepath.Dir(p)
+		sz := info.Size()
+		if info.IsDir() {
+			sz = quickDirSizeEstimate(p, 512)
+		}
+		cur = append(cur, PackSourceItem{
+			Path:  p,
+			Name:  filepath.Base(p),
+			IsDir: info.IsDir(),
+			Bytes: sz,
+		})
+		added++
+	}
+	if added > 0 {
+		wb.PackSources.Set(cur)
+	}
+}
+
+func quickDirSizeEstimate(root string, maxFiles int) int64 {
+	var total int64
+	count := 0
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			if info, iErr := d.Info(); iErr == nil {
+				total += info.Size()
+			}
+			count++
+			if count >= maxFiles {
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+// ImportYAMLRulesFromPath loads a PackVector, Sigma, or Nuclei YAML rule file and rescans the active archive.
+func (wb *Workbench) ImportYAMLRulesFromPath(filePath string) {
+	count, err := wb.Session.RuleEngine().LoadYAMLFile(filePath)
+	if err != nil {
+		wb.postUI(func() {
+			wb.ToastMgr.Push("YAML Rule Import Failed", err.Error(), feedback.ToneDanger)
+		})
+		return
+	}
+	rep := wb.Session.RescanMetadataRules()
+	wb.postUI(func() {
+		wb.RulesEpoch.Update(func(v uint64) uint64 { return v + 1 })
+		wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+		wb.ToastMgr.Push(
+			"YAML Security Rules Loaded",
+			fmt.Sprintf("Imported %d rule(s) from %s (posture=%s)", count, filepath.Base(filePath), rep.Level),
+			feedback.ToneSuccess,
+		)
+	})
+}
+
+// TriggerNativeImportYAMLRules launches the native OS file picker to load custom YAML detection rules.
+func (wb *Workbench) TriggerNativeImportYAMLRules() {
+	if wb.PickYAMLFile == nil {
+		return
+	}
+	go func() {
+		chosen, err := wb.PickYAMLFile()
+		if err != nil || strings.TrimSpace(chosen) == "" {
+			return
+		}
+		wb.ImportYAMLRulesFromPath(chosen)
+	}()
+}
+
+// InteractivePasswordProvider returns a PasswordProvider that prompts the user on demand
+// ONLY when an archive header or individual encrypted entry actually requires decryption.
+func (wb *Workbench) InteractivePasswordProvider() vfs.PasswordProvider {
+	return func(ctx context.Context, req vfs.PasswordRequest) ([]byte, error) {
+		wb.pwdMu.Lock()
+		ch := make(chan passwordReply, 1)
+		wb.pwdWaitCh = ch
+		wb.pwdMu.Unlock()
+
+		target := req.ArchiveName
+		if req.EntryPath != "" {
+			target = fmt.Sprintf("%s -> %s", req.ArchiveName, req.EntryPath)
+		}
+		hint := "This archive is encrypted. Enter password to unlock:"
+		if req.Attempt > 1 {
+			hint = fmt.Sprintf("Incorrect password (attempt %d/3). Please try again:", req.Attempt)
+		}
+
+		wb.postUI(func() {
+			wb.PasswordTarget.Set(target)
+			wb.PasswordHint.Set(hint)
+			wb.PasswordInput.Set("")
+			wb.PasswordModal.Set(true)
+		})
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case rep := <-ch:
+			if rep.canceled {
+				return nil, context.Canceled
+			}
+			return []byte(rep.password), nil
+		}
+	}
+}
+
+// SubmitPasswordModal resolves a pending on-demand password request.
+func (wb *Workbench) SubmitPasswordModal(canceled bool) {
+	pwd := wb.PasswordInput.Peek()
+	wb.PasswordInput.Set("")
+	wb.PasswordModal.Set(false)
+
+	wb.pwdMu.Lock()
+	ch := wb.pwdWaitCh
+	wb.pwdWaitCh = nil
+	wb.pwdMu.Unlock()
+
+	if ch != nil {
+		select {
+		case ch <- passwordReply{password: pwd, canceled: canceled}:
+		default:
+		}
+	}
+}
+
+// ToggleDirExpanded flips expansion of dirPath in the lazy virtualized directory tree.
+func (wb *Workbench) ToggleDirExpanded(dirPath string) {
+	cur := wb.ExpandedDirs.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	if next[dirPath] {
+		delete(next, dirPath)
+	} else {
+		next[dirPath] = true
+	}
+	wb.ExpandedDirs.Set(next)
+}
+
+// ExpandAncestorsOf expands only the direct ancestor chain of dirPath so deep folders stay collapsed.
+func (wb *Workbench) ExpandAncestorsOf(dirPath string) {
+	clean := strings.Trim(dirPath, "/")
+	cur := wb.ExpandedDirs.Peek()
+	next := make(map[string]bool, len(cur)+4)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	next[""] = true
+	for p := clean; p != "" && p != "."; p = path.Dir(p) {
+		parent := path.Dir(p)
+		if parent == "." {
+			parent = ""
+		}
+		next[parent] = true
+		if parent == "" {
+			break
+		}
+	}
+	wb.ExpandedDirs.Set(next)
+}
+
+// CollapseAllDirs resets the directory tree back to top-level folders only.
+func (wb *Workbench) CollapseAllDirs() {
+	wb.ExpandedDirs.Set(map[string]bool{"": true})
 }
 
 func (wb *Workbench) afterLayerChanged() {
 	wb.CurrentDir.Set("")
+	// Critical performance invariant: NEVER auto-expand subdirectories on mount!
+	wb.ExpandedDirs.Set(map[string]bool{"": true})
 	wb.FilterQuery.Set("")
-	wb.TablePage.Set(0)
 	wb.SelectedRow.Set("")
 	wb.SelectedRows.Set(map[string]bool{})
 	wb.FocusedID.Set(-1)
 	wb.HashRows.Set(nil)
+	wb.AuditProgressPct.Set(0)
+	wb.AuditProgressText.Set("")
+	wb.PreviewKind.Set(PreviewEmpty)
+	wb.PreviewTitle.Set("No entry selected")
+	wb.PreviewText.Set("")
 
-	frame, caps, stackNames, ok := wb.Session.ActiveLayerSnapshot()
+	frame, caps, _, ok := wb.Session.ActiveLayerSnapshot()
 	if !ok {
 		return
 	}
 	wb.CharsetChoice.Set(frame.Charset)
-	wb.rebuildTopologyGraph(frame, caps, stackNames)
 	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
-	wb.StatusText.Set(fmt.Sprintf("Mounted %s (%s, %d entries, security=%s)",
-		frame.Name, caps.FormatID, len(frame.Entries), frame.Audit.Level))
+	totalEntries, _, totalDirs, _ := wb.Session.ActiveStats()
+	wb.StatusText.Set(fmt.Sprintf("Mounted %s (%s, %d entries across %d dirs, security=%s)",
+		frame.Name, caps.FormatID, totalEntries, totalDirs, frame.Audit.Level))
 }
 
-// SelectEntryByPath focuses and loads inline preview for a named entry in the active layer.
+// SelectEntryByPath focuses a named entry in the active layer and loads preview if Preview is open.
 func (wb *Workbench) SelectEntryByPath(relPath string) {
 	frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
 	if !ok {
 		return
 	}
+	cleanTarget := strings.TrimSuffix(relPath, "/")
 	for _, e := range frame.Entries {
-		if strings.TrimSuffix(e.Path, "/") == strings.TrimSuffix(relPath, "/") {
+		if strings.TrimSuffix(e.Path, "/") == cleanTarget {
+			parent := path.Dir(cleanTarget)
+			if parent == "." {
+				parent = ""
+			}
+			wb.CurrentDir.Set(parent)
+			wb.ExpandAncestorsOf(parent)
 			wb.SelectedRow.Set(fmt.Sprintf("id:%d", e.ID))
-			wb.LoadPreviewSync(e.ID)
+			wb.FocusedID.Set(int(e.ID))
+			wb.EnsurePreviewOpen()
+			wb.LoadPreviewAsync(e.ID)
 			return
 		}
 	}
 }
 
-// LoadPreviewSync reads up to 64 KiB of entry id in memory and switches the active preview widget.
+func (wb *Workbench) loadFocusedPreviewIfNeeded() {
+	id := wb.FocusedID.Peek()
+	if id >= 0 {
+		wb.LoadPreviewAsync(vfs.EntryID(id))
+	}
+}
+
+// LoadPreviewSync loads up to 64 KiB of entry id synchronously (useful for deterministic screenshot tests).
 func (wb *Workbench) LoadPreviewSync(id vfs.EntryID) {
 	data, entry, isBin, err := wb.Session.ReadEntryPreview(context.Background(), id)
+	wb.applyPreviewResult(id, data, entry, isBin, err)
+}
+
+// LoadPreviewAsync streams up to 64 KiB of entry id on a background goroutine so solid/encrypted reads never stall the UI.
+func (wb *Workbench) LoadPreviewAsync(id vfs.EntryID) {
+	wb.FocusedID.Set(int(id))
+	if wb.UICtx == nil {
+		wb.LoadPreviewSync(id)
+		return
+	}
+	go func() {
+		data, entry, isBin, err := wb.Session.ReadEntryPreview(context.Background(), id)
+		wb.postUI(func() {
+			if wb.FocusedID.Peek() != int(id) {
+				return
+			}
+			wb.applyPreviewResult(id, data, entry, isBin, err)
+		})
+	}()
+}
+
+func (wb *Workbench) applyPreviewResult(id vfs.EntryID, data []byte, entry vfs.Entry, isBin bool, err error) {
 	wb.FocusedID.Set(int(id))
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		wb.PreviewTitle.Set(entry.Path)
 		wb.PreviewKind.Set(PreviewCode)
 		wb.PreviewLang.Set("text")
-		wb.PreviewText.Set(fmt.Sprintf("Preview error: %v", err))
+		wb.PreviewText.Set(fmt.Sprintf("Preview unavailable: %v", err))
 		return
 	}
-	wb.PreviewTitle.Set(fmt.Sprintf("%s (%s · %s)", entry.Path, explorer.FormatSize(max(entry.UncompressedSize, int64(len(data)))), entry.Method))
+	wb.PreviewTitle.Set(fmt.Sprintf("%s (%s · %s)",
+		entry.Path,
+		explorer.FormatSize(max(entry.UncompressedSize, int64(len(data)))),
+		entry.Method,
+	))
 
 	ext := strings.ToLower(path.Ext(entry.Path))
 	switch {
@@ -393,150 +816,4 @@ func detectCodeLanguage(ext string) string {
 	default:
 		return "text"
 	}
-}
-
-func (wb *Workbench) rebuildTopologyGraph(frame engine.LayerFrame, caps vfs.ReaderCaps, stackNames []string) {
-	var nodes []topology.Node
-	var edges []topology.Edge
-
-	var prevLayerID string
-	for i, name := range stackNames {
-		nid := fmt.Sprintf("layer:%d", i)
-		sub := "Outer Root Container"
-		tone := topology.ToneBlue
-		variant := topology.VariantRoot
-		if i == len(stackNames)-1 {
-			sub = fmt.Sprintf("%s · %s", strings.ToUpper(caps.FormatID), caps.Topology.String())
-			tone = topology.AccentTone("emerald")
-		}
-		nodes = append(nodes, topology.Node{
-			ID:        nid,
-			ParentID:  prevLayerID,
-			Title:     name,
-			Subtitle:  sub,
-			MetaLine:  fmt.Sprintf("Layer #%d · %d entries", i, len(frame.Entries)),
-			KindLabel: "ARCHIVE",
-			Accent:    tone,
-			Variant:   variant,
-		})
-		if prevLayerID != "" {
-			edges = append(edges, topology.Edge{
-				ID:     fmt.Sprintf("edge:layer:%d", i),
-				FromID: prevLayerID,
-				ToID:   nid,
-				Label:  "in-memory VFS",
-				Accent: topology.ToneBlue,
-				Type:   topology.EdgeBezier,
-			})
-		}
-		prevLayerID = nid
-	}
-
-	activeRootID := prevLayerID
-	topDirs, _ := wb.Session.SpaceBreakdown(6)
-	dirNodeMap := make(map[string]string)
-	for i, ds := range topDirs {
-		did := fmt.Sprintf("dir:%d", i)
-		cleanKey := strings.TrimSuffix(ds.Label, "/")
-		dirNodeMap[cleanKey] = did
-		nodes = append(nodes, topology.Node{
-			ID:        did,
-			ParentID:  activeRootID,
-			Title:     ds.Label,
-			Subtitle:  "Directory Cluster",
-			MetaLine:  explorer.FormatSize(ds.Bytes),
-			KindLabel: "DIR",
-			Accent:    topology.AccentTone("violet"),
-			Variant:   topology.VariantStripe,
-		})
-	}
-
-	leafCount := 0
-	for _, e := range frame.Entries {
-		if e.IsDir() || leafCount >= 6 {
-			continue
-		}
-		p := strings.Trim(e.Path, "/")
-		parentID := dirNodeMap["(root)"]
-		if slash := strings.IndexByte(p, '/'); slash > 0 {
-			if mapped, ok := dirNodeMap[p[:slash]]; ok {
-				parentID = mapped
-			}
-		}
-		if parentID == "" {
-			parentID = activeRootID
-		}
-
-		switch {
-		case e.Flags&vfs.EntryFlagNestedHint != 0:
-			nid := fmt.Sprintf("nested:%d", e.ID)
-			nodes = append(nodes, topology.Node{
-				ID:        nid,
-				ParentID:  parentID,
-				Title:     path.Base(p),
-				Subtitle:  e.Method,
-				MetaLine:  explorer.FormatSize(max(e.UncompressedSize, 0)),
-				KindLabel: "NESTED",
-				Accent:    topology.AccentTone("amber"),
-				Variant:   topology.VariantDashed,
-			})
-			edges = append(edges, topology.Edge{
-				ID:     "edge:" + nid,
-				FromID: parentID,
-				ToID:   nid,
-				Label:  "drillable",
-				Accent: topology.AccentTone("amber"),
-				Type:   topology.EdgeBezier,
-				Dashed: true,
-			})
-			leafCount++
-		case e.IsSymlink():
-			nid := fmt.Sprintf("link:%d", e.ID)
-			nodes = append(nodes, topology.Node{
-				ID:        nid,
-				ParentID:  parentID,
-				Title:     path.Base(p),
-				Subtitle:  "-> " + e.LinkTarget,
-				MetaLine:  "Symbolic Link",
-				KindLabel: "SYMLINK",
-				Accent:    topology.AccentTone("cyan"),
-				Variant:   topology.VariantDashed,
-			})
-			edges = append(edges, topology.Edge{
-				ID:     "edge:" + nid,
-				FromID: parentID,
-				ToID:   nid,
-				Label:  "symlink",
-				Accent: topology.AccentTone("cyan"),
-				Type:   topology.EdgeBezier,
-				Dashed: true,
-			})
-			leafCount++
-		default:
-			nid := fmt.Sprintf("file:%d", e.ID)
-			nodes = append(nodes, topology.Node{
-				ID:        nid,
-				ParentID:  parentID,
-				Title:     path.Base(p),
-				Subtitle:  e.Method,
-				MetaLine:  explorer.FormatSize(max(e.UncompressedSize, 0)),
-				KindLabel: "FILE",
-				Accent:    topology.AccentTone("cyan"),
-				Variant:   topology.VariantDefault,
-			})
-			leafCount++
-		}
-	}
-
-	graph := topology.Graph{
-		Title:      frame.Name + " Structure DAG",
-		StatusText: fmt.Sprintf("%d entries · %s", len(frame.Entries), caps.Topology.String()),
-		Nodes:      nodes,
-		Edges:      edges,
-	}
-	wb.TopoState.SetLayoutDirection(topology.LayoutLR)
-	wb.TopoState.SetGraph(&graph, true)
-	wb.TopoState.SetViewport(1040, 460)
-	lay := topology.BuildLayout(graph, wb.TopoState.FilterOptions())
-	wb.TopoState.FitToLayout(lay, false)
 }

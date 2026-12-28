@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-package void_test
+package packvector_test
 
 import (
 	"go/parser"
@@ -125,10 +125,10 @@ func TestZeroSiblingCouplingAndHeadlessEngineIsolation(t *testing.T) {
 	}
 
 	// 1. Codec subpackages must never import sibling codec subpackages.
-	checkNoPrefix("pkg/codec", "github.com/scriptk1d/void/pkg/codec/")
+	checkNoPrefix("pkg/codec", "github.com/scriptk1d/packvector/pkg/codec/")
 
 	// 2. Format subpackages must never import sibling format subpackages.
-	checkNoPrefix("pkg/format", "github.com/scriptk1d/void/pkg/format/")
+	checkNoPrefix("pkg/format", "github.com/scriptk1d/packvector/pkg/format/")
 
 	// 3. Headless core (pkg/*, internal/engine, internal/security, internal/charset, internal/cli)
 	// must never depend on GUI packages (nothing, mygo, or internal/ui).
@@ -146,7 +146,7 @@ func TestZeroSiblingCouplingAndHeadlessEngineIsolation(t *testing.T) {
 				impPath := strings.Trim(imp.Path.Value, `"`)
 				if strings.HasPrefix(impPath, "github.com/scriptk1d/nothing") ||
 					strings.HasPrefix(impPath, "github.com/egoist/mygo") ||
-					strings.HasPrefix(impPath, "github.com/scriptk1d/void/internal/ui") {
+					strings.HasPrefix(impPath, "github.com/scriptk1d/packvector/internal/ui") {
 					t.Errorf("headless package file %s must not import GUI dependency %q", p, impPath)
 				}
 			}

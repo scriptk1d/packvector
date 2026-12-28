@@ -10,8 +10,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/scriptk1d/void/internal/security"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 const (

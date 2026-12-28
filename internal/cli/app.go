@@ -10,11 +10,11 @@ import (
 	"io"
 	"text/tabwriter"
 
-	"github.com/scriptk1d/void/internal/charset"
-	"github.com/scriptk1d/void/internal/engine"
-	"github.com/scriptk1d/void/internal/platform"
-	"github.com/scriptk1d/void/internal/security"
-	"github.com/scriptk1d/void/pkg/vfs"
+	"github.com/scriptk1d/packvector/internal/charset"
+	"github.com/scriptk1d/packvector/internal/engine"
+	"github.com/scriptk1d/packvector/internal/platform"
+	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
@@ -46,31 +46,31 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "hash":
 		return runHash(ctx, args[1:], stdout, stderr)
 	case "desktop-entry":
-		execPath := "void"
+		execPath := "packvector"
 		if len(args) > 1 && args[1] != "" {
 			execPath = args[1]
 		}
 		fmt.Fprint(stdout, platform.FreedesktopEntry(execPath))
 		return 0
 	default:
-		fmt.Fprintf(stderr, "void: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "packvector: unknown subcommand %q\n", args[0])
 		printUsage(stderr)
 		return 2
 	}
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `Void - Pure-Go Zero-Wrapper Cross-Platform Archiver
+	fmt.Fprintln(w, `PackVector - Pure-Go Zero-Wrapper Cross-Platform Archiver
 
 Usage:
-  void [archive]                          Open interactive GPU Workbench
-  void --hud <archive>                    Extract immediately with floating HUD capsule
-  void ls [-p pass] [-charset enc] <file> List entries without extracting
-  void extract [-o dir] [-p pass] <file>  Extract archive safely via os.OpenRoot + SmartRoot
-  void pack -o <out> [-p pass] <inputs..> Create archive (.tar.zst, .zip, .tar.xz, .tar.gz, .cpio)
-  void audit [-p pass] <file>             Run static pre-flight ZipSlip/symlink/bomb scan
-  void hash [-p pass] <file>              Stream-verify CRC32 and compute SHA-256 in memory
-  void desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
+  packvector [archive]                          Open interactive GPU Workbench
+  packvector --hud <archive>                    Extract immediately with floating HUD capsule
+  packvector ls [-p pass] [-charset enc] <file> List entries without extracting
+  packvector extract [-o dir] [-p pass] <file>  Extract archive safely via os.OpenRoot + SmartRoot
+  packvector pack -o <out> [-p pass] <inputs..> Create archive (.tar.zst, .zip, .tar.xz, .tar.gz, .cpio)
+  packvector audit [-p pass] <file>             Run static pre-flight ZipSlip/symlink/bomb scan
+  packvector hash [-p pass] <file>              Stream-verify CRC32 and compute SHA-256 in memory
+  packvector desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
 }
 
 func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -79,14 +79,14 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	pwd := fs.String("p", "", "archive password")
 	enc := fs.String("charset", charset.EncodingAuto, "filename encoding override")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: void ls [-p password] [-charset enc] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector ls [-p password] [-charset enc] <archive>")
 		return 2
 	}
 
 	sess := engine.NewSession()
 	defer sess.Close()
 	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
-		fmt.Fprintf(stderr, "void ls: %v\n", err)
+		fmt.Fprintf(stderr, "packvector ls: %v\n", err)
 		return 1
 	}
 	if *enc != "" {
@@ -119,14 +119,14 @@ func runExtract(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	smart := fs.Bool("smart-root", true, "automatically wrap scattered top-level entries")
 	strict := fs.Bool("strict", false, "abort immediately on path traversal or escaping links")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: void extract [-o dir] [-p password] [-smart-root=true] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p password] [-smart-root=true] <archive>")
 		return 2
 	}
 
 	sess := engine.NewSession()
 	defer sess.Close()
 	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
-		fmt.Fprintf(stderr, "void extract: %v\n", err)
+		fmt.Fprintf(stderr, "packvector extract: %v\n", err)
 		return 1
 	}
 	if *enc != "" {
@@ -136,7 +136,7 @@ func runExtract(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		StrictThreats: *strict,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "void extract: %v\n", err)
+		fmt.Fprintf(stderr, "packvector extract: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Extracted to %s (smart_wrapped=%v, blocked_threats=%d)\n",
@@ -153,7 +153,7 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	level := fs.Int("l", 5, "compression level (0..9)")
 	splitMB := fs.Int64("split-mb", 0, "split output into N MiB volume parts (.001, .002)")
 	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: void pack -o <output> [-p password] [-codec zstd] [-l 5] <inputs...>")
+		fmt.Fprintln(stderr, "usage: packvector pack -o <output> [-p password] [-codec zstd] [-l 5] <inputs...>")
 		return 2
 	}
 
@@ -176,7 +176,7 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "void pack: %v\n", err)
+		fmt.Fprintf(stderr, "packvector pack: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Packed %d entries (%d raw bytes) -> %v\n",
@@ -188,21 +188,35 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pwd := fs.String("p", "", "archive password")
+	rulesFile := fs.String("rules", "", "optional YAML rules file (PackVector, Sigma, or Nuclei file format)")
+	deep := fs.Bool("deep", false, "run multi-core streaming payload malware scan in memory")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: void audit [-p password] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector audit [-p password] [-rules custom.yaml] [-deep] <archive>")
 		return 2
 	}
 
 	sess := engine.NewSession()
 	defer sess.Close()
+	if *rulesFile != "" {
+		if _, err := sess.RuleEngine().LoadYAMLFile(*rulesFile); err != nil {
+			fmt.Fprintf(stderr, "packvector audit: load YAML rules: %v\n", err)
+			return 1
+		}
+	}
 	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
-		fmt.Fprintf(stderr, "void audit: %v\n", err)
+		fmt.Fprintf(stderr, "packvector audit: %v\n", err)
 		return 1
+	}
+	if *deep {
+		if _, err := sess.RunDeepSecurityAudit(ctx, 0, nil); err != nil {
+			fmt.Fprintf(stderr, "packvector audit: deep scan: %v\n", err)
+			return 1
+		}
 	}
 	frame, _, _, _ := sess.ActiveLayerSnapshot()
 	rep := frame.Audit
-	fmt.Fprintf(stdout, "Security Posture: %s (entries=%d, traversals=%d, link_escapes=%d, bomb_suspects=%d)\n",
-		rep.Level, rep.TotalEntries, rep.TraversalCount, rep.LinkEscapeCount, rep.BombSuspectCount)
+	fmt.Fprintf(stdout, "Security Posture: %s (entries=%d, traversals=%d, link_escapes=%d, bomb_suspects=%d, yaml_rule_hits=%d)\n",
+		rep.Level, rep.TotalEntries, rep.TraversalCount, rep.LinkEscapeCount, rep.BombSuspectCount, rep.RuleHitCount)
 	for _, iss := range rep.Issues {
 		fmt.Fprintf(stdout, "  [%s] #%d %s: %s (%s)\n",
 			iss.Severity, iss.EntryID, iss.Path, iss.Kind, iss.Detail)
@@ -218,20 +232,20 @@ func runHash(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	pwd := fs.String("p", "", "archive password")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: void hash [-p password] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector hash [-p password] <archive>")
 		return 2
 	}
 
 	sess := engine.NewSession()
 	defer sess.Close()
 	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
-		fmt.Fprintf(stderr, "void hash: %v\n", err)
+		fmt.Fprintf(stderr, "packvector hash: %v\n", err)
 		return 1
 	}
 	frame, _, _, _ := sess.ActiveLayerSnapshot()
 	rows, err := security.AuditHashes(ctx, frame.Reader, nil, 0)
 	if err != nil {
-		fmt.Fprintf(stderr, "void hash: %v\n", err)
+		fmt.Fprintf(stderr, "packvector hash: %v\n", err)
 		return 1
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
