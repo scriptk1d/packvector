@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+package void_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/scriptk1d/void/internal/charset"
+	"github.com/scriptk1d/void/internal/cli"
+	"github.com/scriptk1d/void/internal/engine"
+	"github.com/scriptk1d/void/internal/security"
+	"github.com/scriptk1d/void/pkg/vfs"
+
+	_ "github.com/scriptk1d/void/pkg/codec/brotli"
+	_ "github.com/scriptk1d/void/pkg/codec/bzip2"
+	_ "github.com/scriptk1d/void/pkg/codec/deflate"
+	_ "github.com/scriptk1d/void/pkg/codec/gzip"
+	_ "github.com/scriptk1d/void/pkg/codec/lz4"
+	_ "github.com/scriptk1d/void/pkg/codec/s2"
+	_ "github.com/scriptk1d/void/pkg/codec/xz"
+	_ "github.com/scriptk1d/void/pkg/codec/zstd"
+
+	_ "github.com/scriptk1d/void/pkg/format/ar"
+	_ "github.com/scriptk1d/void/pkg/format/cpio"
+	_ "github.com/scriptk1d/void/pkg/format/deb"
+	_ "github.com/scriptk1d/void/pkg/format/rar"
+	_ "github.com/scriptk1d/void/pkg/format/rawstream"
+	_ "github.com/scriptk1d/void/pkg/format/rpm"
+	_ "github.com/scriptk1d/void/pkg/format/sevenz"
+	_ "github.com/scriptk1d/void/pkg/format/tar"
+	_ "github.com/scriptk1d/void/pkg/format/zip"
+)
+
+func TestMultiFormatRoundTripsAndParallelExtraction(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	srcDir := filepath.Join(tmp, "project")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payloadA := bytes.Repeat([]byte("pure-Go high-speed archive engine\n"), 4000)
+	payloadB := []byte("small configuration payload\nkey = 42\n")
+	if err := os.WriteFile(filepath.Join(srcDir, "large.txt"), payloadA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "config.toml"), payloadB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		filename string
+		codecID  string
+	}{
+		{"bundle.zip", "deflate"},
+		{"bundle-zstd.zip", "zstd"},
+		{"bundle.tar", ""},
+		{"bundle.tar.zst", "zstd"},
+		{"bundle.tar.gz", "gzip"},
+		{"bundle.tar.xz", "xz"},
+		{"bundle.tar.lz4", "lz4"},
+		{"bundle.tar.bz2", "bzip2"},
+		{"bundle.tar.br", "brotli"},
+		{"bundle.tar.s2", "s2"},
+		{"bundle.cpio.zst", "zstd"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.filename, func(t *testing.T) {
+			arcPath := filepath.Join(tmp, tc.filename)
+			_, err := engine.ExecutePack(ctx, engine.PackJob{
+				OutputPath: arcPath,
+				Inputs:     []string{srcDir},
+				WriteOpts: vfs.WriteOptions{
+					CodecID: tc.codecID,
+					Level:   3,
+				},
+			})
+			if err != nil {
+				t.Fatalf("pack %s: %v", tc.filename, err)
+			}
+
+			sess := engine.NewSession()
+			defer sess.Close()
+			if err := sess.OpenRootFile(ctx, arcPath, nil); err != nil {
+				t.Fatalf("open %s: %v", tc.filename, err)
+			}
+
+			outDir := filepath.Join(tmp, "out_"+tc.filename)
+			res, err := sess.ExtractActive(ctx, outDir, true, nil, security.RootWriterOptions{})
+			if err != nil {
+				t.Fatalf("extract %s: %v", tc.filename, err)
+			}
+			// Source already had single top-level directory "project", so SmartRoot must NOT double-nest.
+			if res.WrappedInSub {
+				t.Fatalf("expected SmartRoot WrappedInSub=false for single-root archive %s", tc.filename)
+			}
+
+			gotA, err := os.ReadFile(filepath.Join(outDir, "project", "large.txt"))
+			if err != nil || !bytes.Equal(gotA, payloadA) {
+				t.Fatalf("mismatch on large.txt for %s (err=%v)", tc.filename, err)
+			}
+			gotB, err := os.ReadFile(filepath.Join(outDir, "project", "sub", "config.toml"))
+			if err != nil || !bytes.Equal(gotB, payloadB) {
+				t.Fatalf("mismatch on sub/config.toml for %s (err=%v)", tc.filename, err)
+			}
+		})
+	}
+}
+
+func TestWinZipAE2AES256EncryptionTamperAndWrongPassword(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	secretData := bytes.Repeat([]byte("TOP-SECRET-AFDX-FIRMWARE-PAYLOAD-2026\n"), 512)
+	srcFile := filepath.Join(tmp, "firmware.bin")
+	if err := os.WriteFile(srcFile, secretData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	encZip := filepath.Join(tmp, "encrypted.zip")
+	_, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: encZip,
+		Inputs:     []string{srcFile},
+		WriteOpts: vfs.WriteOptions{
+			CodecID:    "zstd",
+			Level:      5,
+			Encryption: vfs.EncryptAES256,
+			Password:   []byte("correct-horse-battery"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("pack encrypted zip: %v", err)
+	}
+
+	// 1. Missing password must return ErrPasswordRequired.
+	sessNoPwd := engine.NewSession()
+	defer sessNoPwd.Close()
+	if err := sessNoPwd.OpenRootFile(ctx, encZip, nil); err != nil {
+		t.Fatalf("central directory of WinZip AES should open without password: %v", err)
+	}
+	if _, _, _, err := sessNoPwd.ReadEntryPreview(ctx, 0); !errors.Is(err, vfs.ErrPasswordRequired) {
+		t.Fatalf("expected ErrPasswordRequired without password, got %v", err)
+	}
+
+	// 2. Wrong password must fail fast via PWV / HMAC check with ErrInvalidPassword.
+	sessWrong := engine.NewSession()
+	defer sessWrong.Close()
+	if err := sessWrong.OpenRootFile(ctx, encZip, vfs.StaticPassword("wrong-secret")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := sessWrong.ReadEntryPreview(ctx, 0); !errors.Is(err, vfs.ErrInvalidPassword) {
+		t.Fatalf("expected ErrInvalidPassword on bad password, got %v", err)
+	}
+
+	// 3. Correct password decrypts and verifies HMAC-SHA1-80 cleanly.
+	sessOK := engine.NewSession()
+	defer sessOK.Close()
+	if err := sessOK.OpenRootFile(ctx, encZip, vfs.StaticPassword("correct-horse-battery")); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(tmp, "dec_ok")
+	if _, err := sessOK.ExtractActive(ctx, outDir, false, nil, security.RootWriterOptions{}); err != nil {
+		t.Fatalf("extract encrypted zip: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "firmware.bin"))
+	if err != nil || !bytes.Equal(got, secretData) {
+		t.Fatalf("decrypted payload mismatch (err=%v)", err)
+	}
+
+	// 4. Flipping 1 bit inside ciphertext must trip HMAC-SHA1-80 authentication and delete partial output.
+	rawZip, err := os.ReadFile(encZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Flip a byte inside the encrypted body (past local header + 16B salt + 2B PWV).
+	rawZip[110] ^= 0xFF
+	tamperedZip := filepath.Join(tmp, "tampered.zip")
+	if err := os.WriteFile(tamperedZip, rawZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sessTamper := engine.NewSession()
+	defer sessTamper.Close()
+	if err := sessTamper.OpenRootFile(ctx, tamperedZip, vfs.StaticPassword("correct-horse-battery")); err != nil {
+		t.Fatal(err)
+	}
+	tamperOut := filepath.Join(tmp, "dec_tamper")
+	if _, err := sessTamper.ExtractActive(ctx, tamperOut, false, nil, security.RootWriterOptions{}); err == nil {
+		t.Fatal("expected HMAC authentication error on tampered ciphertext, got nil")
+	}
+	if _, statErr := os.Stat(filepath.Join(tamperOut, "firmware.bin")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("expected corrupted partial file to be removed from disk, stat err=%v", statErr)
+	}
+}
+
+func TestOpenRootZipSlipSymlinkEscapeReadOnlyDirsAndBombBreaker(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Build a synthetic malicious tar archive containing ZipSlip, escaping symlink, and read-only parent directory.
+	var maliciousTar bytes.Buffer
+	tw, err := vfs.DefaultRegistry.Create(ctx, "tar", &maliciousTar, vfs.WriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedTime := time.Date(2024, 5, 10, 12, 0, 0, 0, time.UTC)
+
+	addEntry := func(p string, mode fs.FileMode, link string, data []byte) {
+		ew, cErr := tw.CreateEntry(ctx, vfs.EntryHeader{
+			Path:             p,
+			LinkTarget:       link,
+			UncompressedSize: int64(len(data)),
+			ModTime:          fixedTime,
+			Mode:             mode,
+		})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		if len(data) > 0 {
+			_, _ = ew.Write(data)
+		}
+		if err := ew.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	addEntry("../../escaped_outside.txt", 0o644, "", []byte("pwned"))
+	addEntry("evil_abs_link", fs.ModeSymlink|0o777, "/etc/passwd", nil)
+	addEntry("sub/evil_rel_link", fs.ModeSymlink|0o777, "../../../etc/shadow", nil)
+	addEntry("readonly_dir/", fs.ModeDir|0o555, "", nil)
+	addEntry("readonly_dir/legit.txt", 0o644, "", []byte("safe payload"))
+	addEntry("readonly_dir/safe_link", fs.ModeSymlink|0o777, "legit.txt", nil)
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootMemory(ctx, "malicious.tar", maliciousTar.Bytes(), nil); err != nil {
+		t.Fatal(err)
+	}
+	frame, _, _, _ := sess.ActiveLayerSnapshot()
+	if frame.Audit.Level != security.RiskBlocked || frame.Audit.TraversalCount == 0 || frame.Audit.LinkEscapeCount < 2 {
+		t.Fatalf("expected static pre-flight scanner to flag ZipSlip and symlink escapes: %+v", frame.Audit)
+	}
+
+	// Non-strict extraction neutralizes threats while safely extracting read-only dir + legitimate child + safe symlink.
+	extractRoot := filepath.Join(tmp, "sandbox", "dest")
+	res, err := sess.ExtractActive(ctx, extractRoot, false, nil, security.RootWriterOptions{
+		StrictThreats: false,
+	})
+	if err != nil {
+		t.Fatalf("safe non-strict extraction failed: %v", err)
+	}
+	if res.SkippedThreats < 3 {
+		t.Fatalf("expected >= 3 blocked threats, got %d", res.SkippedThreats)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "escaped_outside.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("ZipSlip file escaped outside target root!")
+	}
+	gotSafe, err := os.ReadFile(filepath.Join(extractRoot, "readonly_dir", "safe_link"))
+	if err != nil || string(gotSafe) != "safe payload" {
+		t.Fatalf("expected valid intra-root symlink to resolve to safe payload, got %q (err=%v)", gotSafe, err)
+	}
+	dirInfo, err := os.Stat(filepath.Join(extractRoot, "readonly_dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dirInfo.ModTime().Equal(fixedTime) {
+		t.Fatalf("expected bottom-up mtime restoration (%v), got %v", fixedTime, dirInfo.ModTime())
+	}
+	// Restore writable dir perm so t.TempDir cleanup succeeds cleanly.
+	_ = os.Chmod(filepath.Join(extractRoot, "readonly_dir"), 0o755)
+
+	// Decompression bomb test: 24 MiB of highly-compressible zeroes compressed with Zstd,
+	// extracted under a strict 10 MiB quota must trip ErrBombQuota immediately.
+	var bombZip bytes.Buffer
+	zw, err := vfs.DefaultRegistry.Create(ctx, "zip", &bombZip, vfs.WriteOptions{CodecID: "zstd", Level: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ew, err := zw.CreateEntry(ctx, vfs.EntryHeader{
+		Path:             "zero_bomb.bin",
+		UncompressedSize: 24 << 20,
+		Mode:             0o644,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(ew, io.LimitReader(zeroReader{}, 24<<20))
+	_ = ew.Close()
+	_ = zw.Close()
+
+	bombSess := engine.NewSession()
+	defer bombSess.Close()
+	if err := bombSess.OpenRootMemory(ctx, "bomb.zip", bombZip.Bytes(), nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bombSess.ExtractActive(ctx, filepath.Join(tmp, "bomb_out"), false, nil, security.RootWriterOptions{
+		MaxTotalBytes: 8 << 20,
+	})
+	if !errors.Is(err, security.ErrBombQuota) {
+		t.Fatalf("expected ErrBombQuota circuit breaker, got %v", err)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestDebianPackageAndLegacyGB18030CharsetHealer(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Verify GB18030 raw bytes ("\xd6\xd0\xce\xc4\xb2\xe2\xca\xd4.txt") auto-detect and decode without disk I/O.
+	gbkRaw := []byte{0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4, '.', 't', 'x', 't'}
+	expectedUTF8 := "\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x8b\xe8\xaf\x95.txt"
+
+	entries := []vfs.Entry{
+		{ID: 0, RawName: gbkRaw, Path: string(gbkRaw)},
+	}
+	resolved, changed := charset.ApplyEntries(entries, charset.EncodingAuto)
+	if resolved != charset.EncodingGB18030 || changed != 1 || entries[0].Path != expectedUTF8 {
+		t.Fatalf("expected GB18030 auto-decode to UTF-8, got enc=%s changed=%d path=%x",
+			resolved, changed, []byte(entries[0].Path))
+	}
+
+	// 2. Build a synthetic Debian .deb package (ar container with debian-binary + control.tar.gz + data.tar.zst).
+	var ctrlTar, dataTar, debBuf bytes.Buffer
+	ctrlBody := []byte("Package: void\nVersion: 0.1\n")
+	cw, err := vfs.DefaultRegistry.Create(ctx, "tar", &ctrlTar, vfs.WriteOptions{CodecID: "gzip", Level: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cew, err := cw.CreateEntry(ctx, vfs.EntryHeader{Path: "control", UncompressedSize: int64(len(ctrlBody)), Mode: 0o644})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cew.Write(ctrlBody)
+	if err := cew.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dataBody := []byte("#!/bin/sh\n")
+	dw, err := vfs.DefaultRegistry.Create(ctx, "tar", &dataTar, vfs.WriteOptions{CodecID: "zstd", Level: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dew, err := dw.CreateEntry(ctx, vfs.EntryHeader{Path: "usr/bin/void", UncompressedSize: int64(len(dataBody)), Mode: 0o755})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = dew.Write(dataBody)
+	if err := dew.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	arW, err := vfs.DefaultRegistry.Create(ctx, "ar", &debBuf, vfs.WriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAr := func(name string, b []byte) {
+		w, _ := arW.CreateEntry(ctx, vfs.EntryHeader{Path: name, UncompressedSize: int64(len(b)), Mode: 0o644})
+		_, _ = w.Write(b)
+		_ = w.Close()
+	}
+	writeAr("debian-binary", []byte("2.0\n"))
+	writeAr("control.tar.gz", ctrlTar.Bytes())
+	writeAr("data.tar.zst", dataTar.Bytes())
+	_ = arW.Close()
+
+	debSess := engine.NewSession()
+	defer debSess.Close()
+	if err := debSess.OpenRootMemory(ctx, "void_0.1_amd64.deb", debBuf.Bytes(), nil); err != nil {
+		t.Fatalf("open .deb: %v", err)
+	}
+	frame, caps, _, _ := debSess.ActiveLayerSnapshot()
+	if caps.FormatID != "deb" || len(frame.Entries) != 2 {
+		t.Fatalf("expected deb format with 2 merged entries, got caps=%+v entries=%+v", caps, frame.Entries)
+	}
+
+	// 3. Headless CLI end-to-end verification.
+	tmp := t.TempDir()
+	debFile := filepath.Join(tmp, "void_0.1_amd64.deb")
+	_ = os.WriteFile(debFile, debBuf.Bytes(), 0o644)
+
+	var out, errOut bytes.Buffer
+	if code := cli.Run(ctx, []string{"ls", debFile}, &out, &errOut); code != 0 {
+		t.Fatalf("cli ls failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "DEBIAN/control") || !strings.Contains(out.String(), "usr/bin/void") {
+		t.Fatalf("unexpected cli ls output:\n%s", out.String())
+	}
+}
