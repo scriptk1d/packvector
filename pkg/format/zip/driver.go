@@ -188,6 +188,9 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		}
 		wg.Wait()
 	}
+	if opts.OnEntryIndexed != nil && n > 0 {
+		opts.OnEntryIndexed(n)
+	}
 
 	return &archiveReader{
 		zr:       zr,

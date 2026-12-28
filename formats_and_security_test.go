@@ -561,6 +561,33 @@ file:
 	if len(rootRows) != 6 {
 		t.Fatalf("expected O(1) root QueryRows to return 6 top directories, got %d", len(rootRows))
 	}
+
+	// 3. Verify OpenRootFileWithProgress emits live progress updates and supports instant cancellation.
+	tmpFile := filepath.Join(t.TempDir(), "monorepo.tar")
+	if err := os.WriteFile(tmpFile, largeTar.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	progSess := engine.NewSession()
+	defer progSess.Close()
+	var stages []string
+	var maxEntriesSeen int
+	if err := progSess.OpenRootFileWithProgress(ctx, tmpFile, nil, func(p engine.LoadProgress) {
+		stages = append(stages, p.Stage)
+		if p.EntriesFound > maxEntriesSeen {
+			maxEntriesSeen = p.EntriesFound
+		}
+	}); err != nil {
+		t.Fatalf("OpenRootFileWithProgress failed: %v", err)
+	}
+	if len(stages) < 3 || maxEntriesSeen != 12000 {
+		t.Fatalf("expected multi-stage progress reaching 12000 entries, got stages=%d maxEntries=%d", len(stages), maxEntriesSeen)
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := progSess.OpenRootFileWithProgress(cancelCtx, tmpFile, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled context to abort OpenRootFileWithProgress immediately, got %v", err)
+	}
 }
 
 func fmtTokens(n int) string {

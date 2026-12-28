@@ -55,6 +55,8 @@ type OpenOptions struct {
 	Concurrency     int
 	MaxBombRatio    float64
 	MaxTotalExtract int64
+	// OnEntryIndexed is optionally invoked periodically while drivers scan archive headers.
+	OnEntryIndexed func(entriesCount int)
 }
 
 // WriteOptions configures compression, concurrency, encryption, and volume splitting.

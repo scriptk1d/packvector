@@ -51,7 +51,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		archName: opts.Name,
 		pwdProv:  opts.Password,
 	}
-	if err := ar.indexEntries(ctx); err != nil {
+	if err := ar.indexEntries(ctx, opts.OnEntryIndexed); err != nil {
 		return nil, err
 	}
 	return ar, nil
@@ -76,7 +76,7 @@ func (r *archiveReader) newDecoder(pwd string) (*rardecode.Reader, error) {
 	return rardecode.NewReader(io.NewSectionReader(r.src, 0, r.size), rOpts...)
 }
 
-func (r *archiveReader) indexEntries(ctx context.Context) error {
+func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) error {
 	dec, err := r.newDecoder(r.activePwd)
 	if err != nil {
 		return err
@@ -101,12 +101,18 @@ func (r *archiveReader) indexEntries(ctx context.Context) error {
 			return err
 		}
 		list = append(list, rarHeaderToEntry(vfs.EntryID(len(list)), hdr))
+		if onIndexed != nil && len(list)&255 == 0 {
+			onIndexed(len(list))
+		}
 		if hdr.Solid {
 			r.hasSolid = true
 		}
 		if hdr.HeaderEncrypted {
 			r.headerCrypted = true
 		}
+	}
+	if onIndexed != nil && len(list) > 0 {
+		onIndexed(len(list))
 	}
 	r.entries = list
 	return nil

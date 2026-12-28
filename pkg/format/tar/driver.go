@@ -124,7 +124,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		streamCodec: streamCodec,
 		concurrency: opts.Concurrency,
 	}
-	if err := ar.indexEntries(ctx); err != nil {
+	if err := ar.indexEntries(ctx, opts.OnEntryIndexed); err != nil {
 		return nil, err
 	}
 	return ar, nil
@@ -150,7 +150,7 @@ func (r *archiveReader) newTarStream() (*stdtar.Reader, io.Closer, error) {
 	return stdtar.NewReader(rc), rc, nil
 }
 
-func (r *archiveReader) indexEntries(ctx context.Context) error {
+func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) error {
 	tr, closer, err := r.newTarStream()
 	if err != nil {
 		return err
@@ -218,6 +218,12 @@ func (r *archiveReader) indexEntries(ctx context.Context) error {
 			Flags:            flags,
 			Xattrs:           xattrs,
 		})
+		if onIndexed != nil && len(list)&255 == 0 {
+			onIndexed(len(list))
+		}
+	}
+	if onIndexed != nil && len(list) > 0 {
+		onIndexed(len(list))
 	}
 	r.entries = list
 	return nil

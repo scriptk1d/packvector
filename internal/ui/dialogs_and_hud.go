@@ -448,7 +448,7 @@ func (wb *Workbench) runWorkbenchExtract(dest string) {
 		return
 	}
 	smart := wb.ExtractSmartRoot.Peek()
-	frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
+	meta, _, _, ok := wb.Session.ActiveLayerMeta()
 	if !ok {
 		return
 	}
@@ -466,13 +466,13 @@ func (wb *Workbench) runWorkbenchExtract(dest string) {
 	}
 
 	jobID := wb.XferQueue.Enqueue(transfer.Job{
-		Title:      "Extract " + frame.Name,
+		Title:      "Extract " + meta.Name,
 		Subtitle:   "-> " + dest,
 		Direction:  transfer.DirDownload,
-		BytesTotal: max(frame.Audit.TotalUncompressed, 1),
+		BytesTotal: max(meta.Audit.TotalUncompressed, 1),
 		Status:     transfer.StatusRunning,
 	})
-	wb.StatusText.Set(fmt.Sprintf("Extracting %s -> %s ...", frame.Name, dest))
+	wb.StatusText.Set(fmt.Sprintf("Extracting %s -> %s ...", meta.Name, dest))
 
 	go func() {
 		start := time.Now()
@@ -503,13 +503,13 @@ func (wb *Workbench) runWorkbenchExtract(dest string) {
 				wb.StatusText.Set("Extract failed: " + err.Error())
 				return
 			}
-			wb.XferQueue.UpdateProgress(jobID, max(frame.Audit.TotalUncompressed, 1), 0)
+			wb.XferQueue.UpdateProgress(jobID, max(meta.Audit.TotalUncompressed, 1), 0)
 			wb.ToastMgr.Push(
 				"Extraction Complete",
 				fmt.Sprintf("Saved to %s in %s", res.FinalDestDir, elapsed.Round(time.Millisecond)),
 				feedback.ToneSuccess,
 			)
-			wb.StatusText.Set(fmt.Sprintf("Extracted %s -> %s (%s)", frame.Name, res.FinalDestDir, elapsed.Round(time.Millisecond)))
+			wb.StatusText.Set(fmt.Sprintf("Extracted %s -> %s (%s)", meta.Name, res.FinalDestDir, elapsed.Round(time.Millisecond)))
 		})
 	}()
 }
@@ -871,6 +871,18 @@ func CaptureVerificationScreenshots(outDir string) error {
 	// 06: Square-cornered Quick-Extract HUD
 	hud := NewHUDCapsuleState("linux-6.12.8.tar.zst", ".")
 	if err := savePNG("06-quick-extract-hud.png", hud.RenderView, 440, 132); err != nil {
+		return err
+	}
+
+	// 07: Live non-blocking Archive Loading Progress Bar overlay
+	wbLoad := NewWorkbench("", ViewBrowser)
+	defer wbLoad.Session.Close()
+	wbLoad.LoadingActive.Set(true)
+	wbLoad.LoadingTitle.Set("Loading linux-6.12.8-source.tar.zst")
+	wbLoad.LoadingStage.Set("Reading & decompressing archive headers...")
+	wbLoad.LoadingPercent.Set(64.0)
+	wbLoad.LoadingDetail.Set("198.4 MB / 310.0 MB · 54,784 entries indexed")
+	if err := savePNG("07-nonblocking-loading-progress.png", wbLoad.RenderRootView, w, h); err != nil {
 		return err
 	}
 

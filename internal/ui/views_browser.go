@@ -53,6 +53,7 @@ var (
 // RenderRootView builds the square-cornered, freely composable GPU workbench tree.
 func (wb *Workbench) RenderRootView() {
 	wb.UICtx = ui.Current()
+	wb.StartPendingInitialArchive()
 	nothing.BindThemeAndZoom(wb.ThemeMgr, wb.ZoomCtrl)
 	wb.mountCommandPalette()
 
@@ -61,6 +62,10 @@ func (wb *Workbench) RenderRootView() {
 			wb.HandleDroppedPaths(paths)
 		}).
 		OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods == 0 && ev.Key == ui.KeyEscape && wb.LoadingActive.Peek() {
+				wb.CancelActiveLoad()
+				return true
+			}
 			return wb.Keys.Dispatch(ev.Mods, ev.Key, func(actionID string) bool {
 				switch actionID {
 				case "command_palette":
@@ -106,11 +111,14 @@ func (wb *Workbench) RenderRootView() {
 				ShowWinChrome: runtime.GOOS != "darwin",
 				CenterTitle: func() string {
 					_ = wb.ArchiveEpoch.Get()
-					frame, caps, _, ok := wb.Session.ActiveLayerSnapshot()
+					if wb.LoadingActive.Get() {
+						return wb.LoadingTitle.Get()
+					}
+					meta, caps, _, ok := wb.Session.ActiveLayerMeta()
 					if !ok {
 						return "PackVector Archiver"
 					}
-					return fmt.Sprintf("%s [%s]", frame.Name, strings.ToUpper(caps.FormatID))
+					return fmt.Sprintf("%s [%s]", meta.Name, strings.ToUpper(caps.FormatID))
 				},
 				Menus: []window.MenuSpec{
 					{Label: "Archive", Populate: func(m *ui.Menu) {
@@ -169,6 +177,7 @@ func (wb *Workbench) RenderRootView() {
 			})
 
 			wb.renderUnifiedTopToolbar()
+			wb.renderTopActivityProgressStrip()
 
 			// Main composable split + floating window host viewport
 			ui.Box().Style(
@@ -196,6 +205,7 @@ func (wb *Workbench) RenderRootView() {
 				})
 
 				wb.renderSquareFloatingLayer()
+				wb.renderArchiveLoadingOverlay()
 			})
 
 			wb.renderBottomStatusBar()
@@ -239,7 +249,7 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 			ui.Dynamic(func() {
 				_ = wb.ArchiveEpoch.Get()
 				curDir := wb.CurrentDir.Get()
-				frame, caps, stackNames, ok := wb.Session.ActiveLayerSnapshot()
+				meta, caps, stackNames, ok := wb.Session.ActiveLayerMeta()
 				if !ok {
 					ui.Row().Style(
 						s.Width(s.Fill),
@@ -251,7 +261,11 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						s.BorderWidth(1),
 						s.BorderColor(s.Palette.Border),
 					).Children(func() {
-						ui.Text("Drop archive anywhere or click Open").
+						msg := "Drop archive anywhere or click Open"
+						if wb.LoadingActive.Get() {
+							msg = wb.LoadingTitle.Get() + " — " + wb.LoadingStage.Get()
+						}
+						ui.Text(msg).
 							Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 					})
 					return
@@ -321,10 +335,10 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						if caps.Topology.IsSolid() {
 							badge.Status("Solid", badge.ToneAccent)
 						}
-						if frame.Audit.Level == security.RiskBlocked {
+						if meta.Audit.Level == security.RiskBlocked {
 							badge.Status("Threat", badge.ToneDanger)
 						} else {
-							badge.Pill(frame.Charset, badge.ToneNeutral)
+							badge.Pill(meta.Charset, badge.ToneNeutral)
 						}
 					})
 				})
@@ -1173,15 +1187,21 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 }
 
 func (wb *Workbench) drillIntoNestedAsync(r engine.EntryRow) {
-	if wb.UICtx == nil {
+	if wb.MainWin == nil {
 		if err := wb.Session.DrillIntoNested(context.Background(), r.ID, nil); err == nil {
 			wb.ToastMgr.Push("Mounted Nested Archive", r.Name+" opened in memory (0 temp files)", feedback.ToneSuccess)
 			wb.afterLayerChanged()
 		}
 		return
 	}
+	ctx, seq := wb.beginLoadOperation("Mounting nested "+r.Name, "Streaming nested archive into memory...")
 	go func() {
-		err := wb.Session.DrillIntoNested(context.Background(), r.ID, wb.InteractivePasswordProvider())
+		err := wb.Session.DrillIntoNestedWithProgress(ctx, r.ID, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
+			wb.updateLoadProgress(seq, p)
+		})
+		if !wb.finishLoadOperation(seq) {
+			return
+		}
 		wb.postUI(func() {
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
@@ -1193,6 +1213,101 @@ func (wb *Workbench) drillIntoNestedAsync(r engine.EntryRow) {
 			wb.afterLayerChanged()
 		})
 	}()
+}
+
+// renderTopActivityProgressStrip renders a 3px square accent progress bar beneath the top toolbar
+// during archive loading, nested mounting, or multi-core stream security auditing.
+func (wb *Workbench) renderTopActivityProgressStrip() {
+	ui.Show(func() bool { return wb.LoadingActive.Get() || wb.AuditRunning.Get() }, func() {
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(3),
+			s.Shrink(0),
+			s.Background(s.Palette.Background),
+		).Children(func() {
+			ui.Box().Style(
+				s.Height(s.Fill),
+				s.Background(s.Palette.Accent),
+				s.Dynamic(func() s.Attr {
+					pct := wb.LoadingPercent.Get()
+					if !wb.LoadingActive.Get() {
+						pct = wb.AuditProgressPct.Get()
+					}
+					return s.Width(s.Percent(min(max(pct, 3), 100)))
+				}),
+			)
+		})
+	})
+}
+
+// renderArchiveLoadingOverlay displays a non-blocking square-cornered loading progress card
+// with real-time percentage, byte/entry counters, and 1-click Cancel while mounting large archives.
+func (wb *Workbench) renderArchiveLoadingOverlay() {
+	ui.Show(wb.LoadingActive.Get, func() {
+		ui.Box().
+			PassThrough(false).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.RGBA(0, 0, 0, 0.44)),
+			).
+			Children(func() {
+				ui.Column().Style(
+					s.Width(460),
+					s.MaxWidth(s.Percent(90)),
+					s.Padding(18, 22),
+					s.Gap(10),
+					s.Radius(0),
+					s.Background(s.Palette.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Accent),
+					s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.48)}),
+				).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Icon(icons.ArchiveZip).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent), s.Shrink(0))
+							ui.Text(func() string { return wb.LoadingTitle.Get() }).
+								Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+						})
+						ui.Text(func() string { return fmt.Sprintf("%.0f%%", wb.LoadingPercent.Get()) }).
+							Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent), s.Shrink(0))
+					})
+
+					// Crisp square-cornered progress bar track + fill
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Height(8),
+						s.Radius(0),
+						s.Background(s.Palette.Background),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+					).Children(func() {
+						ui.Box().Style(
+							s.Height(s.Fill),
+							s.Radius(0),
+							s.Background(s.Palette.Accent),
+							s.Dynamic(func() s.Attr {
+								return s.Width(s.Percent(min(max(wb.LoadingPercent.Get(), 2), 100)))
+							}),
+						)
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Text(func() string { return wb.LoadingStage.Get() }).
+								Style(s.FontSize(11), s.TextColor(s.Palette.Text), s.SingleLine(true))
+							ui.Text(func() string { return wb.LoadingDetail.Get() }).
+								Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+						})
+						renderSquareToolbarButton("Cancel (Esc)", "Abort loading archive", icons.Close, false, func() {
+							wb.CancelActiveLoad()
+						})
+					})
+				})
+			})
+	})
 }
 
 func renderSquareCheck(checked bool, label string, onClick func()) {
@@ -1248,6 +1363,15 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 					})
 				})
 			}
+
+			ui.Show(wb.PreviewLoading.Get, func() {
+				ui.Column().Style(
+					s.Width(s.Fill), s.Padding(6, 10), s.Gap(4),
+					s.Background(s.Palette.Background), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+				).Children(func() {
+					feedback.Progress(45, feedback.ToneAccent, "Streaming entry preview in background...")
+				})
+			})
 
 			ui.Box().Style(
 				s.Width(s.Fill),
@@ -1312,13 +1436,17 @@ func (wb *Workbench) renderInlinePreviewPane(inFloating bool) {
 				ui.Dynamic(func() {
 					_ = wb.ArchiveEpoch.Get()
 					fid := wb.FocusedID.Get()
-					frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
-					if !ok || fid < 0 || fid >= len(frame.Entries) {
+					if fid < 0 {
 						ui.Text("Select an entry to inspect physical offset, solid stream ID, CRC-32, and POSIX mode.").
 							Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 						return
 					}
-					e := frame.Entries[fid]
+					e, ok := wb.Session.EntryAt(vfs.EntryID(fid))
+					if !ok {
+						ui.Text("Select an entry to inspect physical offset, solid stream ID, CRC-32, and POSIX mode.").
+							Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+						return
+					}
 					inspector.PropertyGrid([]inspector.PropertyGroup{
 						{
 							ID:    "vfs-meta",

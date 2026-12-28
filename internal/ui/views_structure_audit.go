@@ -105,13 +105,12 @@ func (wb *Workbench) renderStructureView() {
 		// Upper row: KPI metrics + Directory Footprint Donut + File Extension BarChart
 		ui.Dynamic(func() {
 			_ = wb.ArchiveEpoch.Get()
-			frame, caps, stackNames, ok := wb.Session.ActiveLayerSnapshot()
+			meta, caps, stackNames, ok := wb.Session.ActiveLayerMeta()
 			if !ok {
 				ui.Text("Open an archive to inspect space and compression efficiency.").
 					Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				return
 			}
-			_, regFiles, totalDirs, _ := wb.Session.ActiveStats()
 			byDir, byExt := wb.Session.SpaceBreakdown(6)
 			byCodec := wb.Session.CodecBreakdown(4)
 
@@ -128,14 +127,14 @@ func (wb *Workbench) renderStructureView() {
 				ui.Column().Style(s.Width(256), s.Shrink(0), s.Gap(8)).Children(func() {
 					renderSquareMetricBox(
 						"UNCOMPRESSED PAYLOAD",
-						explorer.FormatSize(frame.Audit.TotalUncompressed),
-						fmt.Sprintf("%d files · %d folders · %s", regFiles, totalDirs, caps.Topology.String()),
+						explorer.FormatSize(meta.Audit.TotalUncompressed),
+						fmt.Sprintf("%d files · %d folders · %s", meta.RegularFiles, meta.TotalDirs, caps.Topology.String()),
 						s.Hex("#3b82f6"),
 					)
 					savedRatio := "Streamed"
-					if frame.Audit.TotalCompressed > 0 && frame.Audit.TotalUncompressed > 0 {
-						pct := (1.0 - float64(frame.Audit.TotalCompressed)/float64(frame.Audit.TotalUncompressed)) * 100.0
-						savedRatio = fmt.Sprintf("%s (%.1f%% saved)", explorer.FormatSize(frame.Audit.TotalCompressed), max(pct, 0))
+					if meta.Audit.TotalCompressed > 0 && meta.Audit.TotalUncompressed > 0 {
+						pct := (1.0 - float64(meta.Audit.TotalCompressed)/float64(meta.Audit.TotalUncompressed)) * 100.0
+						savedRatio = fmt.Sprintf("%s (%.1f%% saved)", explorer.FormatSize(meta.Audit.TotalCompressed), max(pct, 0))
 					}
 					renderSquareMetricBox(
 						"COMPRESSED FOOTPRINT",
@@ -165,7 +164,7 @@ func (wb *Workbench) renderStructureView() {
 							chart.DonutChart(donutSlices, chart.DonutChartOptions{
 								Diameter:    112,
 								Thickness:   18,
-								CenterTitle: explorer.FormatSize(frame.Audit.TotalUncompressed),
+								CenterTitle: explorer.FormatSize(meta.Audit.TotalUncompressed),
 								CenterSub:   "Total",
 								FormatValue: func(v float64) string { return explorer.FormatSize(int64(v)) },
 							})
@@ -331,7 +330,7 @@ func (wb *Workbench) renderAuditView() {
 			ui.Dynamic(func() {
 				_ = wb.ArchiveEpoch.Get()
 				_ = wb.RulesEpoch.Get()
-				frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
+				meta, _, _, ok := wb.Session.ActiveLayerMeta()
 				if !ok {
 					feedback.Alert(
 						"YAML Malware & Archive Security Engine Ready",
@@ -341,7 +340,7 @@ func (wb *Workbench) renderAuditView() {
 					)
 					return
 				}
-				rep := frame.Audit
+				rep := meta.Audit
 				tone := feedback.ToneSuccess
 				title := "Security & YAML Malware Gate: CLEAN"
 				msg := fmt.Sprintf(
@@ -634,13 +633,31 @@ func (wb *Workbench) renderAuditView() {
 							input.Select(encOpts, wb.CharsetChoice, input.SelectOptions{Width: 136, Height: 26})
 							renderSquareToolbarButton("Apply Charset", "Re-decode archive filenames in memory", nil, true, func() {
 								chosen := wb.CharsetChoice.Peek()
-								resolved, changed := wb.Session.SetCharset(chosen)
-								wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
-								wb.ToastMgr.Push(
-									"Filename Charset Applied",
-									fmt.Sprintf("Decoded headers as %s (%d paths updated, 0 disk I/O)", resolved, changed),
-									feedback.ToneSuccess,
-								)
+								if wb.MainWin == nil {
+									resolved, changed := wb.Session.SetCharset(chosen)
+									wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+									wb.ToastMgr.Push(
+										"Filename Charset Applied",
+										fmt.Sprintf("Decoded headers as %s (%d paths updated, 0 disk I/O)", resolved, changed),
+										feedback.ToneSuccess,
+									)
+									return
+								}
+								_, seq := wb.beginLoadOperation("Applying Charset "+chosen, "Transcoding filenames & rebuilding VFS directory index...")
+								go func() {
+									resolved, changed := wb.Session.SetCharset(chosen)
+									if !wb.finishLoadOperation(seq) {
+										return
+									}
+									wb.postUI(func() {
+										wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+										wb.ToastMgr.Push(
+											"Filename Charset Applied",
+											fmt.Sprintf("Decoded headers as %s (%d paths updated, 0 disk I/O)", resolved, changed),
+											feedback.ToneSuccess,
+										)
+									})
+								}()
 							})
 						})
 					},
@@ -648,11 +665,10 @@ func (wb *Workbench) renderAuditView() {
 						ui.Dynamic(func() {
 							_ = wb.ArchiveEpoch.Get()
 							targetEnc := wb.CharsetChoice.Get()
-							frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
+							beforeTxt, afterTxt, resolved, ok := wb.Session.PreviewCharsetDiff(targetEnc, 20)
 							if !ok {
 								return
 							}
-							beforeTxt, afterTxt, resolved := charset.PreviewDiff(frame.Entries, targetEnc, 20)
 							inspector.DiffViewer(beforeTxt, afterTxt, inspector.DiffOptions{
 								Title:     fmt.Sprintf("Current Decoded Paths vs %s Preview", resolved),
 								SplitView: true,

@@ -70,9 +70,10 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 
 		sec := io.NewSectionReader(r, m.offset, m.size)
 		subAr, err := vfs.DefaultRegistry.Open(ctx, sec, vfs.OpenOptions{
-			Name:        m.name,
-			Size:        m.size,
-			Concurrency: opts.Concurrency,
+			Name:           m.name,
+			Size:           m.size,
+			Concurrency:    opts.Concurrency,
+			OnEntryIndexed: opts.OnEntryIndexed,
 		})
 		if err != nil {
 			for _, sr := range subReaders {

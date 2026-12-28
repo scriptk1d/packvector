@@ -105,10 +105,25 @@ type Workbench struct {
 	CharsetChoice *ui.Signal[string]
 
 	// Zero-temp-file inline/floating preview signals
-	PreviewKind  *ui.Signal[PreviewKind]
-	PreviewTitle *ui.Signal[string]
-	PreviewLang  *ui.Signal[string]
-	PreviewText  *ui.Signal[string]
+	PreviewLoading *ui.Signal[bool]
+	PreviewKind    *ui.Signal[PreviewKind]
+	PreviewTitle   *ui.Signal[string]
+	PreviewLang    *ui.Signal[string]
+	PreviewText    *ui.Signal[string]
+	previewMu      sync.Mutex
+	previewCancel  context.CancelFunc
+
+	// Non-blocking archive loading / indexing progress bar signals
+	LoadingActive  *ui.Signal[bool]
+	LoadingTitle   *ui.Signal[string]
+	LoadingStage   *ui.Signal[string]
+	LoadingPercent *ui.Signal[float32]
+	LoadingDetail  *ui.Signal[string]
+	loadMu         sync.Mutex
+	loadCancel     context.CancelFunc
+	loadSeq        uint64
+	initialPending string
+	initialOnce    sync.Once
 
 	// YAML malware & stream integrity audit signals
 	HashRows          *ui.Signal[[]security.HashAuditRow]
@@ -231,10 +246,18 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		FocusedID:     ui.NewSignal(-1),
 		CharsetChoice: ui.NewSignal(charset.EncodingAuto),
 
-		PreviewKind:  ui.NewSignal(PreviewEmpty),
-		PreviewTitle: ui.NewSignal("No entry selected"),
-		PreviewLang:  ui.NewSignal("text"),
-		PreviewText:  ui.NewSignal(""),
+		PreviewLoading: ui.NewSignal(false),
+		PreviewKind:    ui.NewSignal(PreviewEmpty),
+		PreviewTitle:   ui.NewSignal("No entry selected"),
+		PreviewLang:    ui.NewSignal("text"),
+		PreviewText:    ui.NewSignal(""),
+
+		LoadingActive:  ui.NewSignal(false),
+		LoadingTitle:   ui.NewSignal(""),
+		LoadingStage:   ui.NewSignal(""),
+		LoadingPercent: ui.NewSignal[float32](0),
+		LoadingDetail:  ui.NewSignal(""),
+		initialPending: strings.TrimSpace(initialArchivePath),
 
 		HashRows:          ui.NewSignalFunc([]security.HashAuditRow(nil), nil),
 		AuditRunning:      ui.NewSignal(false),
@@ -268,15 +291,112 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		wb.ApplyWorkspacePreset(startView)
 	}
 
-	if initialArchivePath != "" {
-		wb.LastDir = filepath.Dir(initialArchivePath)
-		if err := wb.Session.OpenRootFile(context.Background(), initialArchivePath, nil); err != nil {
-			wb.StatusText.Set(fmt.Sprintf("Encrypted or unreadable archive %s: %v", filepath.Base(initialArchivePath), err))
-		} else {
-			wb.afterLayerChanged()
-		}
+	if wb.initialPending != "" {
+		wb.LastDir = filepath.Dir(wb.initialPending)
 	}
 	return wb
+}
+
+// StartPendingInitialArchive launches asynchronous loading of any CLI-supplied archive path
+// right after the main window mounts so startup never freezes before rendering.
+func (wb *Workbench) StartPendingInitialArchive() {
+	wb.initialOnce.Do(func() {
+		if wb.initialPending != "" {
+			wb.OpenArchivePathAsync(wb.initialPending)
+		}
+	})
+}
+
+func (wb *Workbench) beginLoadOperation(title, initialStage string) (context.Context, uint64) {
+	wb.loadMu.Lock()
+	if wb.loadCancel != nil {
+		wb.loadCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	wb.loadCancel = cancel
+	wb.loadSeq++
+	seq := wb.loadSeq
+	wb.loadMu.Unlock()
+
+	wb.postUI(func() {
+		wb.LoadingTitle.Set(title)
+		wb.LoadingStage.Set(initialStage)
+		wb.LoadingPercent.Set(2)
+		wb.LoadingDetail.Set("Preparing worker pipeline...")
+		wb.LoadingActive.Set(true)
+		wb.StatusText.Set(title + " — " + initialStage)
+	})
+	return ctx, seq
+}
+
+func (wb *Workbench) updateLoadProgress(seq uint64, p engine.LoadProgress) {
+	wb.loadMu.Lock()
+	stillCurrent := wb.loadSeq == seq
+	wb.loadMu.Unlock()
+	if !stillCurrent {
+		return
+	}
+
+	var detailParts []string
+	if p.BytesTotal > 0 {
+		detailParts = append(detailParts, fmt.Sprintf("%s / %s", explorer.FormatSize(p.BytesRead), explorer.FormatSize(p.BytesTotal)))
+	} else if p.BytesRead > 0 {
+		detailParts = append(detailParts, explorer.FormatSize(p.BytesRead))
+	}
+	if p.EntriesFound > 0 {
+		detailParts = append(detailParts, fmt.Sprintf("%d entries indexed", p.EntriesFound))
+	}
+	detail := strings.Join(detailParts, " · ")
+	if detail == "" {
+		detail = "Streaming in background..."
+	}
+
+	wb.postUI(func() {
+		wb.loadMu.Lock()
+		active := wb.loadSeq == seq
+		wb.loadMu.Unlock()
+		if !active {
+			return
+		}
+		wb.LoadingStage.Set(p.Stage)
+		wb.LoadingPercent.Set(min(max(p.Percent, 1), 100))
+		wb.LoadingDetail.Set(detail)
+	})
+}
+
+func (wb *Workbench) finishLoadOperation(seq uint64) bool {
+	wb.loadMu.Lock()
+	stillCurrent := wb.loadSeq == seq
+	if stillCurrent {
+		wb.loadCancel = nil
+	}
+	wb.loadMu.Unlock()
+	if !stillCurrent {
+		return false
+	}
+	wb.postUI(func() {
+		wb.LoadingActive.Set(false)
+		wb.LoadingPercent.Set(0)
+	})
+	return true
+}
+
+// CancelActiveLoad aborts any in-flight archive open, nested mount, or charset re-indexing job immediately.
+func (wb *Workbench) CancelActiveLoad() {
+	wb.loadMu.Lock()
+	cancel := wb.loadCancel
+	wb.loadCancel = nil
+	wb.loadSeq++
+	wb.loadMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	wb.postUI(func() {
+		wb.LoadingActive.Set(false)
+		wb.LoadingPercent.Set(0)
+		wb.StatusText.Set("Loading canceled")
+	})
 }
 
 // MountSampleArchive mounts the synthetic multi-layer archive in memory (used exclusively by unit tests and -screenshots).
@@ -402,23 +522,28 @@ func (wb *Workbench) TriggerNativeOpenArchive() {
 	}()
 }
 
-// OpenArchivePathAsync mounts filePath on a worker goroutine, prompting for a password ONLY if required.
+// OpenArchivePathAsync mounts filePath on a worker goroutine with live byte & entry progress,
+// keeping the UI completely responsive and prompting for a password ONLY if required.
 func (wb *Workbench) OpenArchivePathAsync(filePath string) {
 	cleanPath := filepath.Clean(strings.TrimSpace(filePath))
 	if cleanPath == "" {
 		return
 	}
 	wb.LastDir = filepath.Dir(cleanPath)
-	wb.postUI(func() {
-		wb.StatusText.Set("Opening " + filepath.Base(cleanPath) + "...")
-	})
+	baseName := filepath.Base(cleanPath)
+	ctx, seq := wb.beginLoadOperation("Loading "+baseName, "Probing archive container...")
 
-	go func() {
-		err := wb.Session.OpenRootFile(context.Background(), cleanPath, wb.InteractivePasswordProvider())
+	run := func() {
+		err := wb.Session.OpenRootFileWithProgress(ctx, cleanPath, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
+			wb.updateLoadProgress(seq, p)
+		})
+		if !wb.finishLoadOperation(seq) {
+			return
+		}
 		wb.postUI(func() {
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
-					wb.StatusText.Set("Archive unlock canceled")
+					wb.StatusText.Set("Loading canceled")
 					return
 				}
 				wb.ToastMgr.Push("Open Failed", err.Error(), feedback.ToneDanger)
@@ -427,12 +552,19 @@ func (wb *Workbench) OpenArchivePathAsync(filePath string) {
 			}
 			wb.afterLayerChanged()
 		})
-	}()
+	}
+
+	if wb.MainWin == nil {
+		run()
+		return
+	}
+	go run()
 }
 
-// HandleDroppedPaths routes files or directories dropped anywhere on the window:
+// HandleDroppedPaths routes files or directories dropped anywhere on the window off the UI thread
+// so statting, format probing, or directory size estimation never blocks rendering:
 //   - .yaml / .yml -> imports security rules immediately
-//   - Single archive file (when Pack sheet is closed) -> mounts archive immediately
+//   - Single archive file (when Pack sheet is closed) -> mounts archive with live progress bar
 //   - Otherwise -> adds files/folders to the visual Pack sheet
 func (wb *Workbench) HandleDroppedPaths(paths []string) {
 	var cleaned []string
@@ -445,21 +577,33 @@ func (wb *Workbench) HandleDroppedPaths(paths []string) {
 		return
 	}
 
-	if !wb.PackModal.Peek() && len(cleaned) == 1 {
-		single := cleaned[0]
-		lower := strings.ToLower(single)
-		if strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
-			wb.ImportYAMLRulesFromPath(single)
-			return
+	packAlreadyOpen := wb.PackModal.Peek()
+	process := func() {
+		if !packAlreadyOpen && len(cleaned) == 1 {
+			single := cleaned[0]
+			lower := strings.ToLower(single)
+			if strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
+				wb.ImportYAMLRulesFromPath(single)
+				return
+			}
+			if info, err := os.Stat(single); err == nil && !info.IsDir() && looksOpenableArchive(single) {
+				wb.OpenArchivePathAsync(single)
+				return
+			}
 		}
-		if info, err := os.Stat(single); err == nil && !info.IsDir() && looksOpenableArchive(single) {
-			wb.OpenArchivePathAsync(single)
-			return
-		}
+
+		newItems := statPackSourceItems(cleaned)
+		wb.postUI(func() {
+			wb.mergePackSourceItems(newItems)
+			wb.PackModal.Set(true)
+		})
 	}
 
-	wb.AddPackSourcePaths(cleaned)
-	wb.PackModal.Set(true)
+	if wb.MainWin == nil {
+		process()
+		return
+	}
+	go process()
 }
 
 func looksOpenableArchive(filePath string) bool {
@@ -484,35 +628,62 @@ func looksOpenableArchive(filePath string) bool {
 	return false
 }
 
-// AddPackSourcePaths stats and deduplicates local file/directory paths into wb.PackSources.
+// AddPackSourcePaths stats local file/directory paths on a background worker and merges them into wb.PackSources.
 func (wb *Workbench) AddPackSourcePaths(paths []string) {
-	cur := slices.Clone(wb.PackSources.Peek())
-	seen := make(map[string]bool, len(cur))
-	for _, item := range cur {
-		seen[item.Path] = true
+	if wb.MainWin == nil {
+		wb.mergePackSourceItems(statPackSourceItems(paths))
+		return
 	}
-	added := 0
+	go func() {
+		items := statPackSourceItems(paths)
+		wb.postUI(func() {
+			wb.mergePackSourceItems(items)
+		})
+	}()
+}
+
+func statPackSourceItems(paths []string) []PackSourceItem {
+	var out []PackSourceItem
 	for _, raw := range paths {
 		p := filepath.Clean(strings.TrimSpace(raw))
-		if p == "" || seen[p] {
+		if p == "" {
 			continue
 		}
 		info, err := os.Stat(p)
 		if err != nil {
 			continue
 		}
-		seen[p] = true
-		wb.LastDir = filepath.Dir(p)
 		sz := info.Size()
 		if info.IsDir() {
 			sz = quickDirSizeEstimate(p, 512)
 		}
-		cur = append(cur, PackSourceItem{
+		out = append(out, PackSourceItem{
 			Path:  p,
 			Name:  filepath.Base(p),
 			IsDir: info.IsDir(),
 			Bytes: sz,
 		})
+	}
+	return out
+}
+
+func (wb *Workbench) mergePackSourceItems(incoming []PackSourceItem) {
+	if len(incoming) == 0 {
+		return
+	}
+	cur := slices.Clone(wb.PackSources.Peek())
+	seen := make(map[string]bool, len(cur))
+	for _, item := range cur {
+		seen[item.Path] = true
+	}
+	added := 0
+	for _, it := range incoming {
+		if seen[it.Path] {
+			continue
+		}
+		seen[it.Path] = true
+		wb.LastDir = filepath.Dir(it.Path)
+		cur = append(cur, it)
 		added++
 	}
 	if added > 0 {
@@ -689,43 +860,38 @@ func (wb *Workbench) afterLayerChanged() {
 	wb.HashRows.Set(nil)
 	wb.AuditProgressPct.Set(0)
 	wb.AuditProgressText.Set("")
+	wb.PreviewLoading.Set(false)
 	wb.PreviewKind.Set(PreviewEmpty)
 	wb.PreviewTitle.Set("No entry selected")
 	wb.PreviewText.Set("")
 
-	frame, caps, _, ok := wb.Session.ActiveLayerSnapshot()
+	meta, caps, _, ok := wb.Session.ActiveLayerMeta()
 	if !ok {
 		return
 	}
-	wb.CharsetChoice.Set(frame.Charset)
+	wb.CharsetChoice.Set(meta.Charset)
 	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
-	totalEntries, _, totalDirs, _ := wb.Session.ActiveStats()
 	wb.StatusText.Set(fmt.Sprintf("Mounted %s (%s, %d entries across %d dirs, security=%s)",
-		frame.Name, caps.FormatID, totalEntries, totalDirs, frame.Audit.Level))
+		meta.Name, caps.FormatID, meta.TotalEntries, meta.TotalDirs, meta.Audit.Level))
 }
 
 // SelectEntryByPath focuses a named entry in the active layer and loads preview if Preview is open.
 func (wb *Workbench) SelectEntryByPath(relPath string) {
-	frame, _, _, ok := wb.Session.ActiveLayerSnapshot()
+	e, ok := wb.Session.FindEntryByPath(relPath)
 	if !ok {
 		return
 	}
-	cleanTarget := strings.TrimSuffix(relPath, "/")
-	for _, e := range frame.Entries {
-		if strings.TrimSuffix(e.Path, "/") == cleanTarget {
-			parent := path.Dir(cleanTarget)
-			if parent == "." {
-				parent = ""
-			}
-			wb.CurrentDir.Set(parent)
-			wb.ExpandAncestorsOf(parent)
-			wb.SelectedRow.Set(fmt.Sprintf("id:%d", e.ID))
-			wb.FocusedID.Set(int(e.ID))
-			wb.EnsurePreviewOpen()
-			wb.LoadPreviewAsync(e.ID)
-			return
-		}
+	cleanTarget := strings.TrimSuffix(e.Path, "/")
+	parent := path.Dir(cleanTarget)
+	if parent == "." {
+		parent = ""
 	}
+	wb.CurrentDir.Set(parent)
+	wb.ExpandAncestorsOf(parent)
+	wb.SelectedRow.Set(fmt.Sprintf("id:%d", e.ID))
+	wb.FocusedID.Set(int(e.ID))
+	wb.EnsurePreviewOpen()
+	wb.LoadPreviewAsync(e.ID)
 }
 
 func (wb *Workbench) loadFocusedPreviewIfNeeded() {
@@ -738,22 +904,39 @@ func (wb *Workbench) loadFocusedPreviewIfNeeded() {
 // LoadPreviewSync loads up to 64 KiB of entry id synchronously (useful for deterministic screenshot tests).
 func (wb *Workbench) LoadPreviewSync(id vfs.EntryID) {
 	data, entry, isBin, err := wb.Session.ReadEntryPreview(context.Background(), id)
+	wb.PreviewLoading.Set(false)
 	wb.applyPreviewResult(id, data, entry, isBin, err)
 }
 
-// LoadPreviewAsync streams up to 64 KiB of entry id on a background goroutine so solid/encrypted reads never stall the UI.
+// LoadPreviewAsync streams up to 64 KiB of entry id on a background goroutine with cancellation and loading feedback.
 func (wb *Workbench) LoadPreviewAsync(id vfs.EntryID) {
 	wb.FocusedID.Set(int(id))
-	if wb.UICtx == nil {
+	if wb.MainWin == nil {
 		wb.LoadPreviewSync(id)
 		return
 	}
+
+	wb.previewMu.Lock()
+	if wb.previewCancel != nil {
+		wb.previewCancel()
+	}
+	pCtx, cancel := context.WithCancel(context.Background())
+	wb.previewCancel = cancel
+	wb.previewMu.Unlock()
+
+	if e, ok := wb.Session.EntryAt(id); ok {
+		wb.PreviewTitle.Set("Loading " + e.Path + " ...")
+	}
+	wb.PreviewLoading.Set(true)
+
 	go func() {
-		data, entry, isBin, err := wb.Session.ReadEntryPreview(context.Background(), id)
+		defer cancel()
+		data, entry, isBin, err := wb.Session.ReadEntryPreview(pCtx, id)
 		wb.postUI(func() {
-			if wb.FocusedID.Peek() != int(id) {
+			if pCtx.Err() != nil || wb.FocusedID.Peek() != int(id) {
 				return
 			}
+			wb.PreviewLoading.Set(false)
 			wb.applyPreviewResult(id, data, entry, isBin, err)
 		})
 	}()

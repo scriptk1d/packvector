@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/scriptk1d/packvector/internal/charset"
@@ -27,7 +29,32 @@ const (
 	maxInMemoryNestedBytes = 64 << 20
 	previewCapBytes        = 64 << 10
 	maxPreRankedLargest    = 200
+	progressEmitIntervalNs = int64(28 * time.Millisecond)
 )
+
+// LoadProgress reports real-time archive mounting, header decompression, and VFS indexing progress.
+type LoadProgress struct {
+	ArchiveName  string
+	Stage        string
+	Percent      float32
+	BytesRead    int64
+	BytesTotal   int64
+	EntriesFound int
+}
+
+// LoadProgressFunc receives throttled progress snapshots during archive open, nested drill, or charset re-indexing.
+type LoadProgressFunc func(p LoadProgress)
+
+// LayerMeta provides an O(1), zero-entry-clone metadata snapshot of the active archive layer for UI rendering.
+type LayerMeta struct {
+	Name         string
+	DiskPath     string
+	Charset      string
+	TotalEntries int
+	RegularFiles int
+	TotalDirs    int
+	Audit        security.AuditReport
+}
 
 // DirTreeNode describes one lazy-expandable directory row in the virtualized directory tree.
 type DirTreeNode struct {
@@ -63,8 +90,6 @@ type DirSlice struct {
 	Count int
 }
 
-// layerIndex holds pre-computed O(1) directory lookups, lazy tree children, and space analytics
-// so UI navigation on 100k+ entry archives executes with zero linear scans.
 type layerIndex struct {
 	dirRows      map[string][]EntryRow
 	treeChildren map[string][]DirTreeNode
@@ -87,6 +112,99 @@ type LayerFrame struct {
 	Audit       security.AuditReport
 	CurrentDir  string
 	idx         *layerIndex
+}
+
+// trackingReaderAt wraps an io.ReaderAt so archive mounting reports smooth byte-level progress
+// and respects context cancellation immediately during initial header/stream scanning,
+// then switches to a zero-overhead pass-through once mounted.
+type trackingReaderAt struct {
+	inner        io.ReaderAt
+	totalSize    int64
+	archName     string
+	tracking     atomic.Bool
+	cancelCtx    context.Context
+	maxEndOffset atomic.Int64
+	bytesSum     atomic.Int64
+	entriesFound atomic.Int64
+	lastEmitNs   atomic.Int64
+	onProgress   LoadProgressFunc
+}
+
+func newTrackingReaderAt(ctx context.Context, r io.ReaderAt, size int64, name string, onProg LoadProgressFunc) *trackingReaderAt {
+	tr := &trackingReaderAt{
+		inner:      r,
+		totalSize:  size,
+		archName:   name,
+		cancelCtx:  ctx,
+		onProgress: onProg,
+	}
+	tr.tracking.Store(true)
+	return tr
+}
+
+func (t *trackingReaderAt) stopTracking() {
+	t.tracking.Store(false)
+}
+
+func (t *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if !t.tracking.Load() {
+		return t.inner.ReadAt(p, off)
+	}
+	if t.cancelCtx != nil {
+		if err := t.cancelCtx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := t.inner.ReadAt(p, off)
+	if n > 0 && t.onProgress != nil {
+		sum := t.bytesSum.Add(int64(n))
+		endOff := off + int64(n)
+		for {
+			curMax := t.maxEndOffset.Load()
+			if endOff <= curMax || t.maxEndOffset.CompareAndSwap(curMax, endOff) {
+				break
+			}
+		}
+		t.maybeEmit(sum, false)
+	}
+	return n, err
+}
+
+func (t *trackingReaderAt) noteEntries(count int) {
+	t.entriesFound.Store(int64(count))
+	if t.onProgress != nil {
+		t.maybeEmit(t.bytesSum.Load(), false)
+	}
+}
+
+func (t *trackingReaderAt) maybeEmit(sumBytes int64, force bool) {
+	if t.onProgress == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	if !force {
+		prev := t.lastEmitNs.Load()
+		if now-prev < progressEmitIntervalNs || !t.lastEmitNs.CompareAndSwap(prev, now) {
+			return
+		}
+	} else {
+		t.lastEmitNs.Store(now)
+	}
+
+	effectiveBytes := min(max(t.maxEndOffset.Load(), min(sumBytes, t.totalSize)), max(t.totalSize, 0))
+	pct := float32(8.0)
+	if t.totalSize > 0 {
+		ratio := min(max(float32(effectiveBytes)/float32(t.totalSize), 0), 1)
+		pct = 4.0 + ratio*72.0
+	}
+	t.onProgress(LoadProgress{
+		ArchiveName:  t.archName,
+		Stage:        "Reading & decompressing archive headers...",
+		Percent:      pct,
+		BytesRead:    effectiveBytes,
+		BytesTotal:   t.totalSize,
+		EntriesFound: int(t.entriesFound.Load()),
+	})
 }
 
 // Session manages an opened archive stack (root archive plus any drilled-down nested archives).
@@ -141,6 +259,16 @@ func (s *Session) closeFromLocked(idx int) error {
 
 // OpenRootFile opens a local archive file as depth-0 root of the session stack.
 func (s *Session) OpenRootFile(ctx context.Context, filePath string, pwd vfs.PasswordProvider) error {
+	return s.OpenRootFileWithProgress(ctx, filePath, pwd, nil)
+}
+
+// OpenRootFileWithProgress opens a local archive file with real-time byte, entry, and stage progress callbacks.
+func (s *Session) OpenRootFileWithProgress(
+	ctx context.Context,
+	filePath string,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -151,18 +279,38 @@ func (s *Session) OpenRootFile(ctx context.Context, filePath string, pwd vfs.Pas
 		return err
 	}
 
-	ar, err := vfs.DefaultRegistry.Open(ctx, f, vfs.OpenOptions{
-		Name:     filepath.Base(filePath),
-		Size:     st.Size(),
-		Password: pwd,
-		Volumes:  vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)},
+	baseName := filepath.Base(filePath)
+	totalSize := st.Size()
+	if onProg != nil {
+		onProg(LoadProgress{
+			ArchiveName: baseName,
+			Stage:       "Probing archive container format...",
+			Percent:     3,
+			BytesTotal:  totalSize,
+		})
+	}
+
+	tracker := newTrackingReaderAt(ctx, f, totalSize, baseName, onProg)
+	ar, err := vfs.DefaultRegistry.Open(ctx, tracker, vfs.OpenOptions{
+		Name:           baseName,
+		Size:           totalSize,
+		Password:       pwd,
+		Volumes:        vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)},
+		OnEntryIndexed: tracker.noteEntries,
 	})
+	tracker.stopTracking()
 	if err != nil {
 		_ = f.Close()
 		return err
 	}
 
-	frame := buildLayerFrame(filepath.Base(filePath), filePath, ar, f, s.ruleEngine)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, filePath, totalSize, ar, f, s.ruleEngine, onProg)
+	if idxErr != nil {
+		_ = ar.Close()
+		_ = f.Close()
+		return idxErr
+	}
+
 	s.mu.Lock()
 	_ = s.closeFromLocked(0)
 	s.layers = []*LayerFrame{frame}
@@ -180,7 +328,11 @@ func (s *Session) OpenRootMemory(ctx context.Context, name string, data []byte, 
 	if err != nil {
 		return err
 	}
-	frame := buildLayerFrame(name, "", ar, nil, s.ruleEngine)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, name, "", int64(len(data)), ar, nil, s.ruleEngine, nil)
+	if idxErr != nil {
+		_ = ar.Close()
+		return idxErr
+	}
 	s.mu.Lock()
 	_ = s.closeFromLocked(0)
 	s.layers = []*LayerFrame{frame}
@@ -188,9 +340,36 @@ func (s *Session) OpenRootMemory(ctx context.Context, name string, data []byte, 
 	return nil
 }
 
-func buildLayerFrame(name, diskPath string, ar vfs.ArchiveReader, f *os.File, rules *security.RuleEngine) *LayerFrame {
+func buildLayerFrameWithProgress(
+	ctx context.Context,
+	name, diskPath string,
+	archiveBytes int64,
+	ar vfs.ArchiveReader,
+	f *os.File,
+	rules *security.RuleEngine,
+	onProg LoadProgressFunc,
+) (*LayerFrame, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries := slices.Clone(ar.Entries())
+	entryCount := len(entries)
+
+	if onProg != nil {
+		onProg(LoadProgress{
+			ArchiveName:  name,
+			Stage:        "Detecting filename charset & scanning YAML security rules...",
+			Percent:      80,
+			BytesRead:    archiveBytes,
+			BytesTotal:   archiveBytes,
+			EntriesFound: entryCount,
+		})
+	}
+
 	resolvedEnc, _ := charset.ApplyEntries(entries, charset.EncodingAuto)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	var (
 		audit security.AuditReport
@@ -204,9 +383,33 @@ func buildLayerFrame(name, diskPath string, ar vfs.ArchiveReader, f *os.File, ru
 	}()
 	go func() {
 		defer wg.Done()
+		if onProg != nil {
+			onProg(LoadProgress{
+				ArchiveName:  name,
+				Stage:        "Building O(1) virtual directory tree index...",
+				Percent:      90,
+				BytesRead:    archiveBytes,
+				BytesTotal:   archiveBytes,
+				EntriesFound: entryCount,
+			})
+		}
 		idx = buildLayerIndex(entries)
 	}()
 	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if onProg != nil {
+		onProg(LoadProgress{
+			ArchiveName:  name,
+			Stage:        "Ready",
+			Percent:      100,
+			BytesRead:    archiveBytes,
+			BytesTotal:   archiveBytes,
+			EntriesFound: entryCount,
+		})
+	}
 
 	return &LayerFrame{
 		Name:        name,
@@ -217,9 +420,11 @@ func buildLayerFrame(name, diskPath string, ar vfs.ArchiveReader, f *os.File, ru
 		Charset:     resolvedEnc,
 		Audit:       audit,
 		idx:         idx,
-	}
+	}, nil
 }
 
+// buildLayerIndex builds the O(1) per-directory row tables and lazy tree children in O(N + D) time
+// (a single O(1) pass over entries followed by one bottom-up pass over unique directories D).
 func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 	li := &layerIndex{
 		dirRows:      make(map[string][]EntryRow, 64),
@@ -229,70 +434,12 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 		codecTotals:  make(map[string]DirSlice, 8),
 	}
 
-	// Track synthetic directory entries per parent: parentDir -> (childName -> index in li.dirRows[parentDir])
-	synthDirPos := make(map[string]map[string]int, 64)
 	knownDirs := map[string]bool{"": true}
-	var allRegular []*vfs.Entry
+	explicitDirEntry := make(map[string]*vfs.Entry, 64)
+	dirDirectBytes := make(map[string]int64, 64)
+	allRegular := make([]*vfs.Entry, 0, len(entries))
 
-	ensureDirChain := func(dirPath string, leafEntry *vfs.Entry, addBytes int64) {
-		cur := dirPath
-		isExactLeaf := leafEntry != nil
-		for cur != "" && cur != "." {
-			parent := path.Dir(cur)
-			if parent == "." {
-				parent = ""
-			}
-			base := path.Base(cur)
-			knownDirs[cur] = true
-
-			pm := synthDirPos[parent]
-			if pm == nil {
-				pm = make(map[string]int, 8)
-				synthDirPos[parent] = pm
-			}
-			if pos, exists := pm[base]; exists {
-				if addBytes > 0 {
-					li.dirRows[parent][pos].RawSize += addBytes
-				}
-				if isExactLeaf {
-					li.dirRows[parent][pos].ID = leafEntry.ID
-					li.dirRows[parent][pos].HasEntryID = true
-					li.dirRows[parent][pos].ModTimeStr = formatModTime(leafEntry)
-					li.dirRows[parent][pos].ModeStr = leafEntry.Mode.String()
-				}
-			} else {
-				modStr := "-"
-				modeStr := "drwxr-xr-x"
-				var eid vfs.EntryID
-				if isExactLeaf {
-					eid = leafEntry.ID
-					modStr = formatModTime(leafEntry)
-					modeStr = leafEntry.Mode.String()
-				}
-				pm[base] = len(li.dirRows[parent])
-				li.dirRows[parent] = append(li.dirRows[parent], EntryRow{
-					Key:        "dir:" + cur,
-					ID:         eid,
-					HasEntryID: isExactLeaf,
-					Name:       base + "/",
-					FullPath:   cur,
-					IsDir:      true,
-					RawSize:    max(addBytes, 0),
-					CompSize:   -1,
-					ModTimeStr: modStr,
-					ModeStr:    modeStr,
-					Method:     "Directory",
-				})
-			}
-
-			isExactLeaf = false
-			if parent == "" {
-				break
-			}
-			cur = parent
-		}
-	}
-
+	// Pass 1: O(1) work per entry (no ancestor chain loops per file!)
 	for i := range entries {
 		e := &entries[i]
 		p := strings.Trim(e.Path, "/")
@@ -301,22 +448,25 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 		}
 
 		if e.IsDir() {
-			ensureDirChain(p, e, 0)
+			knownDirs[p] = true
+			explicitDirEntry[p] = e
 			continue
 		}
 
-		parent := path.Dir(p)
-		if parent == "." {
-			parent = ""
+		parent := ""
+		base := p
+		if lastSlash := strings.LastIndexByte(p, '/'); lastSlash >= 0 {
+			parent = p[:lastSlash]
+			base = p[lastSlash+1:]
+			knownDirs[parent] = true
 		}
+
 		rawSz := max(e.UncompressedSize, 0)
-		if parent != "" {
-			ensureDirChain(parent, nil, rawSz)
+		if parent != "" && rawSz > 0 {
+			dirDirectBytes[parent] += rawSz
 		}
 
-		base := path.Base(p)
 		li.dirRows[parent] = append(li.dirRows[parent], entryToRow(e, base))
-
 		li.regularFiles++
 		allRegular = append(allRegular, e)
 
@@ -351,33 +501,95 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 		li.codecTotals[method] = cs
 	}
 
-	// Sort each directory's direct children once so browsing is O(1).
-	for dirKey, list := range li.dirRows {
-		slices.SortFunc(list, func(a, b EntryRow) int {
-			if a.IsDir != b.IsDir {
-				if a.IsDir {
-					return -1
-				}
-				return 1
+	// Pass 2: Register missing intermediate directories in O(D) time (proportional to unique dirs, NOT files!).
+	initialDirs := make([]string, 0, len(knownDirs))
+	for d := range knownDirs {
+		if d != "" {
+			initialDirs = append(initialDirs, d)
+		}
+	}
+	for _, d := range initialDirs {
+		cur := d
+		for {
+			slash := strings.LastIndexByte(cur, '/')
+			if slash < 0 {
+				break
 			}
-			return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			parent := cur[:slash]
+			if knownDirs[parent] {
+				break
+			}
+			knownDirs[parent] = true
+			cur = parent
+		}
+	}
+
+	// Pass 3: Sort unique directories deepest-first to roll up cumulative directory byte sizes bottom-up in O(D log D).
+	allDirs := make([]string, 0, len(knownDirs)-1)
+	for d := range knownDirs {
+		if d != "" {
+			allDirs = append(allDirs, d)
+		}
+	}
+	slices.SortFunc(allDirs, func(a, b string) int {
+		da := strings.Count(a, "/")
+		db := strings.Count(b, "/")
+		if da != db {
+			return cmp.Compare(db, da)
+		}
+		return cmp.Compare(a, b)
+	})
+
+	dirTotalBytes := make(map[string]int64, len(allDirs))
+	for d, b := range dirDirectBytes {
+		dirTotalBytes[d] = b
+	}
+
+	childDirLists := make(map[string][]string, len(knownDirs))
+	for _, d := range allDirs {
+		parent := ""
+		base := d
+		if slash := strings.LastIndexByte(d, '/'); slash >= 0 {
+			parent = d[:slash]
+			base = d[slash+1:]
+		}
+		totalB := dirTotalBytes[d]
+		if parent != "" && totalB > 0 {
+			dirTotalBytes[parent] += totalB
+		}
+		childDirLists[parent] = append(childDirLists[parent], d)
+
+		modStr := "-"
+		modeStr := "drwxr-xr-x"
+		var eid vfs.EntryID
+		hasID := false
+		if de := explicitDirEntry[d]; de != nil {
+			eid = de.ID
+			hasID = true
+			modStr = formatModTime(de)
+			modeStr = de.Mode.String()
+		}
+		li.dirRows[parent] = append(li.dirRows[parent], EntryRow{
+			Key:        "dir:" + d,
+			ID:         eid,
+			HasEntryID: hasID,
+			Name:       base + "/",
+			FullPath:   d,
+			IsDir:      true,
+			RawSize:    max(totalB, 0),
+			CompSize:   -1,
+			ModTimeStr: modStr,
+			ModeStr:    modeStr,
+			Method:     "Directory",
 		})
+	}
+
+	for dirKey, list := range li.dirRows {
+		sortEntryRows(list)
 		li.dirRows[dirKey] = list
 	}
 
-	// Build lazy directory tree adjacency map.
 	li.totalDirs = len(knownDirs)
-	childDirLists := make(map[string][]string, len(knownDirs))
-	for d := range knownDirs {
-		if d == "" {
-			continue
-		}
-		parent := path.Dir(d)
-		if parent == "." {
-			parent = ""
-		}
-		childDirLists[parent] = append(childDirLists[parent], d)
-	}
 	for parent, kids := range childDirLists {
 		slices.SortFunc(kids, func(a, b string) int {
 			return cmp.Compare(strings.ToLower(path.Base(a)), strings.ToLower(path.Base(b)))
@@ -385,14 +597,10 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 		nodes := make([]DirTreeNode, len(kids))
 		for i, kd := range kids {
 			grandKids := len(childDirLists[kd])
-			depth := 1
-			if kd != "" {
-				depth = strings.Count(kd, "/") + 1
-			}
 			nodes[i] = DirTreeNode{
 				Path:       kd,
 				Name:       path.Base(kd),
-				Depth:      depth,
+				Depth:      strings.Count(kd, "/") + 1,
 				HasSubdirs: grandKids > 0,
 				ChildDirs:  grandKids,
 			}
@@ -400,7 +608,6 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 		li.treeChildren[parent] = nodes
 	}
 
-	// Rank top largest regular files for Structure analytics.
 	slices.SortFunc(allRegular, func(a, b *vfs.Entry) int {
 		if a.UncompressedSize != b.UncompressedSize {
 			return cmp.Compare(b.UncompressedSize, a.UncompressedSize)
@@ -419,6 +626,16 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 
 // DrillIntoNested streams an inner archive entry into memory (<= 64 MiB) and pushes it onto the layer stack.
 func (s *Session) DrillIntoNested(ctx context.Context, id vfs.EntryID, pwd vfs.PasswordProvider) error {
+	return s.DrillIntoNestedWithProgress(ctx, id, pwd, nil)
+}
+
+// DrillIntoNestedWithProgress streams an inner archive entry into memory with live byte & indexing progress.
+func (s *Session) DrillIntoNestedWithProgress(
+	ctx context.Context,
+	id vfs.EntryID,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) error {
 	s.mu.RLock()
 	if len(s.layers) == 0 {
 		s.mu.RUnlock()
@@ -438,31 +655,91 @@ func (s *Session) DrillIntoNested(ctx context.Context, id vfs.EntryID, pwd vfs.P
 			entry.Path, maxInMemoryNestedBytes>>20)
 	}
 
+	baseName := path.Base(entry.Path)
+	expectedBytes := max(entry.UncompressedSize, 0)
+	if onProg != nil {
+		onProg(LoadProgress{
+			ArchiveName: baseName,
+			Stage:       "Streaming nested archive into memory...",
+			Percent:     5,
+			BytesTotal:  expectedBytes,
+		})
+	}
+
 	rc, err := reader.OpenEntry(ctx, id)
 	if err != nil {
 		return err
 	}
-	rawBytes, err := io.ReadAll(io.LimitReader(rc, maxInMemoryNestedBytes+1))
+
+	var rawBuf bytes.Buffer
+	if expectedBytes > 0 && expectedBytes <= maxInMemoryNestedBytes {
+		rawBuf.Grow(int(expectedBytes))
+	}
+	chunk := vfs.GetLargeBuf()
+	var lastEmit int64
+	for {
+		if err := ctx.Err(); err != nil {
+			vfs.PutLargeBuf(chunk)
+			_ = rc.Close()
+			return err
+		}
+		n, rErr := rc.Read(chunk)
+		if n > 0 {
+			rawBuf.Write(chunk[:n])
+			if rawBuf.Len() > maxInMemoryNestedBytes {
+				vfs.PutLargeBuf(chunk)
+				_ = rc.Close()
+				return fmt.Errorf("engine: nested archive %q exceeds %d MiB in-memory mount limit",
+					entry.Path, maxInMemoryNestedBytes>>20)
+			}
+			if onProg != nil {
+				now := time.Now().UnixNano()
+				if now-lastEmit >= progressEmitIntervalNs {
+					lastEmit = now
+					pct := float32(25)
+					if expectedBytes > 0 {
+						pct = 5 + min(float32(rawBuf.Len())/float32(expectedBytes), 1)*45
+					}
+					onProg(LoadProgress{
+						ArchiveName: baseName,
+						Stage:       "Streaming nested archive into memory...",
+						Percent:     pct,
+						BytesRead:   int64(rawBuf.Len()),
+						BytesTotal:  expectedBytes,
+					})
+				}
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			vfs.PutLargeBuf(chunk)
+			_ = rc.Close()
+			return rErr
+		}
+	}
+	vfs.PutLargeBuf(chunk)
 	_ = rc.Close()
-	if err != nil {
-		return err
-	}
-	if len(rawBytes) > maxInMemoryNestedBytes {
-		return fmt.Errorf("engine: nested archive %q exceeds %d MiB in-memory mount limit",
-			entry.Path, maxInMemoryNestedBytes>>20)
-	}
 
-	baseName := path.Base(entry.Path)
-	subAr, err := vfs.DefaultRegistry.Open(ctx, bytes.NewReader(rawBytes), vfs.OpenOptions{
-		Name:     baseName,
-		Size:     int64(len(rawBytes)),
-		Password: pwd,
+	rawBytes := rawBuf.Bytes()
+	tracker := newTrackingReaderAt(ctx, bytes.NewReader(rawBytes), int64(len(rawBytes)), baseName, onProg)
+	subAr, err := vfs.DefaultRegistry.Open(ctx, tracker, vfs.OpenOptions{
+		Name:           baseName,
+		Size:           int64(len(rawBytes)),
+		Password:       pwd,
+		OnEntryIndexed: tracker.noteEntries,
 	})
+	tracker.stopTracking()
 	if err != nil {
 		return err
 	}
 
-	frame := buildLayerFrame(baseName, "", subAr, nil, s.ruleEngine)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", int64(len(rawBytes)), subAr, nil, s.ruleEngine, onProg)
+	if idxErr != nil {
+		_ = subAr.Close()
+		return idxErr
+	}
 	s.mu.Lock()
 	s.layers = append(s.layers, frame)
 	s.mu.Unlock()
@@ -496,7 +773,80 @@ func (s *Session) ActiveDiskPath() string {
 	return s.layers[0].DiskPath
 }
 
-// ActiveLayerSnapshot returns a safe copy of active layer metadata.
+// ActiveLayerMeta returns an O(1) metadata snapshot of the active layer WITHOUT cloning the Entries slice.
+func (s *Session) ActiveLayerMeta() (LayerMeta, vfs.ReaderCaps, []string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return LayerMeta{}, vfs.ReaderCaps{}, nil, false
+	}
+	names := make([]string, len(s.layers))
+	for i, lf := range s.layers {
+		names[i] = lf.Name
+	}
+	cur := s.layers[len(s.layers)-1]
+	regFiles, totalDirs := 0, 1
+	if cur.idx != nil {
+		regFiles = cur.idx.regularFiles
+		totalDirs = cur.idx.totalDirs
+	}
+	auditCopy := cur.Audit
+	auditCopy.Issues = slices.Clone(cur.Audit.Issues)
+	return LayerMeta{
+		Name:         cur.Name,
+		DiskPath:     cur.DiskPath,
+		Charset:      cur.Charset,
+		TotalEntries: len(cur.Entries),
+		RegularFiles: regFiles,
+		TotalDirs:    totalDirs,
+		Audit:        auditCopy,
+	}, cur.Reader.Caps(), names, true
+}
+
+// EntryAt returns a single vfs.Entry by ID in O(1) time without cloning the entire layer.
+func (s *Session) EntryAt(id vfs.EntryID) (vfs.Entry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return vfs.Entry{}, false
+	}
+	cur := s.layers[len(s.layers)-1]
+	if int(id) < 0 || int(id) >= len(cur.Entries) {
+		return vfs.Entry{}, false
+	}
+	return cur.Entries[id], true
+}
+
+// FindEntryByPath looks up a single vfs.Entry matching cleanPath without cloning the Entries slice.
+func (s *Session) FindEntryByPath(cleanPath string) (vfs.Entry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return vfs.Entry{}, false
+	}
+	target := strings.TrimSuffix(cleanPath, "/")
+	cur := s.layers[len(s.layers)-1]
+	for i := range cur.Entries {
+		if strings.TrimSuffix(cur.Entries[i].Path, "/") == target {
+			return cur.Entries[i], true
+		}
+	}
+	return vfs.Entry{}, false
+}
+
+// PreviewCharsetDiff computes a 20-line filename encoding diff on the active layer without cloning all entries.
+func (s *Session) PreviewCharsetDiff(targetEnc string, maxLines int) (beforeTxt, afterTxt, resolved string, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return "", "", charset.EncodingUTF8, false
+	}
+	cur := s.layers[len(s.layers)-1]
+	b, a, r := charset.PreviewDiff(cur.Entries, targetEnc, maxLines)
+	return b, a, r, true
+}
+
+// ActiveLayerSnapshot returns a full deep copy of active layer metadata including Entries (used by CLI & tests).
 func (s *Session) ActiveLayerSnapshot() (LayerFrame, vfs.ReaderCaps, []string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -729,8 +1079,6 @@ func entryToRow(e *vfs.Entry, displayName string) EntryRow {
 }
 
 // VisibleDirectoryNodes flattens ONLY currently expanded branches of the directory tree in O(visible) time.
-// By default (expanded == {"": true}), only "/ (root)" and its immediate top-level folders are returned,
-// preventing large 100k+ entry archives from freezing the UI.
 func (s *Session) VisibleDirectoryNodes(expanded map[string]bool) []DirTreeNode {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -259,3 +259,32 @@ func TestToolbarBreadcrumbNoOcclusionAtStandardAndNarrowWidths(t *testing.T) {
 		wb.Session.Close()
 	}
 }
+
+func TestLoadingProgressBarOverlayAndCancelInteraction(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wb.Session.Close()
+
+	tester := ui.NewTester(func() {
+		wb.RenderRootView()
+	}, 1360, 840)
+	defer tester.Close()
+
+	wb.LoadingTitle.Set("Loading huge-kernel.tar.zst")
+	wb.LoadingStage.Set("Reading & decompressing archive headers...")
+	wb.LoadingPercent.Set(58)
+	wb.LoadingDetail.Set("180.0 MB / 310.0 MB · 48,120 entries indexed")
+	wb.LoadingActive.Set(true)
+	tester.Frame()
+
+	if _, ok := tester.Find("58%"); !ok {
+		t.Fatal("expected live percentage readout in loading progress overlay")
+	}
+	pointerClickText(t, tester, "Cancel (Esc)")
+	if wb.LoadingActive.Peek() {
+		t.Fatal("expected clicking 'Cancel (Esc)' to dismiss and cancel active archive load")
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}

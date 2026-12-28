@@ -61,9 +61,10 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 
 	payloadReaderAt := io.NewSectionReader(r, payloadOff, payloadSize)
 	subAr, err := vfs.DefaultRegistry.Open(ctx, payloadReaderAt, vfs.OpenOptions{
-		Name:        syntheticName,
-		Size:        payloadSize,
-		Concurrency: opts.Concurrency,
+		Name:           syntheticName,
+		Size:           payloadSize,
+		Concurrency:    opts.Concurrency,
+		OnEntryIndexed: opts.OnEntryIndexed,
 	})
 	if err != nil {
 		return nil, err

@@ -125,6 +125,9 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	}
 
 	entries := buildSevenZipEntries(szReader, headerCrypted, volCount > 1)
+	if opts.OnEntryIndexed != nil && len(entries) > 0 {
+		opts.OnEntryIndexed(len(entries))
+	}
 	return &archiveReader{
 		src:           src,
 		size:          totalSize,
