@@ -147,4 +147,20 @@ func TestCLIProtectRepairSIMDAndFilters(t *testing.T) {
 	if code != 0 || !strings.Contains(out.String(), "Verified") {
 		t.Fatalf("checksum verify failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
+
+	// 9. Multi-archive batch extract (2 archives in one invocation)
+	arc2 := filepath.Join(tmp, "second.zip")
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"pack", "-o", arc2, srcDir}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pack second.zip failed (%d): %s", code, errBuf.String())
+	}
+	batchOut := filepath.Join(tmp, "batch_out")
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"extract", "-o", batchOut, arcPath, arc2}, &out, &errBuf)
+	if code != 0 || strings.Count(out.String(), "Extracted ") != 2 {
+		t.Fatalf("multi-archive extract failed (%d): out=%q err=%q", code, out.String(), errBuf.String())
+	}
 }

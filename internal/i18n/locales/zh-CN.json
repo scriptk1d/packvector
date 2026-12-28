@@ -762,5 +762,8 @@
   "upd.restart_title": "安装更新并重启 PackVector",
   "upd.restart_desc": "PackVector v%s 已下载完成并通过 SHA-256 完整性校验。点击「立即安装并重启」将原子替换程序并自动重新启动。",
   "upd.btn_later": "稍后",
-  "upd.applying": "正在安装..."
+  "upd.applying": "正在安装...",
+  "settings.sec6.autocheck_title": "启动时自动检查更新",
+  "settings.sec6.autocheck_desc": "启动 PackVector 时在后台静默检查 GitHub Releases 新版本",
+  "toolbar.update_pill": "新版本 v%s"
 }

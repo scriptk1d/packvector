@@ -744,6 +744,19 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 				tier := wb.ToolbarTier.Get()
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+					ui.Dynamic(func() {
+						res := wb.Updater.Result.Get()
+						if res.Status != updater.StatusUpdateAvailable || res.LatestVersion == "" {
+							return
+						}
+						renderSquareToolbarButton(
+							wb.tPeek("toolbar.update_pill", res.LatestVersion),
+							wb.tPeek("menu.help.check_updates"),
+							icons.Refresh,
+							true,
+							func() { wb.OpenAboutModal(false) },
+						)
+					})
 					if tier != "compact" {
 						filterW := float32(164)
 						if tier == "medium" {

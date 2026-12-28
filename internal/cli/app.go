@@ -103,7 +103,7 @@ Usage:
   packvector --hud <archive>                    Extract immediately with floating HUD capsule
   packvector ls [-i pat] [-x pat] <file|->      List entries without extracting
   packvector search [-regex] [-ext e] <q> <f>   Search archive entries recursively without extracting
-  packvector extract [-o dir] [-i/-x] [-keep-broken] <file|->  Extract safely via os.OpenRoot + MotW + SmartRoot
+  packvector extract [-o dir] [-i/-x] [-keep-broken] <f1> [f2..] Extract one or more archives safely via os.OpenRoot + MotW
   packvector pack -o <out|-> [-i/-x] <inputs..> Create archive (.tar.zst, .zip, .tar.xz, .tar.gz, .cpio)
   packvector test [-p pass] <file>              Stream-verify decompression and CRC-32 integrity
   packvector info [-p pass] [-sha256] <file>    Display archive container metadata, ratio, SIMD, and posture
@@ -254,37 +254,40 @@ func runExtract(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	strict := fs.Bool("strict", false, "abort immediately on path traversal or escaping links")
 	keepBroken := fs.Bool("keep-broken", false, "salvage damaged/truncated archives and keep partially recovered files")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p password] [-i pat] [-x pat] [-keep-broken] [-smart-root=true] <archive|->")
+		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p password] [-i pat] [-x pat] [-keep-broken] [-smart-root=true] <archive|-> [more...]")
 		return 2
 	}
 
-	targetPath, cleanup, err := resolveArchiveArgOrStdin(fs.Arg(0))
-	if err != nil {
-		fmt.Fprintf(stderr, "packvector extract: stdin: %v\n", err)
-		return 1
+	incPats := splitFilterPatterns(*inc)
+	excPats := splitFilterPatterns(*exc)
+	for _, rawArg := range fs.Args() {
+		targetPath, cleanup, err := resolveArchiveArgOrStdin(rawArg)
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector extract: %s: %v\n", rawArg, err)
+			return 1
+		}
+		res, err := engine.ExecuteDirectFileExtract(ctx, targetPath, engine.DirectExtractJob{
+			BaseDestDir:     *outDir,
+			UseSmartDir:     *smart,
+			CharsetOverride: *enc,
+			Password:        vfs.StaticPassword(*pwd),
+			IncludePatterns: incPats,
+			ExcludePatterns: excPats,
+			Salvage:         *keepBroken,
+			WriterOpts: security.RootWriterOptions{
+				StrictThreats: *strict,
+				FastOverwrite: true,
+				KeepBroken:    *keepBroken,
+			},
+		})
+		cleanup()
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector extract: %s: %v\n", rawArg, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Extracted %s -> %s (smart_wrapped=%v, blocked_threats=%d, broken_kept=%d)\n",
+			rawArg, res.FinalDestDir, res.WrappedInSub, res.SkippedThreats, res.BrokenFiles)
 	}
-	defer cleanup()
-
-	res, err := engine.ExecuteDirectFileExtract(ctx, targetPath, engine.DirectExtractJob{
-		BaseDestDir:     *outDir,
-		UseSmartDir:     *smart,
-		CharsetOverride: *enc,
-		Password:        vfs.StaticPassword(*pwd),
-		IncludePatterns: splitFilterPatterns(*inc),
-		ExcludePatterns: splitFilterPatterns(*exc),
-		Salvage:         *keepBroken,
-		WriterOpts: security.RootWriterOptions{
-			StrictThreats: *strict,
-			FastOverwrite: true,
-			KeepBroken:    *keepBroken,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "packvector extract: %v\n", err)
-		return 1
-	}
-	fmt.Fprintf(stdout, "Extracted to %s (smart_wrapped=%v, blocked_threats=%d, broken_kept=%d)\n",
-		res.FinalDestDir, res.WrappedInSub, res.SkippedThreats, res.BrokenFiles)
 	return 0
 }
 

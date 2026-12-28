@@ -94,6 +94,14 @@ func main() {
 				wb.HandleDroppedPaths(ev.Paths)
 			}
 		})
+		if wb.SettingAutoCheckUpdates == nil || wb.SettingAutoCheckUpdates.Peek() {
+			go func() {
+				time.Sleep(3 * time.Second)
+				if wb.Updater.Result.Peek().Status == updater.StatusIdle {
+					wb.CheckForUpdatesAsync(false)
+				}
+			}()
+		}
 	})
 
 	mygo.App.OnWindowAllClosed(func() {

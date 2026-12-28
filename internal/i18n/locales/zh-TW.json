@@ -762,5 +762,8 @@
   "upd.restart_title": "安裝更新並重新啟動 PackVector",
   "upd.restart_desc": "PackVector v%s 已下載完成並通過 SHA-256 完整性驗證。點擊「立即安裝並重新啟動」將原子取代程式並自動重新啟動。",
   "upd.btn_later": "稍後",
-  "upd.applying": "正在安裝..."
+  "upd.applying": "正在安裝...",
+  "settings.sec6.autocheck_title": "啟動時自動檢查更新",
+  "settings.sec6.autocheck_desc": "啟動 PackVector 時於背景靜默檢查 GitHub Releases 新版本",
+  "toolbar.update_pill": "新版本 v%s"
 }

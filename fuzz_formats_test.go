@@ -14,6 +14,7 @@ import (
 	"github.com/scriptk1d/packvector/pkg/format/cfb"
 	"github.com/scriptk1d/packvector/pkg/format/cpio"
 	"github.com/scriptk1d/packvector/pkg/format/erofs"
+	"github.com/scriptk1d/packvector/pkg/format/exfat"
 	"github.com/scriptk1d/packvector/pkg/format/ext4"
 	"github.com/scriptk1d/packvector/pkg/format/fat"
 	"github.com/scriptk1d/packvector/pkg/format/iso"
@@ -68,6 +69,7 @@ func FuzzArOpen(f *testing.F)       { fuzzDriver(f, ar.Driver{}, "fuzz.a", false
 func FuzzCABOpen(f *testing.F)      { fuzzDriver(f, cab.Driver{}, "fuzz.cab", false) }
 func FuzzXAROpen(f *testing.F)      { fuzzDriver(f, xar.Driver{}, "fuzz.xar", false) }
 func FuzzFATOpen(f *testing.F)      { fuzzDriver(f, fat.Driver{}, "fuzz.img", false) }
+func FuzzExFATOpen(f *testing.F)    { fuzzDriver(f, exfat.Driver{}, "fuzz.exfat", false) }
 func FuzzEXT4Open(f *testing.F)     { fuzzDriver(f, ext4.Driver{}, "fuzz.ext4", false) }
 func FuzzEROFSOpen(f *testing.F)    { fuzzDriver(f, erofs.Driver{}, "fuzz.erofs", false) }
 func FuzzNTFSOpen(f *testing.F)     { fuzzDriver(f, ntfs.Driver{}, "fuzz.ntfs", false) }

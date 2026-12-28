@@ -45,34 +45,36 @@ type UserSettings struct {
 	DefaultSpeed  string `json:"default_speed"`
 	DefaultSplit  string `json:"default_split"`
 
-	DefaultCharset string `json:"default_charset"`
-	AutoScanYAML   bool   `json:"auto_scan_yaml"`
-	StrictThreats  bool   `json:"strict_threats"`
-	DeepAuditLimit int    `json:"deep_audit_limit"`
-	UpdateChannel  string `json:"update_channel"`
+	DefaultCharset   string `json:"default_charset"`
+	AutoScanYAML     bool   `json:"auto_scan_yaml"`
+	StrictThreats    bool   `json:"strict_threats"`
+	DeepAuditLimit   int    `json:"deep_audit_limit"`
+	UpdateChannel    string `json:"update_channel"`
+	AutoCheckUpdates bool   `json:"auto_check_updates"`
 }
 
 // DefaultUserSettings returns clean out-of-the-box defaults for PackVector.
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
-		Language:       i18n.LangEN,
-		ThemeName:      "Catppuccin Mocha",
-		ZoomPercent:    100,
-		DefaultPreview: "collapsed",
-		ShowParentRow:  true,
-		ConfirmDelete:  true,
-		SmartRoot:      true,
-		ConflictPolicy: "overwrite",
-		WorkerThreads:  0,
-		MaxBombRatio:   200,
-		DefaultFormat:  "tar.zst",
-		DefaultSpeed:   "balanced",
-		DefaultSplit:   "0",
-		DefaultCharset: charset.EncodingAuto,
-		AutoScanYAML:   true,
-		StrictThreats:  false,
-		DeepAuditLimit: 2000,
-		UpdateChannel:  string(updater.ChannelStable),
+		Language:         i18n.LangEN,
+		ThemeName:        "Catppuccin Mocha",
+		ZoomPercent:      100,
+		DefaultPreview:   "collapsed",
+		ShowParentRow:    true,
+		ConfirmDelete:    true,
+		SmartRoot:        true,
+		ConflictPolicy:   "overwrite",
+		WorkerThreads:    0,
+		MaxBombRatio:     200,
+		DefaultFormat:    "tar.zst",
+		DefaultSpeed:     "balanced",
+		DefaultSplit:     "0",
+		DefaultCharset:   charset.EncodingAuto,
+		AutoScanYAML:     true,
+		StrictThreats:    false,
+		DeepAuditLimit:   2000,
+		UpdateChannel:    string(updater.ChannelStable),
+		AutoCheckUpdates: true,
 	}
 }
 
@@ -155,24 +157,25 @@ func (wb *Workbench) SnapshotUserSettings() UserSettings {
 	}
 	auditLim, _ := strconv.Atoi(wb.SettingDeepAuditLimit.Peek())
 	return UserSettings{
-		Language:       wb.Language.Peek(),
-		ThemeName:      wb.ThemeMgr.Name.Peek(),
-		ZoomPercent:    wb.ZoomCtrl.Percent.Peek(),
-		DefaultPreview: wb.SettingDefaultPreview.Peek(),
-		ShowParentRow:  wb.SettingShowParentRow.Peek(),
-		ConfirmDelete:  wb.SettingConfirmDelete.Peek(),
-		SmartRoot:      wb.ExtractSmartRoot.Peek(),
-		ConflictPolicy: wb.SettingConflictPolicy.Peek(),
-		WorkerThreads:  max(workers, 0),
-		MaxBombRatio:   bomb,
-		DefaultFormat:  wb.SettingDefaultFormat.Peek(),
-		DefaultSpeed:   wb.SettingDefaultSpeed.Peek(),
-		DefaultSplit:   wb.SettingDefaultSplit.Peek(),
-		DefaultCharset: wb.SettingDefaultCharset.Peek(),
-		AutoScanYAML:   wb.SettingAutoScanYAML.Peek(),
-		StrictThreats:  wb.SettingStrictThreats.Peek(),
-		DeepAuditLimit: max(auditLim, 0),
-		UpdateChannel:  string(wb.EffectiveUpdateChannel()),
+		Language:         wb.Language.Peek(),
+		ThemeName:        wb.ThemeMgr.Name.Peek(),
+		ZoomPercent:      wb.ZoomCtrl.Percent.Peek(),
+		DefaultPreview:   wb.SettingDefaultPreview.Peek(),
+		ShowParentRow:    wb.SettingShowParentRow.Peek(),
+		ConfirmDelete:    wb.SettingConfirmDelete.Peek(),
+		SmartRoot:        wb.ExtractSmartRoot.Peek(),
+		ConflictPolicy:   wb.SettingConflictPolicy.Peek(),
+		WorkerThreads:    max(workers, 0),
+		MaxBombRatio:     bomb,
+		DefaultFormat:    wb.SettingDefaultFormat.Peek(),
+		DefaultSpeed:     wb.SettingDefaultSpeed.Peek(),
+		DefaultSplit:     wb.SettingDefaultSplit.Peek(),
+		DefaultCharset:   wb.SettingDefaultCharset.Peek(),
+		AutoScanYAML:     wb.SettingAutoScanYAML.Peek(),
+		StrictThreats:    wb.SettingStrictThreats.Peek(),
+		DeepAuditLimit:   max(auditLim, 0),
+		UpdateChannel:    string(wb.EffectiveUpdateChannel()),
+		AutoCheckUpdates: wb.SettingAutoCheckUpdates == nil || wb.SettingAutoCheckUpdates.Peek(),
 	}
 }
 
@@ -215,6 +218,9 @@ func (wb *Workbench) ApplyLoadedSettings(cfg UserSettings) {
 	wb.SettingDeepAuditLimit.Set(strconv.Itoa(max(cfg.DeepAuditLimit, 0)))
 	if wb.SettingUpdateChannel != nil {
 		wb.SettingUpdateChannel.Set(string(updater.NormalizeChannel(cfg.UpdateChannel)))
+	}
+	if wb.SettingAutoCheckUpdates != nil {
+		wb.SettingAutoCheckUpdates.Set(cfg.AutoCheckUpdates)
 	}
 
 	wb.syncEngineFromSettings()
@@ -663,6 +669,15 @@ func (wb *Workbench) renderSettingsView() {
 						},
 						func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+								renderSettingControlRow(
+									wb.tPeek("settings.sec6.autocheck_title"),
+									wb.tPeek("settings.sec6.autocheck_desc"),
+									func() {
+										renderSquareSwitch(wb.SettingAutoCheckUpdates, "", func(_ bool) {
+											wb.ApplyAndSaveSettings()
+										})
+									},
+								)
 								renderSettingControlRow(
 									wb.tPeek("settings.sec6.channel_title"),
 									wb.tPeek("settings.sec6.channel_desc"),

@@ -343,22 +343,23 @@ type Workbench struct {
 	pwdWaitCh        chan passwordReply
 
 	// Persistent Settings panel signals
-	lastClipboardText     string
-	SettingsPath          string
-	SettingDefaultPreview *ui.Signal[string]
-	SettingShowParentRow  *ui.Signal[bool]
-	SettingConfirmDelete  *ui.Signal[bool]
-	SettingConflictPolicy *ui.Signal[string]
-	SettingWorkerThreads  *ui.Signal[string]
-	SettingBombRatio      *ui.Signal[string]
-	SettingDefaultFormat  *ui.Signal[string]
-	SettingDefaultSpeed   *ui.Signal[string]
-	SettingDefaultSplit   *ui.Signal[string]
-	SettingDefaultCharset *ui.Signal[string]
-	SettingAutoScanYAML   *ui.Signal[bool]
-	SettingStrictThreats  *ui.Signal[bool]
-	SettingDeepAuditLimit *ui.Signal[string]
-	SettingUpdateChannel  *ui.Signal[string]
+	lastClipboardText       string
+	SettingsPath            string
+	SettingDefaultPreview   *ui.Signal[string]
+	SettingShowParentRow    *ui.Signal[bool]
+	SettingConfirmDelete    *ui.Signal[bool]
+	SettingConflictPolicy   *ui.Signal[string]
+	SettingWorkerThreads    *ui.Signal[string]
+	SettingBombRatio        *ui.Signal[string]
+	SettingDefaultFormat    *ui.Signal[string]
+	SettingDefaultSpeed     *ui.Signal[string]
+	SettingDefaultSplit     *ui.Signal[string]
+	SettingDefaultCharset   *ui.Signal[string]
+	SettingAutoScanYAML     *ui.Signal[bool]
+	SettingStrictThreats    *ui.Signal[bool]
+	SettingDeepAuditLimit   *ui.Signal[string]
+	SettingUpdateChannel    *ui.Signal[string]
+	SettingAutoCheckUpdates *ui.Signal[bool]
 
 	// Status bar & telemetry signals
 	DrawerOpen   *ui.Signal[bool]
@@ -384,7 +385,7 @@ var archiveDialogFilters = []mygo.FileFilter{
 			"zip", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz", "bz2", "tbz2",
 			"lz4", "br", "s2", "sz", "7z", "rar", "deb", "udeb", "ipk", "rpm",
 			"cpio", "ar", "a", "jar", "whl", "apk", "ipa", "xpi", "nupkg",
-			"iso", "squashfs", "sqfs", "sfs", "appimage", "cab", "xar", "pkg", "img", "simg", "vhd", "qcow2", "dmg", "fat", "vfat", "ima", "ntfs", "ext4", "ext3", "ext2", "erofs", "msi", "msp", "doc", "xls", "ppt", "msg", "z",
+			"iso", "squashfs", "sqfs", "sfs", "appimage", "cab", "xar", "pkg", "img", "simg", "vhd", "qcow2", "dmg", "fat", "vfat", "ima", "exfat", "ntfs", "ext4", "ext3", "ext2", "erofs", "msi", "msp", "doc", "xls", "ppt", "msg", "z",
 			"001", "z01", "exe", "sfx",
 		},
 	},
@@ -627,20 +628,21 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		PasswordHint:     ui.NewSignal(""),
 		PasswordInput:    ui.NewSignal(""),
 
-		SettingDefaultPreview: ui.NewSignal(defCfg.DefaultPreview),
-		SettingShowParentRow:  ui.NewSignal(defCfg.ShowParentRow),
-		SettingConfirmDelete:  ui.NewSignal(defCfg.ConfirmDelete),
-		SettingConflictPolicy: ui.NewSignal(defCfg.ConflictPolicy),
-		SettingWorkerThreads:  ui.NewSignal(strconv.Itoa(defCfg.WorkerThreads)),
-		SettingBombRatio:      ui.NewSignal(strconv.Itoa(defCfg.MaxBombRatio)),
-		SettingDefaultFormat:  ui.NewSignal(defCfg.DefaultFormat),
-		SettingDefaultSpeed:   ui.NewSignal(defCfg.DefaultSpeed),
-		SettingDefaultSplit:   ui.NewSignal(defCfg.DefaultSplit),
-		SettingDefaultCharset: ui.NewSignal(defCfg.DefaultCharset),
-		SettingAutoScanYAML:   ui.NewSignal(defCfg.AutoScanYAML),
-		SettingStrictThreats:  ui.NewSignal(defCfg.StrictThreats),
-		SettingDeepAuditLimit: ui.NewSignal(strconv.Itoa(defCfg.DeepAuditLimit)),
-		SettingUpdateChannel:  ui.NewSignal(defCfg.UpdateChannel),
+		SettingDefaultPreview:   ui.NewSignal(defCfg.DefaultPreview),
+		SettingShowParentRow:    ui.NewSignal(defCfg.ShowParentRow),
+		SettingConfirmDelete:    ui.NewSignal(defCfg.ConfirmDelete),
+		SettingConflictPolicy:   ui.NewSignal(defCfg.ConflictPolicy),
+		SettingWorkerThreads:    ui.NewSignal(strconv.Itoa(defCfg.WorkerThreads)),
+		SettingBombRatio:        ui.NewSignal(strconv.Itoa(defCfg.MaxBombRatio)),
+		SettingDefaultFormat:    ui.NewSignal(defCfg.DefaultFormat),
+		SettingDefaultSpeed:     ui.NewSignal(defCfg.DefaultSpeed),
+		SettingDefaultSplit:     ui.NewSignal(defCfg.DefaultSplit),
+		SettingDefaultCharset:   ui.NewSignal(defCfg.DefaultCharset),
+		SettingAutoScanYAML:     ui.NewSignal(defCfg.AutoScanYAML),
+		SettingStrictThreats:    ui.NewSignal(defCfg.StrictThreats),
+		SettingDeepAuditLimit:   ui.NewSignal(strconv.Itoa(defCfg.DeepAuditLimit)),
+		SettingUpdateChannel:    ui.NewSignal(defCfg.UpdateChannel),
+		SettingAutoCheckUpdates: ui.NewSignal(defCfg.AutoCheckUpdates),
 
 		DrawerOpen:   ui.NewSignal(false),
 		StatusText:   ui.NewSignal(i18n.T(defCfg.Language, "status.ready")),

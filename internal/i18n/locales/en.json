@@ -762,5 +762,8 @@
   "upd.restart_title": "Install Update & Restart PackVector",
   "upd.restart_desc": "PackVector v%s has been downloaded and verified via SHA-256. Click Install & Restart to replace the binary atomically and relaunch.",
   "upd.btn_later": "Later",
-  "upd.applying": "Installing..."
+  "upd.applying": "Installing...",
+  "settings.sec6.autocheck_title": "Check for Updates on Startup",
+  "settings.sec6.autocheck_desc": "Silently check GitHub Releases in the background when PackVector launches",
+  "toolbar.update_pill": "Update v%s"
 }
