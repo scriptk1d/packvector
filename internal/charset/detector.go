@@ -137,8 +137,11 @@ func scoreCandidate(encName string, samples [][]byte) int {
 				score -= 120
 			case r < 0x20:
 				score -= 80
+			case r >= 0xFF61 && r <= 0xFF9F:
+				// Half-width Katakana single-byte mappings are almost always GB18030/Big5 mojibake.
+				score -= 18
 			case unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul):
-				score += 24
+				score += 40
 			case unicode.IsLetter(r) || unicode.IsDigit(r):
 				score += 8
 			case unicode.IsPunct(r) || r == ' ' || r == '/' || r == '.' || r == '_' || r == '-':

@@ -130,15 +130,28 @@ func scanDebMembers(r io.ReaderAt, total int64) ([]debMemberSlice, error) {
 		if hdr[58] != '`' || hdr[59] != '\n' {
 			return nil, vfs.ErrCorruptArchive
 		}
-		name := strings.TrimSuffix(strings.TrimRight(string(hdr[0:16]), " "), "/")
+		rawName := strings.TrimRight(string(hdr[0:16]), " ")
 		sz, err := strconv.ParseInt(strings.TrimSpace(string(hdr[48:58])), 10, 64)
 		if err != nil || sz < 0 || off+60+sz > total {
 			return nil, vfs.ErrCorruptArchive
 		}
+		name := strings.TrimSuffix(rawName, "/")
+		dataOff := off + 60
+		dataSz := sz
+		if strings.HasPrefix(rawName, "#1/") {
+			extLen, _ := strconv.Atoi(rawName[3:])
+			if extLen > 0 && int64(extLen) <= sz {
+				nb := make([]byte, extLen)
+				_, _ = r.ReadAt(nb, dataOff)
+				name = strings.TrimRight(string(nb), "\x00")
+				dataOff += int64(extLen)
+				dataSz -= int64(extLen)
+			}
+		}
 		out = append(out, debMemberSlice{
 			name:   name,
-			offset: off + 60,
-			size:   sz,
+			offset: dataOff,
+			size:   dataSz,
 		})
 		off += 60 + sz
 		if off%2 != 0 {

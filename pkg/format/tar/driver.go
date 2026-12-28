@@ -107,7 +107,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	var streamCodec codec.StreamCodec
 	if !hasTarMagic(probe.Header) {
 		if cid, ok := matchCompoundTarExt(opts.Name); ok && cid != "" {
-			if c, exists := codec.Get(cid); exists && (len(probe.Header) == 0 || c.MatchMagic(probe.Header)) {
+			if c, exists := codec.Get(cid); exists && (len(probe.Header) == 0 || c.MatchMagic(probe.Header) || cid == "brotli" || cid == "lzma") {
 				streamCodec = c
 			}
 		}
