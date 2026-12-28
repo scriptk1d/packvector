@@ -379,7 +379,7 @@ var archiveDialogFilters = []mygo.FileFilter{
 			"zip", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz", "bz2", "tbz2",
 			"lz4", "br", "s2", "sz", "7z", "rar", "deb", "udeb", "ipk", "rpm",
 			"cpio", "ar", "a", "jar", "whl", "apk", "ipa", "xpi", "nupkg",
-			"iso", "squashfs", "sqfs", "sfs", "cab", "xar", "pkg", "img", "simg", "vhd", "fat", "vfat", "ima", "ext4", "ext3", "ext2", "erofs", "msi", "msp", "doc", "xls", "ppt", "msg", "z",
+			"iso", "squashfs", "sqfs", "sfs", "appimage", "cab", "xar", "pkg", "img", "simg", "vhd", "qcow2", "fat", "vfat", "ima", "ext4", "ext3", "ext2", "erofs", "msi", "msp", "doc", "xls", "ppt", "msg", "z",
 			"001", "z01", "exe", "sfx",
 		},
 	},

@@ -42,7 +42,7 @@ type Driver struct{}
 func (Driver) ID() string { return "ext4" }
 
 func (Driver) Extensions() []string {
-	return []string{".ext4", ".ext3", ".ext2", ".img", ".simg", ".vhd"}
+	return []string{".ext4", ".ext3", ".ext2", ".img", ".simg", ".vhd", ".qcow2"}
 }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {

@@ -243,3 +243,21 @@ func equalPrefixLenArch(a, b []byte) int {
 	}
 	return i + equalPrefixLenScalar(a[i:], b[i:])
 }
+
+func isValidASCIIArch(data []byte) bool {
+	n := len(data)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		v0 := archsimd.LoadUint8x16(data[i:])
+		v1 := archsimd.LoadUint8x16(data[i+16:])
+		if v0.Or(v1).ReduceMax() >= 0x80 {
+			return false
+		}
+	}
+	for ; i+16 <= n; i += 16 {
+		if archsimd.LoadUint8x16(data[i:]).ReduceMax() >= 0x80 {
+			return false
+		}
+	}
+	return isValidASCIIScalar(data[i:])
+}

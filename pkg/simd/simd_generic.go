@@ -46,3 +46,7 @@ func countByteArch(data []byte, c byte) int {
 func equalPrefixLenArch(a, b []byte) int {
 	return equalPrefixLenScalar(a, b)
 }
+
+func isValidASCIIArch(data []byte) bool {
+	return isValidASCIIScalar(data)
+}

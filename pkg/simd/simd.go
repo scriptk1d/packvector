@@ -147,6 +147,14 @@ func EqualPrefixLen(a, b []byte) int {
 	return equalPrefixLenArch(a[:n], b[:n])
 }
 
+// IsValidASCII reports whether every byte in data is in [0x00, 0x7F] using hardware SIMD vectors.
+func IsValidASCII(data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	return isValidASCIIArch(data)
+}
+
 // ContainsFoldASCII reports whether haystack contains lowerNeedle using ASCII case-insensitive
 // matching with zero heap allocations. lowerNeedle must already be ASCII-lowercased.
 func ContainsFoldASCII(haystack, lowerNeedle []byte) bool {
@@ -200,6 +208,15 @@ func equalPrefixLenScalar(a, b []byte) int {
 		}
 	}
 	return len(a)
+}
+
+func isValidASCIIScalar(data []byte) bool {
+	for _, b := range data {
+		if b >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func containsFoldASCIIScalar(haystack, lowerNeedle []byte) bool {

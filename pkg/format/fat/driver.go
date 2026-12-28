@@ -34,7 +34,9 @@ type Driver struct{}
 
 func (Driver) ID() string { return "fat" }
 
-func (Driver) Extensions() []string { return []string{".img", ".fat", ".vfat", ".ima", ".vhd"} }
+func (Driver) Extensions() []string {
+	return []string{".img", ".fat", ".vfat", ".ima", ".vhd", ".qcow2"}
+}
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 512 && isValidFATBootSector(p.Header[:512]) {

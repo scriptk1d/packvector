@@ -213,8 +213,9 @@ func (v *VHDReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return written, nil
 }
 
-// UnwrapDiskContainer transparently unwraps Android Sparse (.simg) or Microsoft VHD (.vhd)
-// virtual disk layers so filesystem drivers (FAT, EXT4, EROFS) can mount them directly.
+// UnwrapDiskContainer transparently unwraps Android Sparse (.simg), QEMU QCOW2 (.qcow2),
+// or Microsoft VHD (.vhd) virtual disk layers so filesystem drivers (FAT, EXT4, EROFS)
+// can mount them directly.
 func UnwrapDiskContainer(r io.ReaderAt, size int64, header []byte) (io.ReaderAt, int64, string) {
 	if r == nil || size <= 0 {
 		return r, size, ""
@@ -222,6 +223,11 @@ func UnwrapDiskContainer(r io.ReaderAt, size int64, header []byte) (io.ReaderAt,
 	if IsAndroidSparseHeader(header) {
 		if sr, vSize, err := OpenAndroidSparseReaderAt(r, size); err == nil && vSize > 0 {
 			return sr, vSize, "simg"
+		}
+	}
+	if IsQCOW2Header(header) {
+		if qr, vSize, err := OpenQCOW2ReaderAt(r, size); err == nil && vSize > 0 {
+			return qr, vSize, "qcow2"
 		}
 	}
 	if size >= 512 {

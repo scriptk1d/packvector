@@ -377,3 +377,37 @@ func BenchmarkEqualPrefixLen_SIMD_64K(b *testing.B) {
 		_ = EqualPrefixLen(a, c)
 	}
 }
+
+func TestIsValidASCIIDifferential(t *testing.T) {
+	for _, n := range []int{0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 1025} {
+		buf := bytes.Repeat([]byte("PackVector-ASCII-0123456789\n"), (n/28)+1)[:n]
+		if !IsValidASCII(buf) {
+			t.Fatalf("expected true for pure ASCII len=%d", n)
+		}
+		if n > 0 {
+			for _, pos := range []int{0, n / 2, n - 1} {
+				orig := buf[pos]
+				buf[pos] = 0x80
+				if IsValidASCII(buf) {
+					t.Fatalf("expected false for high byte 0x80 at len=%d pos=%d", n, pos)
+				}
+				buf[pos] = 0xff
+				if IsValidASCII(buf) {
+					t.Fatalf("expected false for high byte 0xff at len=%d pos=%d", n, pos)
+				}
+				buf[pos] = orig
+			}
+		}
+	}
+}
+
+func BenchmarkIsValidASCII_SIMD_64K(b *testing.B) {
+	data := bytes.Repeat([]byte("PackVector-ASCII-Path-Check-0123456789/index.go\n"), 1400)[:64<<10]
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for range b.N {
+		if !IsValidASCII(data) {
+			b.Fatal("expected valid ASCII")
+		}
+	}
+}

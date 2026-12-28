@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
@@ -114,12 +115,7 @@ func DetectBest(entries []vfs.Entry) string {
 }
 
 func hasHighBytes(b []byte) bool {
-	for _, c := range b {
-		if c >= 0x80 {
-			return true
-		}
-	}
-	return false
+	return !simd.IsValidASCII(b)
 }
 
 func scoreCandidate(encName string, samples [][]byte) int {

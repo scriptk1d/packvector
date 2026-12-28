@@ -59,7 +59,88 @@ type Driver struct{}
 func (Driver) ID() string { return "squashfs" }
 
 func (Driver) Extensions() []string {
-	return []string{".squashfs", ".sqfs", ".sfs", ".snap"}
+	return []string{".squashfs", ".sqfs", ".sfs", ".snap", ".appimage"}
+}
+
+func isValidSquashFSSuperblock(sb []byte, avail int64) bool {
+	if len(sb) < 48 {
+		return false
+	}
+	magic := binary.LittleEndian.Uint32(sb[0:4])
+	major := binary.LittleEndian.Uint16(sb[28:30])
+	minor := binary.LittleEndian.Uint16(sb[30:32])
+	blkSize := binary.LittleEndian.Uint32(sb[12:16])
+	compID := binary.LittleEndian.Uint16(sb[20:22])
+	bytesUsed := binary.LittleEndian.Uint64(sb[40:48])
+	if magic != sqfsMagicLE || major != 4 || minor != 0 {
+		return false
+	}
+	if blkSize < 4096 || blkSize > 1<<20 || (blkSize&(blkSize-1)) != 0 {
+		return false
+	}
+	if compID < compGzip || compID > compZstd {
+		return false
+	}
+	return bytesUsed >= uint64(sqfsSuperblockLen) && bytesUsed <= uint64(avail)
+}
+
+// findEmbeddedSquashFSOffset detects Type-2 Linux AppImage / self-extracting ELF+SquashFS binaries.
+func findEmbeddedSquashFSOffset(r io.ReaderAt, size int64, header []byte) (int64, bool) {
+	if r == nil || size <= sqfsSuperblockLen || len(header) < 64 {
+		return 0, false
+	}
+	if !bytes.HasPrefix(header, []byte{0x7f, 'E', 'L', 'F'}) {
+		return 0, false
+	}
+	// Fast path: compute exact end of ELF binary from ELF64/ELF32 section header table.
+	var elfEnd int64
+	class := header[4]
+	dataEnc := header[5]
+	var bo binary.ByteOrder = binary.LittleEndian
+	if dataEnc == 2 {
+		bo = binary.BigEndian
+	}
+	if class == 2 && len(header) >= 64 { // ELF64
+		shoff := int64(bo.Uint64(header[40:48]))
+		shentsize := int64(bo.Uint16(header[58:60]))
+		shnum := int64(bo.Uint16(header[60:62]))
+		if shoff > 0 && shentsize > 0 && shnum > 0 {
+			elfEnd = shoff + shentsize*shnum
+		}
+	} else if class == 1 && len(header) >= 52 { // ELF32
+		shoff := int64(bo.Uint32(header[32:36]))
+		shentsize := int64(bo.Uint16(header[46:48]))
+		shnum := int64(bo.Uint16(header[48:50]))
+		if shoff > 0 && shentsize > 0 && shnum > 0 {
+			elfEnd = shoff + shentsize*shnum
+		}
+	}
+	if elfEnd > 0 && elfEnd+sqfsSuperblockLen <= size {
+		var sb [96]byte
+		if n, _ := r.ReadAt(sb[:], elfEnd); n == 96 && isValidSquashFSSuperblock(sb[:], size-elfEnd) {
+			return elfEnd, true
+		}
+	}
+
+	// Fallback scan up to first 2 MiB for stripped/custom AppImage runtime stubs.
+	scanLimit := min(size, 2<<20)
+	buf := make([]byte, scanLimit)
+	n, _ := r.ReadAt(buf, 0)
+	buf = buf[:n]
+	needle := []byte("hsqs")
+	pos := 64
+	for pos+int(sqfsSuperblockLen) <= len(buf) {
+		idx := bytes.Index(buf[pos:], needle)
+		if idx < 0 {
+			break
+		}
+		cand := pos + idx
+		if cand+int(sqfsSuperblockLen) <= len(buf) && isValidSquashFSSuperblock(buf[cand:], size-int64(cand)) {
+			return int64(cand), true
+		}
+		pos = cand + 4
+	}
+	return 0, false
 }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
@@ -70,8 +151,13 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 			return 100
 		}
 	}
+	if p.Source != nil {
+		if _, ok := findEmbeddedSquashFSOffset(p.Source, p.Size, p.Header); ok {
+			return 98
+		}
+	}
 	lower := strings.ToLower(p.Name)
-	for _, ext := range []string{".squashfs", ".sqfs", ".sfs"} {
+	for _, ext := range []string{".squashfs", ".sqfs", ".sfs", ".appimage"} {
 		if strings.HasSuffix(lower, ext) {
 			return 30
 		}
@@ -139,6 +225,13 @@ type metaBlock struct {
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
 	if opts.Size < sqfsSuperblockLen {
 		return nil, vfs.ErrCorruptArchive
+	}
+	var head [64]byte
+	if n, _ := r.ReadAt(head[:], 0); n == 64 && bytes.HasPrefix(head[:], []byte{0x7f, 'E', 'L', 'F'}) {
+		if off, ok := findEmbeddedSquashFSOffset(r, opts.Size, head[:]); ok {
+			r = io.NewSectionReader(r, off, opts.Size-off)
+			opts.Size -= off
+		}
 	}
 	var raw [sqfsSuperblockLen]byte
 	if _, err := r.ReadAt(raw[:], 0); err != nil {

@@ -509,3 +509,40 @@ func equalPrefixLenArch(a, b []byte) int {
 	}
 	return i + equalPrefixLenScalar(a[i:], b[i:])
 }
+
+func isValidASCIIArch(data []byte) bool {
+	n := len(data)
+	i := 0
+	if hasAVX512 && n >= 64 {
+		maxASCII := archsimd.BroadcastUint8x64(0x7f)
+		for ; i+64 <= n; i += 64 {
+			if archsimd.LoadUint8x64(data[i:]).Greater(maxASCII).ToBits() != 0 {
+				return false
+			}
+		}
+	}
+	if hasAVX2 && n-i >= 32 {
+		msb := archsimd.BroadcastUint8x32(0x80)
+		for ; i+64 <= n; i += 64 {
+			v0 := archsimd.LoadUint8x32(data[i:])
+			v1 := archsimd.LoadUint8x32(data[i+32:])
+			if !v0.Or(v1).And(msb).IsZero() {
+				return false
+			}
+		}
+		for ; i+32 <= n; i += 32 {
+			if !archsimd.LoadUint8x32(data[i:]).And(msb).IsZero() {
+				return false
+			}
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		msb := archsimd.BroadcastUint8x16(0x80)
+		for ; i+16 <= n; i += 16 {
+			if !archsimd.LoadUint8x16(data[i:]).And(msb).IsZero() {
+				return false
+			}
+		}
+	}
+	return isValidASCIIScalar(data[i:])
+}

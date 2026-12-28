@@ -156,4 +156,38 @@ func TestSquashFSv4ZstdOpenAndRead(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("zstd payload mismatch: len got %d want %d", len(got), len(payload))
 	}
+
+	// Verify Type-2 Linux AppImage (ELF64 stub + concatenated SquashFS v4 image) opens seamlessly.
+	const elfStubLen = 4096
+	elfStub := make([]byte, elfStubLen)
+	copy(elfStub[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	elfStub[4] = 2                                          // ELF64
+	elfStub[5] = 1                                          // Little-Endian
+	binary.LittleEndian.PutUint64(elfStub[40:48], 4096-128) // e_shoff
+	binary.LittleEndian.PutUint16(elfStub[58:60], 64)       // e_shentsize
+	binary.LittleEndian.PutUint16(elfStub[60:62], 2)        // e_shnum -> elfEnd = 4096
+	appImg := append(elfStub, raw...)
+
+	arReader := bytes.NewReader(appImg)
+	aProbe := vfs.BuildProbeContext("PackVector.AppImage", int64(len(appImg)), arReader)
+	if sc := (Driver{}).Probe(ctx, aProbe); sc != 98 {
+		t.Fatalf("expected AppImage SquashFS probe score 98, got %d", sc)
+	}
+	aAr, err := (Driver{}).Open(ctx, arReader, vfs.OpenOptions{Name: "PackVector.AppImage", Size: int64(len(appImg))})
+	if err != nil {
+		t.Fatalf("Open AppImage: %v", err)
+	}
+	defer aAr.Close()
+	if len(aAr.Entries()) != 2 || aAr.Entries()[0].Path != "hello.txt" {
+		t.Fatalf("unexpected AppImage entries: %+v", aAr.Entries())
+	}
+	arc, err := aAr.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aGot, _ := io.ReadAll(arc)
+	_ = arc.Close()
+	if !bytes.Equal(aGot, payload) {
+		t.Fatalf("AppImage payload mismatch")
+	}
 }
