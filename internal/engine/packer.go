@@ -250,6 +250,11 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 }
 
 func collectPackItems(inputs []string) ([]sourceFileItem, int64, error) {
+	return collectPackItemsWithPrefix(inputs, "")
+}
+
+func collectPackItemsWithPrefix(inputs []string, archivePrefix string) ([]sourceFileItem, int64, error) {
+	cleanPrefix := strings.Trim(strings.ReplaceAll(archivePrefix, "\\", "/"), "/")
 	var (
 		items      []sourceFileItem
 		totalBytes int64
@@ -271,7 +276,13 @@ func collectPackItems(inputs []string) ([]sourceFileItem, int64, error) {
 				return err
 			}
 			slashRel := filepath.ToSlash(rel)
-			if slashRel == "." || slashRel == "" || seenRel[slashRel] {
+			if slashRel == "." || slashRel == "" {
+				return nil
+			}
+			if cleanPrefix != "" {
+				slashRel = cleanPrefix + "/" + slashRel
+			}
+			if seenRel[slashRel] {
 				return nil
 			}
 			seenRel[slashRel] = true

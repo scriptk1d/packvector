@@ -57,15 +57,129 @@ func (wb *Workbench) RenderRootView() {
 	nothing.BindThemeAndZoom(wb.ThemeMgr, wb.ZoomCtrl)
 	wb.mountCommandPalette()
 
+	// Cross-platform Mouse Side Buttons (X11/Wayland button 8/9, Windows XBUTTON1/2, macOS Back/Forward)
+	// arrive as ui.KeyBack and ui.KeyForward window shortcuts in mygo!
+	ui.Shortcut(0, ui.KeyBack, func() {
+		if !wb.AnyModalOpen() {
+			wb.NavigateBack()
+		}
+	})
+	ui.Shortcut(0, ui.KeyForward, func() {
+		if !wb.AnyModalOpen() {
+			wb.NavigateForward()
+		}
+	})
+	ui.Shortcut(ui.Alt, ui.KeyLeft, func() {
+		if !wb.AnyModalOpen() {
+			wb.NavigateBack()
+		}
+	})
+	ui.Shortcut(ui.Alt, ui.KeyRight, func() {
+		if !wb.AnyModalOpen() {
+			wb.NavigateForward()
+		}
+	})
+	ui.Shortcut(ui.Alt, ui.KeyUp, func() {
+		if !wb.AnyModalOpen() {
+			wb.NavigateUp()
+		}
+	})
+	ui.Shortcut(0, ui.KeyBackspace, func() {
+		if !wb.AnyModalOpen() && !ui.Current().FocusTakesText() {
+			wb.NavigateUp()
+		}
+	})
+	ui.Shortcut(0, ui.KeyF2, func() {
+		if !wb.AnyModalOpen() && !ui.Current().FocusTakesText() && wb.ActiveView.Peek() == ViewBrowser {
+			if target := wb.primarySelectedArchivePath(); target != "" {
+				wb.OpenRenameModal(target)
+			}
+		}
+	})
+	ui.Shortcut(0, ui.KeyDelete, func() {
+		if !wb.AnyModalOpen() && !ui.Current().FocusTakesText() && wb.ActiveView.Peek() == ViewBrowser {
+			if paths := wb.activeSelectedArchivePaths(); len(paths) > 0 {
+				wb.RequestDeletePaths(paths)
+			}
+		}
+	})
+
 	ui.Column().
 		OnFileDrop(func(paths []string) {
 			wb.HandleDroppedPaths(paths)
 		}).
-		OnKey(func(ev ui.KeyEvent) bool {
-			if ev.Mods == 0 && ev.Key == ui.KeyEscape && wb.LoadingActive.Peek() {
-				wb.CancelActiveLoad()
-				return true
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && !wb.AnyModalOpen() {
+				if ev.Button == 3 {
+					wb.NavigateBack()
+				} else if ev.Button == 4 {
+					wb.NavigateForward()
+				}
 			}
+		}).
+		OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods == 0 && ev.Key == ui.KeyEscape {
+				if wb.LoadingActive.Peek() {
+					wb.CancelActiveLoad()
+					return true
+				}
+				if wb.AuditRunning.Peek() {
+					wb.CancelActiveAudit()
+					return true
+				}
+				if wb.RuleEditorModal.Peek() {
+					wb.RuleEditorModal.Set(false)
+					return true
+				}
+				if wb.EncryptModal.Peek() {
+					wb.EncryptModal.Set(false)
+					return true
+				}
+				if wb.NamePromptModal.Peek() {
+					wb.NamePromptModal.Set(false)
+					return true
+				}
+				if wb.DeleteConfirmModal.Peek() {
+					wb.DeleteConfirmModal.Set(false)
+					return true
+				}
+				if wb.InfoModal.Peek() {
+					wb.InfoModal.Set(false)
+					return true
+				}
+				if wb.PackModal.Peek() {
+					wb.PackModal.Set(false)
+					return true
+				}
+			}
+
+			if !wb.AnyModalOpen() {
+				if ev.Mods == 0 && ev.Key == ui.KeyBack {
+					return wb.NavigateBack()
+				}
+				if ev.Mods == 0 && ev.Key == ui.KeyForward {
+					return wb.NavigateForward()
+				}
+				if !ui.Current().FocusTakesText() {
+					switch {
+					case ev.Mods == 0 && ev.Key == ui.KeyBackspace:
+						return wb.NavigateUp()
+					case ev.Mods == 0 && ev.Key == ui.KeyEnter && wb.ActiveView.Peek() == ViewBrowser:
+						return wb.activateFocusedOrSelectedBrowserRow()
+					case ev.Mods == 0 && ev.Key == ui.KeyF2 && wb.ActiveView.Peek() == ViewBrowser:
+						if target := wb.primarySelectedArchivePath(); target != "" {
+							wb.OpenRenameModal(target)
+							return true
+						}
+					case ev.Mods == 0 && ev.Key == ui.KeyDelete && wb.ActiveView.Peek() == ViewBrowser:
+						if paths := wb.activeSelectedArchivePaths(); len(paths) > 0 {
+							wb.RequestDeletePaths(paths)
+							return true
+						}
+					}
+				}
+			}
+
 			return wb.Keys.Dispatch(ev.Mods, ev.Key, func(actionID string) bool {
 				switch actionID {
 				case "command_palette":
@@ -76,10 +190,16 @@ func (wb *Workbench) RenderRootView() {
 					wb.PackModal.Set(true)
 				case "extract_archive":
 					wb.TriggerExtractToFolder()
+				case "encrypt_archive":
+					wb.OpenEncryptConvertModal(true)
+				case "test_integrity":
+					wb.TriggerTestIntegrity(nil)
 				case "toggle_preview":
 					wb.TogglePreviewInspector()
 				case "toggle_transfers":
 					wb.ToggleTransferPanel()
+				case "open_settings", "view_settings":
+					wb.ApplyWorkspacePreset(ViewSettings)
 				case "view_browser":
 					wb.ApplyWorkspacePreset(ViewBrowser)
 				case "view_structure":
@@ -106,7 +226,7 @@ func (wb *Workbench) RenderRootView() {
 			window.RenderTitleBar(window.TitleBarConfig{
 				BrandIcon:     icons.ArchiveZip,
 				BrandTitle:    "packvector",
-				VersionBadge:  "v0.1.0",
+				VersionBadge:  "v0.2.0",
 				EnableOSDrag:  true,
 				ShowWinChrome: runtime.GOOS != "darwin",
 				CenterTitle: func() string {
@@ -122,18 +242,36 @@ func (wb *Workbench) RenderRootView() {
 				},
 				Menus: []window.MenuSpec{
 					{Label: "Archive", Populate: func(m *ui.Menu) {
+						hasArc := wb.Session.HasActive()
+						writable, _, _ := wb.Session.CanMutateInPlace()
 						m.Item("Open Archive... (Ctrl+O)").OnClick(func() { wb.TriggerNativeOpenArchive() })
 						m.Item("Create New Archive... (Ctrl+N)").OnClick(func() { wb.PackModal.Set(true) })
 						m.Separator()
-						m.Item("Extract Here").OnClick(func() { wb.TriggerExtractHere() })
-						m.Item("Extract To Folder... (Ctrl+E)").OnClick(func() { wb.TriggerExtractToFolder() })
+						m.Item("Extract Here").Disabled(!hasArc).OnClick(func() { wb.TriggerExtractHere() })
+						m.Item("Extract To Folder... (Ctrl+E)").Disabled(!hasArc).OnClick(func() { wb.TriggerExtractToFolder() })
 						m.Separator()
-						smartLabel := "SmartRoot Anti-Scatter: ON"
-						if !wb.ExtractSmartRoot.Peek() {
-							smartLabel = "SmartRoot Anti-Scatter: OFF"
-						}
-						m.Item(smartLabel).OnClick(func() {
-							wb.ExtractSmartRoot.Update(func(v bool) bool { return !v })
+						m.Item("Add Files to Archive...").Disabled(!hasArc).OnClick(func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) })
+						m.Item("Add Folder to Archive...").Disabled(!hasArc).OnClick(func() { wb.TriggerAddFolderToArchive(wb.CurrentDir.Peek()) })
+						m.Item("New Folder in Archive...").Disabled(!writable).OnClick(func() { wb.OpenNewFolderModal(wb.CurrentDir.Peek()) })
+						m.Item("Rename Selected... (F2)").Disabled(!writable || wb.primarySelectedArchivePath() == "").OnClick(func() {
+							wb.OpenRenameModal(wb.primarySelectedArchivePath())
+						})
+						m.Item("Delete Selected from Archive (Del)").Danger().Disabled(!writable || len(wb.activeSelectedArchivePaths()) == 0).OnClick(func() {
+							wb.RequestDeletePaths(wb.activeSelectedArchivePaths())
+						})
+						m.Separator()
+						m.Item("Set Password (AES-256) / Convert Archive... (Ctrl+L)").Disabled(!hasArc).OnClick(func() {
+							wb.OpenEncryptConvertModal(true)
+						})
+						m.Item("Test Archive Integrity (Ctrl+T)").Disabled(!hasArc).OnClick(func() {
+							wb.TriggerTestIntegrity(nil)
+						})
+						m.Item("Archive Properties & Comment...").Disabled(!hasArc).OnClick(func() {
+							wb.OpenArchiveInfoModal()
+						})
+						m.Separator()
+						m.Item("Settings & Preferences... (Ctrl+,)").OnClick(func() {
+							wb.ApplyWorkspacePreset(ViewSettings)
 						})
 					}},
 					{Label: "Panels", Populate: func(m *ui.Menu) {
@@ -150,6 +288,8 @@ func (wb *Workbench) RenderRootView() {
 						m.Item("Space Analytics: Float Window").OnClick(func() { wb.FloatPanel(PaneStructure) })
 						m.Item("YAML Security Audit: Split Right").OnClick(func() { wb.DockPanel(PaneAudit, layout.SplitRight) })
 						m.Item("YAML Security Audit: Float Window").OnClick(func() { wb.FloatPanel(PaneAudit) })
+						m.Item("Settings Panel: Split Right").OnClick(func() { wb.DockPanel(PaneSettings, layout.SplitRight) })
+						m.Item("Settings Panel: Float Window").OnClick(func() { wb.FloatPanel(PaneSettings) })
 						m.Item("Transfer Queue: Dock Bottom").OnClick(func() { wb.DockPanel(PaneTransfers, layout.SplitDown) })
 						m.Item("Transfer Queue: Float Window").OnClick(func() { wb.FloatPanel(PaneTransfers) })
 						m.Separator()
@@ -166,7 +306,10 @@ func (wb *Workbench) RenderRootView() {
 					{Label: "Themes", Populate: func(m *ui.Menu) {
 						for _, name := range theme.Featured() {
 							themeName := name
-							m.Item(themeName).OnClick(func() { wb.ThemeMgr.SetByName(themeName) })
+							m.Item(themeName).OnClick(func() {
+								wb.ThemeMgr.SetByName(themeName)
+								wb.ApplyAndSaveSettings()
+							})
 						}
 					}},
 				},
@@ -191,7 +334,7 @@ func (wb *Workbench) RenderRootView() {
 				ui.Dynamic(func() {
 					_ = wb.ArchiveEpoch.Get()
 					activePreset := wb.ActiveView.Get()
-					if !wb.Session.HasActive() && activePreset != ViewAudit {
+					if !wb.Session.HasActive() && activePreset != ViewAudit && activePreset != ViewSettings {
 						wb.renderWelcomeDropCanvas()
 						return
 					}
@@ -220,7 +363,7 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 		s.Height(40),
 		s.Shrink(0),
 		s.Padding(0, 10),
-		s.Gap(6),
+		s.Gap(5),
 		s.Align(s.Center),
 		s.Background(s.Palette.Surface),
 		s.BorderWidth(0, 0, 1, 0),
@@ -239,15 +382,42 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 			wb.PackModal.Set(true)
 		})
 
-		// Non-occluded square-cornered breadcrumb navigation bar
+		// WinRAR-parity Actions Popover Menu Button (Add Files, Encrypt AES-256, Test Integrity, Comment/Info, Delete, Rename)
+		ui.ButtonBase().
+			Label("Archive Tools").
+			Tooltip("WinRAR Archive Tools: Add Files, Encrypt Password, Test Integrity, Info & Comment").
+			PopoverMenuButton(func(m *ui.Menu) {
+				applySquareMenuTheme(m)
+				wb.populateWinRARToolsMenu(m)
+			}).
+			Style(
+				s.Width(26),
+				s.Height(26),
+				s.Radius(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.Palette.Background),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.BorderStrong),
+				s.TextColor(s.Palette.Text),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+				s.Cursor(s.CursorPointer),
+				s.Shrink(0),
+			).
+			Children(func() {
+				ui.Icon(icons.MoreDots).Style(s.Width(13), s.Height(13))
+			})
+
+		// Non-occluded square-cornered breadcrumb navigation bar with Back / Forward / Up
 		ui.Box().Style(
 			s.Width(0),
 			s.Grow(1),
 			s.Basis(0),
-			s.MinWidth(150),
+			s.MinWidth(136),
 		).Children(func() {
 			ui.Dynamic(func() {
 				_ = wb.ArchiveEpoch.Get()
+				_ = wb.NavEpoch.Get()
 				curDir := wb.CurrentDir.Get()
 				meta, caps, stackNames, ok := wb.Session.ActiveLayerMeta()
 				if !ok {
@@ -297,37 +467,19 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 					}
 				}
 
-				parentTarget := fmt.Sprintf("layer:%d", max(len(stackNames)-1, 0))
-				if curDir != "" {
-					parentDir := path.Dir(curDir)
-					if parentDir == "." {
-						parentTarget = fmt.Sprintf("layer:%d", len(stackNames)-1)
-					} else {
-						parentTarget = "dir:" + parentDir
-					}
-				} else if len(stackNames) > 1 {
-					parentTarget = fmt.Sprintf("layer:%d", len(stackNames)-2)
-				}
-
 				navigateTarget := func(target string) {
 					if after, ok := strings.CutPrefix(target, "layer:"); ok {
 						var depth int
 						_, _ = fmt.Sscanf(after, "%d", &depth)
-						if depth < len(stackNames)-1 {
-							wb.Session.PopToLayer(depth)
-							wb.afterLayerChanged()
-						} else {
-							wb.CurrentDir.Set("")
-						}
+						wb.NavigateToLayer(depth)
 						return
 					}
 					if after, ok := strings.CutPrefix(target, "dir:"); ok {
-						wb.CurrentDir.Set(after)
-						wb.ExpandAncestorsOf(after)
+						wb.NavigateToDir(after)
 					}
 				}
 
-				renderToolbarBreadcrumbBar(parentTarget, segs, navigateTarget, func() {
+				wb.renderToolbarBreadcrumbBar(segs, navigateTarget, func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
 						if caps.HeaderEncrypted {
 							badge.Status("AES-256", badge.ToneWarning)
@@ -345,7 +497,7 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 			})
 		})
 
-		ui.Box().Style(s.Width(196), s.Shrink(0)).Children(func() {
+		ui.Box().Style(s.Width(174), s.Shrink(0)).Children(func() {
 			input.Search(wb.FilterQuery, input.SearchOptions{
 				Placeholder:  func() string { return "Filter *.ext or path..." },
 				ClearTooltip: "Clear filter (Esc)",
@@ -354,11 +506,12 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 			})
 		})
 
-		// Collapsible / Floating Preview Inspector quick buttons
+		// Collapsible / Floating Preview Inspector + Settings quick buttons
 		ui.Dynamic(func() {
 			_ = wb.SplitTree.Root.Get()
 			_ = wb.FloatMgr.Windows.Get()
 			_ = wb.FloatMgr.Detached.Get()
+			activeView := wb.ActiveView.Get()
 			previewOpen := wb.IsPaneVisible(PanePreview)
 			previewFloated := wb.IsPaneFloating(PanePreview)
 
@@ -387,6 +540,18 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						}
 					},
 				)
+				renderSquareIconToggle(
+					icons.Settings,
+					"Settings & Preferences (Ctrl+,)",
+					activeView == ViewSettings || wb.IsPaneVisible(PaneSettings),
+					func() {
+						if activeView == ViewSettings {
+							wb.ApplyWorkspacePreset(ViewBrowser)
+						} else {
+							wb.ApplyWorkspacePreset(ViewSettings)
+						}
+					},
+				)
 			})
 		})
 
@@ -398,6 +563,137 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 		}, wb.ActiveView, func(viewKey string) {
 			wb.ApplyWorkspacePreset(viewKey)
 		})
+	})
+}
+
+func (wb *Workbench) renderToolbarBreadcrumbBar(
+	segments []tree.BreadcrumbSegment,
+	onNavigate func(targetFocus string),
+	rightExtra func(),
+) {
+	canBack := wb.CanNavigateBack()
+	canFwd := wb.CanNavigateForward()
+	canUp := wb.CanNavigateUp()
+
+	ui.Row().
+		Style(
+			s.Width(s.Fill),
+			s.Height(26),
+			s.Padding(0, 5),
+			s.Gap(4),
+			s.Align(s.Center),
+			s.Radius(0),
+			s.Background(s.Palette.Background),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Accent.Alpha(0.55)),
+			s.Overflow(s.Clip),
+		).
+		Children(func() {
+			renderBreadcrumbNavIconBtn("Back", "Navigate Back (Mouse Side Back / Alt+Left)", icons.ArrowLeft, canBack, func() {
+				wb.NavigateBack()
+			})
+			renderBreadcrumbNavIconBtn("Forward", "Navigate Forward (Mouse Side Forward / Alt+Right)", icons.ArrowRight, canFwd, func() {
+				wb.NavigateForward()
+			})
+			renderBreadcrumbNavIconBtn("Up", "Navigate Up to Parent (Backspace / Alt+Up)", svgBreadcrumbUp, canUp, func() {
+				wb.NavigateUp()
+			})
+
+			ui.Row().
+				Style(
+					s.Grow(1),
+					s.Basis(0),
+					s.MinWidth(0),
+					s.Align(s.Center),
+					s.Gap(1),
+					s.Overflow(s.Clip),
+				).
+				Children(func() {
+					for idx, seg := range segments {
+						segCopy := seg
+						isLast := idx == len(segments)-1
+						if idx > 0 {
+							ui.Icon(icons.ChevronRight).Style(s.Width(9), s.Height(9), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+						}
+						fg := s.Palette.TextMuted
+						weight := s.Regular
+						shrinkFactor := float32(1)
+						minW := float32(0)
+						if isLast {
+							fg = s.Palette.Text
+							weight = s.Semibold
+							shrinkFactor = 0.2
+							minW = 24
+						}
+						if segCopy.AccentHex != "" {
+							fg = s.Hex(segCopy.AccentHex)
+						}
+						ui.ButtonBase().
+							Label(segCopy.Label).
+							Tooltip(segCopy.Label).
+							Style(
+								s.Height(20),
+								s.Padding(0, 3),
+								s.Radius(0),
+								s.Align(s.Center),
+								s.MinWidth(minW),
+								s.Shrink(shrinkFactor),
+								s.Overflow(s.Clip),
+								s.Hover(s.Background(s.Palette.SurfaceHover)),
+								s.Cursor(s.CursorPointer),
+							).
+							OnClick(func() {
+								if onNavigate != nil {
+									onNavigate(segCopy.FocusValue)
+								}
+							}).
+							Children(func() {
+								ui.Text(segCopy.Label).Style(
+									s.MinWidth(0),
+									s.Shrink(1),
+									s.FontSize(11),
+									s.FontWeight(weight),
+									s.TextColor(fg),
+									s.SingleLine(true),
+								)
+							})
+					}
+				})
+
+			if rightExtra != nil {
+				rightExtra()
+			}
+		})
+}
+
+func renderBreadcrumbNavIconBtn(label, tip string, ic *ui.SVG, enabled bool, onClick func()) {
+	fg := s.Palette.Accent
+	bg := s.Palette.SurfaceHover
+	cursor := s.CursorPointer
+	if !enabled {
+		fg = s.Palette.TextMuted.Alpha(0.45)
+		bg = s.Transparent
+		cursor = s.CursorDefault
+	}
+	btn := ui.ButtonBase().
+		Label(label).
+		Tooltip(tip).
+		Style(
+			s.Width(18),
+			s.Height(19),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Radius(0),
+			s.Background(bg),
+			s.Cursor(cursor),
+			s.Shrink(0),
+		)
+	if enabled {
+		btn.Style(s.Hover(s.Background(s.Palette.Accent.Alpha(0.22))))
+		btn.OnClick(onClick)
+	}
+	btn.Children(func() {
+		ui.Icon(ic).Style(s.Width(10.5), s.Height(10.5), s.TextColor(fg), s.Shrink(0))
 	})
 }
 
@@ -523,114 +819,380 @@ func renderSquareSegmented(options []input.SegmentOption, active *ui.Signal[stri
 	})
 }
 
-func renderToolbarBreadcrumbBar(
-	parentFocus string,
-	segments []tree.BreadcrumbSegment,
-	onNavigate func(targetFocus string),
-	rightExtra func(),
-) {
-	ui.Row().
-		Style(
-			s.Width(s.Fill),
-			s.Height(26),
-			s.Padding(0, 6),
-			s.Gap(6),
-			s.Align(s.Center),
-			s.Radius(0),
-			s.Background(s.Palette.Background),
-			s.BorderWidth(1),
-			s.BorderColor(s.Palette.Accent.Alpha(0.55)),
-			s.Overflow(s.Clip),
-		).
-		Children(func() {
-			ui.ButtonBase().
-				Label("Up").
-				Tooltip("Navigate Up").
-				Style(
-					s.Height(19),
-					s.Padding(0, 5),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Radius(0),
-					s.Background(s.Palette.SurfaceHover),
-					s.Hover(s.Background(s.Palette.Accent.Alpha(0.22))),
-					s.Cursor(s.CursorPointer),
-					s.Shrink(0),
-				).
-				OnClick(func() {
-					if onNavigate != nil {
-						onNavigate(parentFocus)
-					}
-				}).
-				Children(func() {
-					ui.Icon(svgBreadcrumbUp).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.Accent), s.Shrink(0))
-				})
+// --- Context Menus & WinRAR Tool Menus ---
 
-			ui.Row().
-				Style(
-					s.Grow(1),
-					s.Basis(0),
-					s.MinWidth(0),
-					s.Align(s.Center),
-					s.Gap(2),
-					s.Overflow(s.Clip),
-				).
-				Children(func() {
-					for idx, seg := range segments {
-						segCopy := seg
-						isLast := idx == len(segments)-1
-						if idx > 0 {
-							ui.Icon(icons.ChevronRight).Style(s.Width(10), s.Height(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
-						}
-						fg := s.Palette.TextMuted
-						weight := s.Regular
-						shrinkFactor := float32(1)
-						minW := float32(28)
-						if isLast {
-							fg = s.Palette.Text
-							weight = s.Semibold
-							shrinkFactor = 0.25
-							minW = 56
-						}
-						if segCopy.AccentHex != "" {
-							fg = s.Hex(segCopy.AccentHex)
-						}
-						ui.ButtonBase().
-							Label(segCopy.Label).
-							Tooltip(segCopy.Label).
-							Style(
-								s.Height(20),
-								s.Padding(0, 4),
-								s.Radius(0),
-								s.Align(s.Center),
-								s.MinWidth(minW),
-								s.Shrink(shrinkFactor),
-								s.Overflow(s.Clip),
-								s.Hover(s.Background(s.Palette.SurfaceHover)),
-								s.Cursor(s.CursorPointer),
-							).
-							OnClick(func() {
-								if onNavigate != nil {
-									onNavigate(segCopy.FocusValue)
-								}
-							}).
-							Children(func() {
-								ui.Text(segCopy.Label).Style(
-									s.MinWidth(0),
-									s.Shrink(1),
-									s.FontSize(11),
-									s.FontWeight(weight),
-									s.TextColor(fg),
-									s.SingleLine(true),
-								)
-							})
-					}
-				})
+func (wb *Workbench) populateWinRARToolsMenu(m *ui.Menu) {
+	hasArc := wb.Session.HasActive()
+	writable, _, _ := wb.Session.CanMutateInPlace()
+	curDir := wb.CurrentDir.Peek()
+	selPaths := wb.activeSelectedArchivePaths()
 
-			if rightExtra != nil {
-				rightExtra()
+	m.Item("Add Files to Current Folder...").Disabled(!hasArc).OnClick(func() {
+		wb.TriggerAddFilesToArchive(curDir)
+	})
+	m.Item("Add Folder to Current Folder...").Disabled(!hasArc).OnClick(func() {
+		wb.TriggerAddFolderToArchive(curDir)
+	})
+	m.Item("Create New Folder in Archive...").Disabled(!writable).OnClick(func() {
+		wb.OpenNewFolderModal(curDir)
+	})
+	m.Separator()
+	m.Item("Set Password (AES-256) / Convert Archive...").Disabled(!hasArc).OnClick(func() {
+		wb.OpenEncryptConvertModal(true)
+	})
+	m.Item("Test Archive Integrity (CRC-32)").Disabled(!hasArc).OnClick(func() {
+		wb.TriggerTestIntegrity(nil)
+	})
+	m.Item("Archive Properties & Comment...").Disabled(!hasArc).OnClick(func() {
+		wb.OpenArchiveInfoModal()
+	})
+	m.Separator()
+	if curDir != "" {
+		m.Item("Audit Current Folder (" + path.Base(curDir) + "/)").Disabled(!hasArc).OnClick(func() {
+			wb.TriggerAuditScope(curDir, true)
+		})
+	}
+	m.Item("Audit Entire Archive (YAML Malware Scan)").Disabled(!hasArc).OnClick(func() {
+		wb.TriggerAuditScope("", true)
+	})
+	if len(selPaths) > 0 {
+		m.Separator()
+		if len(selPaths) == 1 {
+			m.Item("Rename '" + path.Base(selPaths[0]) + "'... (F2)").Disabled(!writable).OnClick(func() {
+				wb.OpenRenameModal(selPaths[0])
+			})
+		}
+		m.Item(fmt.Sprintf("Delete %d Selected Item(s) (Del)", len(selPaths))).Danger().Disabled(!writable).OnClick(func() {
+			wb.RequestDeletePaths(selPaths)
+		})
+	}
+	m.Separator()
+	m.Item("Settings & Preferences... (Ctrl+,)").OnClick(func() {
+		wb.ApplyWorkspacePreset(ViewSettings)
+	})
+}
+
+func (wb *Workbench) populateFileRowContextMenu(m *ui.Menu, r engine.EntryRow) {
+	if r.Key == ParentNavRowKey {
+		m.Item("Navigate Up (Backspace)").OnClick(func() {
+			wb.NavigateUp()
+		})
+		if wb.CanNavigateBack() {
+			m.Item("Navigate Back (Mouse Side Back)").OnClick(func() {
+				wb.NavigateBack()
+			})
+		}
+		return
+	}
+
+	// Ensure right-clicked row is active selection if not already part of multi-selection.
+	if !wb.SelectedRows.Peek()[r.Key] {
+		wb.SelectedRow.Set(r.Key)
+	}
+	writable, _, _ := wb.Session.CanMutateInPlace()
+	selKeys := wb.effectiveSelectionKeysForRow(r)
+	selPaths := wb.Session.ResolveSelectionPaths(selKeys)
+
+	if r.IsDir {
+		m.Item("Open Folder").OnClick(func() {
+			wb.NavigateToDir(r.FullPath)
+		})
+	} else if r.Flags&vfs.EntryFlagNestedHint != 0 && r.HasEntryID {
+		m.Item("Mount Nested Archive in Memory").OnClick(func() {
+			wb.drillIntoNestedAsync(r)
+		})
+		m.Item("Preview Raw Archive Header").OnClick(func() {
+			wb.EnsurePreviewOpen()
+			wb.LoadPreviewAsync(r.ID)
+		})
+	} else if r.HasEntryID {
+		m.Item("Preview File").OnClick(func() {
+			wb.EnsurePreviewOpen()
+			wb.LoadPreviewAsync(r.ID)
+		})
+		m.Item("Inspect Raw Bytes (HexView)").OnClick(func() {
+			wb.EnsurePreviewOpen()
+			data, _, _, err := wb.Session.ReadEntryPreview(context.Background(), r.ID)
+			if err == nil {
+				wb.FocusedID.Set(int(r.ID))
+				wb.HexState.SetData(data)
+				wb.PreviewKind.Set(PreviewHex)
 			}
 		})
+	}
+
+	auditLabel := "Audit Only This File (YAML & SHA-256)"
+	if r.IsDir {
+		auditLabel = "Audit Only This Folder (YAML & SHA-256)"
+	}
+	m.Item(auditLabel).OnClick(func() {
+		wb.TriggerAuditScope(r.FullPath, true)
+	})
+
+	m.Separator()
+	extractLbl := "Extract Selected"
+	if len(selKeys) == 1 {
+		extractLbl = "Extract '" + strings.TrimSuffix(r.Name, "/") + "'"
+	} else {
+		extractLbl = fmt.Sprintf("Extract %d Selected Items", len(selKeys))
+	}
+	m.Item(extractLbl + " Here").OnClick(func() {
+		wb.TriggerExtractTargetsHere(selKeys)
+	})
+	m.Item(extractLbl + " To Folder...").OnClick(func() {
+		wb.TriggerExtractTargetsToFolder(selKeys)
+	})
+	m.Item("Test Integrity (CRC-32)").OnClick(func() {
+		wb.TriggerTestIntegrity(wb.Session.ResolveSelectionTargets(selKeys))
+	})
+
+	m.Separator()
+	targetAddDir := wb.CurrentDir.Peek()
+	addWhere := "Current Folder"
+	if r.IsDir {
+		targetAddDir = r.FullPath
+		addWhere = "'" + strings.TrimSuffix(r.Name, "/") + "'"
+	}
+	m.Item("Add Files into " + addWhere + "...").OnClick(func() {
+		wb.TriggerAddFilesToArchive(targetAddDir)
+	})
+	m.Item("Add Folder into " + addWhere + "...").OnClick(func() {
+		wb.TriggerAddFolderToArchive(targetAddDir)
+	})
+	m.Item("New Subfolder...").Disabled(!writable).OnClick(func() {
+		wb.OpenNewFolderModal(targetAddDir)
+	})
+	m.Item("Set Password (AES-256) / Convert Archive...").OnClick(func() {
+		wb.OpenEncryptConvertModal(true)
+	})
+
+	m.Separator()
+	m.Item("Rename... (F2)").Disabled(!writable).OnClick(func() {
+		wb.OpenRenameModal(r.FullPath)
+	})
+	delLabel := "Delete from Archive (Del)"
+	if len(selPaths) > 1 {
+		delLabel = fmt.Sprintf("Delete %d Items from Archive (Del)", len(selPaths))
+	}
+	m.Item(delLabel).Danger().Disabled(!writable).OnClick(func() {
+		if len(selPaths) > 0 {
+			wb.RequestDeletePaths(selPaths)
+		} else {
+			wb.RequestDeletePaths([]string{r.FullPath})
+		}
+	})
+
+	m.Separator()
+	m.Item("Copy Entry Path").OnClick(func() {
+		wb.CopyTextToClipboard("Path", r.FullPath)
+	})
+	if !r.IsDir && r.HasEntryID {
+		m.Item("Copy Entry SHA-256").OnClick(func() {
+			wb.CopyEntrySHA256Async(r.ID, r.FullPath)
+		})
+	}
+}
+
+func (wb *Workbench) populateEmptyBrowserContextMenu(m *ui.Menu) {
+	curDir := wb.CurrentDir.Peek()
+	writable, _, _ := wb.Session.CanMutateInPlace()
+
+	if wb.CanNavigateUp() {
+		m.Item("Navigate Up (Backspace)").OnClick(func() { wb.NavigateUp() })
+	}
+	if wb.CanNavigateBack() {
+		m.Item("Navigate Back (Mouse Side Back)").OnClick(func() { wb.NavigateBack() })
+	}
+	if wb.CanNavigateForward() {
+		m.Item("Navigate Forward (Mouse Side Forward)").OnClick(func() { wb.NavigateForward() })
+	}
+	if wb.CanNavigateUp() || wb.CanNavigateBack() || wb.CanNavigateForward() {
+		m.Separator()
+	}
+
+	m.Item("Add Files Here...").OnClick(func() { wb.TriggerAddFilesToArchive(curDir) })
+	m.Item("Add Folder Here...").OnClick(func() { wb.TriggerAddFolderToArchive(curDir) })
+	m.Item("Create New Folder...").Disabled(!writable).OnClick(func() { wb.OpenNewFolderModal(curDir) })
+	m.Separator()
+	m.Item("Extract Entire Archive Here").OnClick(func() { wb.TriggerExtractHere() })
+	m.Item("Extract Entire Archive To...").OnClick(func() { wb.TriggerExtractToFolder() })
+	m.Item("Test Archive Integrity").OnClick(func() { wb.TriggerTestIntegrity(nil) })
+	if curDir != "" {
+		m.Item("Audit Current Folder (" + path.Base(curDir) + "/)").OnClick(func() {
+			wb.TriggerAuditScope(curDir, true)
+		})
+	}
+	m.Item("Audit Entire Archive").OnClick(func() { wb.TriggerAuditScope("", true) })
+	m.Separator()
+	m.Item("Set Password (AES-256) / Convert Archive...").OnClick(func() {
+		wb.OpenEncryptConvertModal(true)
+	})
+	m.Item("Archive Properties & Comment...").OnClick(func() {
+		wb.OpenArchiveInfoModal()
+	})
+}
+
+func (wb *Workbench) populateDirTreeContextMenu(m *ui.Menu, n engine.DirTreeNode) {
+	writable, _, _ := wb.Session.CanMutateInPlace()
+
+	m.Item("Open Folder").OnClick(func() {
+		wb.NavigateToDir(n.Path)
+	})
+	if n.HasSubdirs {
+		exp := wb.ExpandedDirs.Peek()[n.Path]
+		lbl := "Expand Subfolders"
+		if exp {
+			lbl = "Collapse Subfolders"
+		}
+		m.Item(lbl).OnClick(func() {
+			wb.ToggleDirExpanded(n.Path)
+		})
+	}
+	m.Item("Collapse All Folders").OnClick(func() {
+		wb.CollapseAllDirs()
+	})
+	m.Separator()
+	if n.Path == "" {
+		m.Item("Extract Entire Archive To...").OnClick(func() { wb.TriggerExtractToFolder() })
+		m.Item("Audit Entire Archive (YAML Scan)").OnClick(func() { wb.TriggerAuditScope("", true) })
+	} else {
+		m.Item("Extract This Folder Here").OnClick(func() {
+			wb.TriggerExtractTargetsHere([]string{"dir:" + n.Path})
+		})
+		m.Item("Extract This Folder To...").OnClick(func() {
+			wb.TriggerExtractTargetsToFolder([]string{"dir:" + n.Path})
+		})
+		m.Item("Audit Only This Folder (YAML Scan)").OnClick(func() {
+			wb.TriggerAuditScope(n.Path, true)
+		})
+	}
+	m.Separator()
+	m.Item("Add Files into This Folder...").OnClick(func() {
+		wb.TriggerAddFilesToArchive(n.Path)
+	})
+	m.Item("Add Folder into This Folder...").OnClick(func() {
+		wb.TriggerAddFolderToArchive(n.Path)
+	})
+	m.Item("New Subfolder...").Disabled(!writable).OnClick(func() {
+		wb.OpenNewFolderModal(n.Path)
+	})
+	if n.Path != "" {
+		m.Separator()
+		m.Item("Rename Folder...").Disabled(!writable).OnClick(func() {
+			wb.OpenRenameModal(n.Path)
+		})
+		m.Item("Delete Folder from Archive").Danger().Disabled(!writable).OnClick(func() {
+			wb.RequestDeletePaths([]string{n.Path})
+		})
+		m.Separator()
+		m.Item("Copy Folder Path").OnClick(func() {
+			wb.CopyTextToClipboard("Folder Path", n.Path)
+		})
+	}
+}
+
+func (wb *Workbench) populatePaneHeaderContextMenu(m *ui.Menu, paneID string) {
+	m.Item("Float as Overlay Window").OnClick(func() {
+		wb.FloatPanel(paneID)
+	})
+	m.Item("Split Right").OnClick(func() {
+		wb.DockPanel(paneID, layout.SplitRight)
+	})
+	m.Item("Split Bottom").OnClick(func() {
+		wb.DockPanel(paneID, layout.SplitDown)
+	})
+	if wb.SplitTree.Count() >= 2 {
+		m.Item("Maximize / Restore Docked Panel").OnClick(func() {
+			wb.SplitTree.ToggleZoom(paneID)
+		})
+		m.Separator()
+		m.Item("Collapse Panel").OnClick(func() {
+			wb.CollapsePanel(paneID)
+		})
+	}
+}
+
+func (wb *Workbench) effectiveSelectionKeysForRow(r engine.EntryRow) []string {
+	sel := wb.SelectedRows.Peek()
+	if sel[r.Key] {
+		out := make([]string, 0, len(sel))
+		for k, on := range sel {
+			if on && k != ParentNavRowKey {
+				out = append(out, k)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if r.Key == "" || r.Key == ParentNavRowKey {
+		return nil
+	}
+	return []string{r.Key}
+}
+
+func (wb *Workbench) activeSelectedArchivePaths() []string {
+	sel := wb.SelectedRows.Peek()
+	var keys []string
+	for k, on := range sel {
+		if on && k != ParentNavRowKey {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		if single := wb.SelectedRow.Peek(); single != "" && single != ParentNavRowKey {
+			keys = []string{single}
+		}
+	}
+	return wb.Session.ResolveSelectionPaths(keys)
+}
+
+func (wb *Workbench) primarySelectedArchivePath() string {
+	paths := wb.activeSelectedArchivePaths()
+	if len(paths) == 0 {
+		return ""
+	}
+	return paths[0]
+}
+
+func (wb *Workbench) activateFocusedOrSelectedBrowserRow() bool {
+	key := wb.SelectedRow.Peek()
+	if key == "" {
+		return false
+	}
+	if key == ParentNavRowKey {
+		return wb.NavigateUp()
+	}
+	if after, ok := strings.CutPrefix(key, "dir:"); ok {
+		wb.NavigateToDir(after)
+		return true
+	}
+	if after, ok := strings.CutPrefix(key, "id:"); ok {
+		var id uint32
+		if _, err := fmt.Sscanf(after, "%d", &id); err == nil {
+			if e, exists := wb.Session.EntryAt(vfs.EntryID(id)); exists {
+				if e.IsDir() {
+					wb.NavigateToDir(strings.Trim(e.Path, "/"))
+					return true
+				}
+				if e.Flags&vfs.EntryFlagNestedHint != 0 {
+					wb.drillIntoNestedAsync(engine.EntryRow{
+						Key:        key,
+						ID:         e.ID,
+						HasEntryID: true,
+						Name:       path.Base(e.Path),
+						FullPath:   e.Path,
+						Flags:      e.Flags,
+					})
+					return true
+				}
+				wb.EnsurePreviewOpen()
+				wb.LoadPreviewAsync(e.ID)
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (wb *Workbench) renderWelcomeDropCanvas() {
@@ -645,7 +1207,7 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 		Children(func() {
 			ui.Column().
 				Style(
-					s.Width(540),
+					s.Width(560),
 					s.MaxWidth(s.Percent(92)),
 					s.Padding(32, 36),
 					s.Gap(16),
@@ -659,18 +1221,21 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 					ui.Icon(icons.ArchiveZip).Style(s.Width(32), s.Height(32), s.TextColor(s.Palette.Accent))
 					ui.Text("Drop Any Archive Here to Open").
 						Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
-					ui.Text("Supports .zip (AES-256 / Zstd), .tar.zst, .tar.xz, .tar.gz, .7z, .rar, .deb, .rpm, .cpio, and raw streams. Passwords are only requested on demand when encrypted data is accessed.").
+					ui.Text("Supports .zip (AES-256 / Zstd), .tar.zst, .tar.xz, .tar.gz, .7z, .rar, .deb, .rpm, .cpio, and raw streams. Add files, encrypt with AES-256, test CRC-32 integrity, or run scoped YAML security audits.").
 						Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
 
-					ui.Row().Style(s.Gap(10), s.Padding(6, 0, 0, 0), s.Align(s.Center)).Children(func() {
+					ui.Row().Style(s.Gap(8), s.Padding(6, 0, 0, 0), s.Align(s.Center)).Children(func() {
 						renderSquareToolbarButton("Open Archive...", "Choose archive via system file dialog (Ctrl+O)", icons.FolderOpen, true, func() {
 							wb.TriggerNativeOpenArchive()
 						})
 						renderSquareToolbarButton("Create Archive...", "Pack files or folders into .tar.zst or .zip (Ctrl+N)", icons.Plus, false, func() {
 							wb.PackModal.Set(true)
 						})
-						renderSquareToolbarButton("Security Rules (YAML)", "Configure or import Sigma / Nuclei / YAML malware rules", icons.Shield, false, func() {
+						renderSquareToolbarButton("Security Rules (YAML)", "Manage or create YAML malware rules", icons.Shield, false, func() {
 							wb.ApplyWorkspacePreset(ViewAudit)
+						})
+						renderSquareToolbarButton("Settings", "Configure PackVector preferences", icons.Settings, false, func() {
+							wb.ApplyWorkspacePreset(ViewSettings)
 						})
 					})
 				})
@@ -696,14 +1261,18 @@ func (wb *Workbench) renderDockedPaneCard(paneID string) {
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
-			// Composable Panel Header Bar
+			// Composable Panel Header Bar (with Right-Click Context Menu and non-truncating title!)
 			ui.Row().
+				PopoverMenu(func(m *ui.Menu) {
+					applySquareMenuTheme(m)
+					wb.populatePaneHeaderContextMenu(m, paneID)
+				}).
 				Style(
 					s.Width(s.Fill),
 					s.Height(28),
 					s.Shrink(0),
-					s.Padding(0, 6, 0, 10),
-					s.Gap(6),
+					s.Padding(0, 6, 0, 8),
+					s.Gap(4),
 					s.Align(s.Center),
 					s.Background(s.Palette.Background),
 					s.BorderWidth(0, 0, 1, 0),
@@ -718,15 +1287,14 @@ func (wb *Workbench) renderDockedPaneCard(paneID string) {
 							Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 					} else {
 						ui.Text(strings.ToUpper(title)).
-							Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Shrink(0))
 						ui.Spacer()
 					}
 
 					wb.renderPaneExtraHeaderControls(paneID)
 
-					// Composable split/swap/float/collapse controls
 					leaves := wb.SplitTree.LeafIDs()
-					if len(leaves) >= 2 {
+					if len(leaves) >= 2 && paneID != PaneDirTree {
 						renderSquareHeaderBtn("", icons.SplitH, "Swap position with adjacent docked panel", func() {
 							for i, id := range leaves {
 								if id == paneID {
@@ -769,7 +1337,7 @@ func (wb *Workbench) renderDockedPaneCard(paneID string) {
 func (wb *Workbench) renderPaneExtraHeaderControls(paneID string) {
 	switch paneID {
 	case PaneDirTree:
-		renderSquareHeaderBtn("Collapse", nil, "Collapse all expanded subfolders", func() {
+		renderSquareHeaderBtn("", icons.ChevronUp, "Collapse all expanded subfolders", func() {
 			wb.CollapseAllDirs()
 		})
 	case PanePreview:
@@ -798,6 +1366,8 @@ func (wb *Workbench) renderComposablePaneContent(paneID string, inFloating bool)
 		wb.renderStructureView()
 	case PaneAudit:
 		wb.renderAuditView()
+	case PaneSettings:
+		wb.renderSettingsView()
 	case PaneTransfers:
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8)).Children(func() {
 			transfer.Render(wb.XferQueue, transfer.Options{
@@ -809,7 +1379,7 @@ func (wb *Workbench) renderComposablePaneContent(paneID string, inFloating bool)
 	}
 }
 
-// renderDirectoryTreePane renders a lazy-collapsed, virtualized directory tree (O(visible) rows via ui.List).
+// renderDirectoryTreePane renders a lazy-collapsed, virtualized directory tree with right-click context menus.
 func (wb *Workbench) renderDirectoryTreePane(showFloatingToolbar bool) {
 	nodesMemo := ui.NewMemoFunc(func() []engine.DirTreeNode {
 		_ = wb.ArchiveEpoch.Get()
@@ -835,6 +1405,10 @@ func (wb *Workbench) renderDirectoryTreePane(showFloatingToolbar bool) {
 			func(n engine.DirTreeNode, _ ui.ListRow) {
 				indent := float32(n.Depth*13) + 4
 				ui.Row().
+					PopoverMenu(func(m *ui.Menu) {
+						applySquareMenuTheme(m)
+						wb.populateDirTreeContextMenu(m, n)
+					}).
 					Style(
 						s.Width(s.Fill),
 						s.Height(24),
@@ -884,7 +1458,7 @@ func (wb *Workbench) renderDirectoryTreePane(showFloatingToolbar bool) {
 							Label("tree-dir:"+n.Path).
 							OnClick(func() {
 								wb.SplitTree.ActivePaneID.Set(PaneDirTree)
-								wb.CurrentDir.Set(n.Path)
+								wb.NavigateToDir(n.Path)
 								if wb.DblClick.RegisterClick("tree:"+n.Path) && n.HasSubdirs {
 									wb.ToggleDirExpanded(n.Path)
 								}
@@ -922,7 +1496,7 @@ func (wb *Workbench) renderDirectoryTreePane(showFloatingToolbar bool) {
 	})
 }
 
-// renderEntryTablePane renders a virtualized high-speed sortable file table capable of 100k+ rows at 120 FPS.
+// renderEntryTablePane renders a virtualized high-speed sortable file table with '..' parent row and right-click context menus.
 func (wb *Workbench) renderEntryTablePane() {
 	tableCols := []table.Column[engine.EntryRow]{
 		{
@@ -943,7 +1517,7 @@ func (wb *Workbench) renderEntryTablePane() {
 			Less: func(a, b engine.EntryRow) bool { return a.RatioPct < b.RatioPct },
 		},
 		{
-			ID: "method", Title: "Codec", Width: 92,
+			ID: "method", Title: "Codec", Width: 96,
 			Less: func(a, b engine.EntryRow) bool { return a.Method < b.Method },
 		},
 		{
@@ -954,13 +1528,40 @@ func (wb *Workbench) renderEntryTablePane() {
 
 	sortedRowsMemo := ui.NewMemoFunc(func() []engine.EntryRow {
 		_ = wb.ArchiveEpoch.Get()
-		rawRows := wb.Session.QueryRows(wb.CurrentDir.Get(), wb.FilterQuery.Get())
+		curDir := wb.CurrentDir.Get()
+		filterQ := wb.FilterQuery.Get()
+		showParent := wb.SettingShowParentRow.Get()
+
+		rawRows := wb.Session.QueryRows(curDir, filterQ)
 		col := wb.SortBy.Get()
 		desc := wb.SortDesc.Get()
-		if col == "name" && !desc {
-			return rawRows
+		if col != "name" || desc {
+			rawRows = table.SortRows(rawRows, tableCols, col, desc)
 		}
-		return table.SortRows(rawRows, tableCols, col, desc)
+
+		// Prepend WinRAR/7-Zip '..' Parent Directory row whenever inside a subfolder or nested archive!
+		_, _, stackNames, ok := wb.Session.ActiveLayerMeta()
+		if ok && showParent && strings.TrimSpace(filterQ) == "" && (curDir != "" || len(stackNames) > 1) {
+			parentLabel := ".."
+			parentCodec := "Parent Folder"
+			if curDir == "" && len(stackNames) > 1 {
+				parentCodec = "Exit Nested Archive"
+			}
+			out := make([]engine.EntryRow, 0, len(rawRows)+1)
+			out = append(out, engine.EntryRow{
+				Key:        ParentNavRowKey,
+				Name:       parentLabel,
+				FullPath:   "..",
+				IsDir:      true,
+				RawSize:    -1,
+				CompSize:   -1,
+				ModTimeStr: "-",
+				Method:     parentCodec,
+			})
+			out = append(out, rawRows...)
+			return out
+		}
+		return rawRows
 	}, slices.Equal)
 
 	colWidth := func(c table.Column[engine.EntryRow]) float32 {
@@ -971,17 +1572,24 @@ func (wb *Workbench) renderEntryTablePane() {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Sticky Sortable & Resizable Header Bar
+		// Sticky Sortable Header Bar
 		ui.Dynamic(func() {
 			rows := sortedRowsMemo.Get()
 			activeCol := wb.SortBy.Get()
 			desc := wb.SortDesc.Get()
 			selMap := wb.SelectedRows.Get()
 
-			allChecked := len(rows) > 0 && len(selMap) >= len(rows)
+			var selectableKeys []string
+			for i := range rows {
+				if rows[i].Key != ParentNavRowKey {
+					selectableKeys = append(selectableKeys, rows[i].Key)
+				}
+			}
+
+			allChecked := len(selectableKeys) > 0 && len(selMap) >= len(selectableKeys)
 			if allChecked {
-				for i := 0; i < min(len(rows), 256); i++ {
-					if !selMap[rows[i].Key] {
+				for i := 0; i < min(len(selectableKeys), 256); i++ {
+					if !selMap[selectableKeys[i]] {
 						allChecked = false
 						break
 					}
@@ -1000,11 +1608,7 @@ func (wb *Workbench) renderEntryTablePane() {
 				s.BorderColor(s.Palette.Border),
 			).Children(func() {
 				renderSquareCheck(allChecked, "Select all entries in view", func() {
-					keys := make([]string, len(rows))
-					for i := range rows {
-						keys[i] = rows[i].Key
-					}
-					table.SetAllRowKeys(wb.SelectedRows, keys, !allChecked)
+					table.SetAllRowKeys(wb.SelectedRows, selectableKeys, !allChecked)
 				})
 
 				for _, item := range tableCols {
@@ -1018,31 +1622,37 @@ func (wb *Workbench) renderEntryTablePane() {
 			})
 		})
 
-		// Virtualized O(visible) Row Viewport
-		ui.Box().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Dynamic(func() {
-				if len(sortedRowsMemo.Get()) == 0 {
-					ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-						ui.Text("No matching entries in current folder.").
-							Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					})
-					return
-				}
+		// Virtualized O(visible) Row Viewport (with empty-space Right-Click Context Menu)
+		ui.Box().
+			PopoverMenu(func(m *ui.Menu) {
+				applySquareMenuTheme(m)
+				wb.populateEmptyBrowserContextMenu(m)
+			}).
+			Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).
+			Children(func() {
+				ui.Dynamic(func() {
+					if len(sortedRowsMemo.Get()) == 0 {
+						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Text("No matching entries in current folder (right-click to add files or create folder).").
+								Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+						})
+						return
+					}
 
-				ui.List(
-					sortedRowsMemo.Get,
-					func(r engine.EntryRow) string { return r.Key },
-					func(r engine.EntryRow, _ ui.ListRow) {
-						wb.renderVirtualFileRow(r, tableCols)
-					},
-				).RowHeight(30).Style(
-					s.Width(s.Fill),
-					s.Height(s.Fill),
-				)
+					ui.List(
+						sortedRowsMemo.Get,
+						func(r engine.EntryRow) string { return r.Key },
+						func(r engine.EntryRow, _ ui.ListRow) {
+							wb.renderVirtualFileRow(r, tableCols)
+						},
+					).RowHeight(30).Style(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+					)
+				})
 			})
-		})
 
-		// Lightweight footer counter bar
+		// Lightweight footer counter & hint bar
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(24),
@@ -1055,7 +1665,11 @@ func (wb *Workbench) renderEntryTablePane() {
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
 			ui.Text(func() string {
-				n := len(sortedRowsMemo.Get())
+				rows := sortedRowsMemo.Get()
+				n := len(rows)
+				if n > 0 && rows[0].Key == ParentNavRowKey {
+					n--
+				}
 				sel := len(wb.SelectedRows.Get())
 				if sel > 0 {
 					return fmt.Sprintf("%d items (%d selected)", n, sel)
@@ -1063,22 +1677,31 @@ func (wb *Workbench) renderEntryTablePane() {
 				return fmt.Sprintf("%d items", n)
 			}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 
-			ui.Text("Double-click folder/nested archive to open, or file to inspect").
+			ui.Text("Right-click for menu · Backspace / '..' / Mouse Side Buttons to navigate").
 				Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 		})
 	})
 }
 
 func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column[engine.EntryRow]) {
+	isParentNav := r.Key == ParentNavRowKey
+
 	ui.Row().
+		PopoverMenu(func(m *ui.Menu) {
+			applySquareMenuTheme(m)
+			wb.populateFileRowContextMenu(m, r)
+		}).
 		OnClick(func() {
 			wb.SplitTree.ActivePaneID.Set(PaneFiles)
 			wb.SelectedRow.Set(r.Key)
 			isDouble := wb.DblClick.RegisterClick(r.Key)
 			if isDouble {
+				if isParentNav {
+					wb.NavigateUp()
+					return
+				}
 				if r.IsDir {
-					wb.CurrentDir.Set(r.FullPath)
-					wb.ExpandAncestorsOf(r.FullPath)
+					wb.NavigateToDir(r.FullPath)
 					return
 				}
 				if r.Flags&vfs.EntryFlagNestedHint != 0 && r.HasEntryID {
@@ -1093,7 +1716,6 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 			}
 			if !r.IsDir && r.HasEntryID {
 				wb.FocusedID.Set(int(r.ID))
-				// Only decompress preview on single-click if Preview Inspector is currently open!
 				if wb.IsPaneVisible(PanePreview) {
 					wb.LoadPreviewAsync(r.ID)
 				}
@@ -1111,7 +1733,7 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 			s.Hover(s.Background(s.Palette.SurfaceHover)),
 			s.Cursor(s.CursorPointer),
 			s.Dynamic(func() s.Attr {
-				checked := wb.SelectedRows.Get()[r.Key]
+				checked := !isParentNav && wb.SelectedRows.Get()[r.Key]
 				focused := wb.SelectedRow.Get() == r.Key
 				if checked || focused {
 					return s.Background(s.Palette.Accent.Alpha(0.15))
@@ -1120,18 +1742,27 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 			}),
 		).
 		Children(func() {
-			ui.Dynamic(func() {
-				checked := wb.SelectedRows.Get()[r.Key]
-				renderSquareCheck(checked, "Select "+r.Name, func() {
-					table.ToggleRowKey(wb.SelectedRows, r.Key)
+			if isParentNav {
+				ui.Box().Style(s.Width(15), s.Height(15), s.Align(s.Center), s.Justify(s.Center), s.Shrink(0)).Children(func() {
+					ui.Icon(svgBreadcrumbUp).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.Accent))
 				})
-			})
+			} else {
+				ui.Dynamic(func() {
+					checked := wb.SelectedRows.Get()[r.Key]
+					renderSquareCheck(checked, "Select "+r.Name, func() {
+						table.ToggleRowKey(wb.SelectedRows, r.Key)
+					})
+				})
+			}
 
 			// Name cell
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6), s.Overflow(s.Clip)).Children(func() {
 				ic := icons.File
 				icCol := s.Palette.TextMuted
 				switch {
+				case isParentNav:
+					ic = icons.FolderOpen
+					icCol = s.Palette.Accent
 				case r.IsDir:
 					ic = icons.Folder
 					icCol = s.Palette.Accent
@@ -1153,12 +1784,16 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 				if r.LinkTarget != "" {
 					label += " -> " + r.LinkTarget
 				}
-				ui.Text(label).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text), s.SingleLine(true))
+				weight := s.Regular
+				if isParentNav {
+					weight = s.Semibold
+				}
+				ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(weight), s.TextColor(s.Palette.Text), s.SingleLine(true))
 			})
 
 			// Size cell
 			sizeTxt := "-"
-			if (!r.IsDir && r.RawSize >= 0) || (r.IsDir && r.RawSize > 0) {
+			if !isParentNav && ((!r.IsDir && r.RawSize >= 0) || (r.IsDir && r.RawSize > 0)) {
 				sizeTxt = explorer.FormatSize(r.RawSize)
 			}
 			ui.Row().Style(s.Width(cols[1].Width), s.Shrink(0), s.Justify(s.End)).Children(func() {
@@ -1190,7 +1825,8 @@ func (wb *Workbench) drillIntoNestedAsync(r engine.EntryRow) {
 	if wb.MainWin == nil {
 		if err := wb.Session.DrillIntoNested(context.Background(), r.ID, nil); err == nil {
 			wb.ToastMgr.Push("Mounted Nested Archive", r.Name+" opened in memory (0 temp files)", feedback.ToneSuccess)
-			wb.afterLayerChanged()
+			wb.afterLayerChangedKeepHistory("")
+			wb.pushNavHistory(wb.activeStackDepth(), "")
 		}
 		return
 	}
@@ -1210,13 +1846,13 @@ func (wb *Workbench) drillIntoNestedAsync(r engine.EntryRow) {
 				return
 			}
 			wb.ToastMgr.Push("Mounted Nested Archive", r.Name+" opened in memory (0 temp files)", feedback.ToneSuccess)
-			wb.afterLayerChanged()
+			wb.afterLayerChangedKeepHistory("")
+			wb.pushNavHistory(wb.activeStackDepth(), "")
 		})
 	}()
 }
 
-// renderTopActivityProgressStrip renders a 3px square accent progress bar beneath the top toolbar
-// during archive loading, nested mounting, or multi-core stream security auditing.
+// renderTopActivityProgressStrip renders a 3px square accent progress bar beneath the top toolbar.
 func (wb *Workbench) renderTopActivityProgressStrip() {
 	ui.Show(func() bool { return wb.LoadingActive.Get() || wb.AuditRunning.Get() }, func() {
 		ui.Box().Style(
@@ -1240,8 +1876,7 @@ func (wb *Workbench) renderTopActivityProgressStrip() {
 	})
 }
 
-// renderArchiveLoadingOverlay displays a non-blocking square-cornered loading progress card
-// with real-time percentage, byte/entry counters, and 1-click Cancel while mounting large archives.
+// renderArchiveLoadingOverlay displays a non-blocking square-cornered loading progress card.
 func (wb *Workbench) renderArchiveLoadingOverlay() {
 	ui.Show(wb.LoadingActive.Get, func() {
 		ui.Box().
@@ -1275,7 +1910,6 @@ func (wb *Workbench) renderArchiveLoadingOverlay() {
 							Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Palette.Accent), s.Shrink(0))
 					})
 
-					// Crisp square-cornered progress bar track + fill
 					ui.Box().Style(
 						s.Width(s.Fill),
 						s.Height(8),
@@ -1301,7 +1935,7 @@ func (wb *Workbench) renderArchiveLoadingOverlay() {
 							ui.Text(func() string { return wb.LoadingDetail.Get() }).
 								Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 						})
-						renderSquareToolbarButton("Cancel (Esc)", "Abort loading archive", icons.Close, false, func() {
+						renderSquareToolbarButton("Cancel (Esc)", "Abort active operation", icons.Close, false, func() {
 							wb.CancelActiveLoad()
 						})
 					})
@@ -1505,6 +2139,42 @@ func (wb *Workbench) mountCommandPalette() {
 				OnSelect: func() { wb.PackModal.Set(true) },
 			},
 			{
+				ID:       "archive.add_files",
+				Title:    "Archive: Add Files into Current Archive...",
+				Keywords: "add append insert winrar",
+				OnSelect: func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) },
+			},
+			{
+				ID:       "archive.encrypt_convert",
+				Title:    "Archive: Set AES-256 Password / Convert Format...",
+				Keywords: "password encrypt aes256 convert split volume winrar",
+				Shortcut: command.Shortcut{Mods: ui.Ctrl, Key: ui.KeyL},
+				OnSelect: func() { wb.OpenEncryptConvertModal(true) },
+			},
+			{
+				ID:       "archive.test_integrity",
+				Title:    "Archive: Test Archive Integrity (CRC-32)",
+				Keywords: "test verify crc32 corrupt winrar",
+				Shortcut: command.Shortcut{Mods: ui.Ctrl, Key: ui.KeyT},
+				OnSelect: func() { wb.TriggerTestIntegrity(nil) },
+			},
+			{
+				ID:       "archive.info_comment",
+				Title:    "Archive: Properties, Container SHA-256 & Comment...",
+				Keywords: "info properties comment sha256 winrar",
+				OnSelect: func() { wb.OpenArchiveInfoModal() },
+			},
+			{
+				ID:       "security.new_rule",
+				Title:    "Security: Create New YAML Detection Rule...",
+				Keywords: "yaml rule create add malware sigma nuclei",
+				OnSelect: func() {
+					wb.ApplyWorkspacePreset(ViewAudit)
+					wb.AuditTab.Set("rules")
+					wb.OpenNewRuleModal()
+				},
+			},
+			{
 				ID:       "panel.preview_toggle",
 				Title:    "Panel: Toggle Preview Inspector (Dock / Collapse)",
 				Keywords: "preview inspector hex code collapse",
@@ -1549,6 +2219,13 @@ func (wb *Workbench) mountCommandPalette() {
 				Keywords: "security yaml sigma nuclei malware sha256 charset",
 				Shortcut: command.Shortcut{Mods: ui.Ctrl, Key: ui.Key3},
 				OnSelect: func() { wb.ApplyWorkspacePreset(ViewAudit) },
+			},
+			{
+				ID:       "view.settings",
+				Title:    "Workspace: Settings & Preferences",
+				Keywords: "settings preferences config theme threads bomb",
+				Shortcut: command.Shortcut{Mods: ui.Ctrl, Key: ui.KeyComma},
+				OnSelect: func() { wb.ApplyWorkspacePreset(ViewSettings) },
 			},
 		}
 		entries = append(entries, palette.ThemeEntries(wb.ThemeMgr, false)...)

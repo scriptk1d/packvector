@@ -63,6 +63,9 @@ func (wb *Workbench) renderBottomStatusBar() {
 			renderSquareHeaderBtn("Transfers (Ctrl+J)", icons.PanelBottom, "Toggle background transfer queue", func() {
 				wb.ToggleTransferPanel()
 			})
+			renderSquareHeaderBtn("Settings", icons.Settings, "Open Settings & Preferences (Ctrl+,)", func() {
+				wb.ApplyWorkspacePreset(ViewSettings)
+			})
 			ui.Text(func() string {
 				return fmt.Sprintf("Theme: %s · %d%%", wb.ThemeMgr.Name.Get(), wb.ZoomCtrl.Percent.Get())
 			}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
@@ -70,23 +73,32 @@ func (wb *Workbench) renderBottomStatusBar() {
 	})
 }
 
-// TriggerExtractHere extracts the active archive directly into its own directory (using SmartRoot anti-scatter)
-// with zero manual path typing. If the archive only exists in memory, it falls back to the native folder chooser.
+// TriggerExtractHere extracts the active archive directly into its own directory (using SmartRoot anti-scatter).
 func (wb *Workbench) TriggerExtractHere() {
+	wb.TriggerExtractTargetsHere(nil)
+}
+
+// TriggerExtractTargetsHere extracts specific selection keys (or entire archive when keys is empty) alongside the archive.
+func (wb *Workbench) TriggerExtractTargetsHere(explicitKeys []string) {
 	if !wb.Session.HasActive() {
 		wb.ToastMgr.Push("No Archive Mounted", "Open or drop an archive first", feedback.ToneWarning)
 		return
 	}
 	diskPath := wb.Session.ActiveDiskPath()
 	if diskPath != "" {
-		wb.runWorkbenchExtract(filepath.Dir(diskPath))
+		wb.runWorkbenchExtractWithKeys(filepath.Dir(diskPath), explicitKeys)
 		return
 	}
-	wb.TriggerExtractToFolder()
+	wb.TriggerExtractTargetsToFolder(explicitKeys)
 }
 
-// TriggerExtractToFolder opens the native OS directory chooser and immediately extracts into the chosen folder.
+// TriggerExtractToFolder opens the native OS directory chooser and extracts into the chosen folder.
 func (wb *Workbench) TriggerExtractToFolder() {
+	wb.TriggerExtractTargetsToFolder(nil)
+}
+
+// TriggerExtractTargetsToFolder opens the native OS directory chooser and extracts explicitKeys (or all entries if empty).
+func (wb *Workbench) TriggerExtractTargetsToFolder(explicitKeys []string) {
 	if !wb.Session.HasActive() {
 		wb.ToastMgr.Push("No Archive Mounted", "Open or drop an archive first", feedback.ToneWarning)
 		return
@@ -98,6 +110,7 @@ func (wb *Workbench) TriggerExtractToFolder() {
 	if diskPath := wb.Session.ActiveDiskPath(); diskPath != "" {
 		defaultDir = filepath.Dir(diskPath)
 	}
+	keysCopy := slices.Clone(explicitKeys)
 	go func() {
 		dest, err := wb.PickExtractDir(defaultDir)
 		if err != nil || strings.TrimSpace(dest) == "" {
@@ -105,7 +118,7 @@ func (wb *Workbench) TriggerExtractToFolder() {
 		}
 		wb.LastDir = dest
 		wb.postUI(func() {
-			wb.runWorkbenchExtract(dest)
+			wb.runWorkbenchExtractWithKeys(dest, keysCopy)
 		})
 	}()
 }
@@ -113,6 +126,7 @@ func (wb *Workbench) TriggerExtractToFolder() {
 func (wb *Workbench) renderModalsAndDrawers() {
 	wb.renderZeroPathPackModal()
 	wb.renderOnDemandPasswordModal()
+	wb.renderWinRARAndSecurityModals()
 
 	panel.Drawer(panel.DrawerConfig{
 		Open:     wb.DrawerOpen,
@@ -369,6 +383,14 @@ func (wb *Workbench) renderZeroPathPackModal() {
 							renderSquareToolbarButton("Cancel", "Close dialog", nil, false, func() {
 								wb.PackModal.Set(false)
 							})
+							ui.Dynamic(func() {
+								_ = wb.ArchiveEpoch.Get()
+								if writable, _, _ := wb.Session.CanMutateInPlace(); writable {
+									renderSquareToolbarButton("Add to Open Archive", "Insert items into currently mounted archive", icons.FilePlus, false, func() {
+										wb.AddQueuedPackSourcesToActiveArchive()
+									})
+								}
+							})
 							renderSquareToolbarButton("Save Archive...", "Choose output location and compress across all CPU cores", icons.ArchiveZip, true, func() {
 								wb.triggerSaveAndExecutePack()
 							})
@@ -442,28 +464,29 @@ func (wb *Workbench) renderOnDemandPasswordModal() {
 	})
 }
 
-func (wb *Workbench) runWorkbenchExtract(dest string) {
+func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []string) {
 	dest = strings.TrimSpace(dest)
 	if dest == "" {
 		return
 	}
 	smart := wb.ExtractSmartRoot.Peek()
+	strict := wb.SettingStrictThreats.Peek()
+	conflictFn := wb.buildConflictResolver()
 	meta, _, _, ok := wb.Session.ActiveLayerMeta()
 	if !ok {
 		return
 	}
 
-	var targets []vfs.EntryID
-	selMap := wb.SelectedRows.Peek()
-	for k, on := range selMap {
-		if !on {
-			continue
-		}
-		var id uint32
-		if _, err := fmt.Sscanf(k, "id:%d", &id); err == nil {
-			targets = append(targets, vfs.EntryID(id))
+	keys := explicitKeys
+	if len(keys) == 0 {
+		selMap := wb.SelectedRows.Peek()
+		for k, on := range selMap {
+			if on && k != ParentNavRowKey {
+				keys = append(keys, k)
+			}
 		}
 	}
+	targets := wb.Session.ResolveSelectionTargets(keys)
 
 	jobID := wb.XferQueue.Enqueue(transfer.Job{
 		Title:      "Extract " + meta.Name,
@@ -474,9 +497,11 @@ func (wb *Workbench) runWorkbenchExtract(dest string) {
 	})
 	wb.StatusText.Set(fmt.Sprintf("Extracting %s -> %s ...", meta.Name, dest))
 
-	go func() {
+	run := func() {
 		start := time.Now()
 		res, err := wb.Session.ExtractActive(context.Background(), dest, smart, targets, security.RootWriterOptions{
+			StrictThreats: strict,
+			OnConflict:    conflictFn,
 			OnProgress: func(_, _ int64) {
 				snap := wb.Session.Telemetry().Snapshot()
 				wb.postUI(func() {
@@ -511,7 +536,12 @@ func (wb *Workbench) runWorkbenchExtract(dest string) {
 			)
 			wb.StatusText.Set(fmt.Sprintf("Extracted %s -> %s (%s)", meta.Name, res.FinalDestDir, elapsed.Round(time.Millisecond)))
 		})
-	}()
+	}
+	if wb.MainWin == nil {
+		run()
+	} else {
+		go run()
+	}
 }
 
 func (wb *Workbench) triggerSaveAndExecutePack() {
@@ -602,6 +632,7 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			pwdBytes = []byte(pwd)
 		}
 
+		splitBytes := parseSplitVolumeBytes(wb.SettingDefaultSplit.Peek())
 		res, pErr := engine.ExecutePack(context.Background(), engine.PackJob{
 			OutputPath: outPath,
 			FormatID:   formatID,
@@ -611,6 +642,7 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 				Level:      lvl,
 				Encryption: encMode,
 				Password:   pwdBytes,
+				SplitBytes: splitBytes,
 			},
 			Telemetry: wb.Session.Telemetry(),
 		})
@@ -842,15 +874,25 @@ func CaptureVerificationScreenshots(outDir string) error {
 		return err
 	}
 
-	// 04: YAML Malware & Security Audit
+	// 04: YAML Malware & Security Audit (Virtualized Findings & Scoped Stream Scan)
 	wb4 := NewWorkbench("", ViewAudit)
 	defer wb4.Session.Close()
 	_ = wb4.MountSampleArchive()
-	wb4.ShowRuleCatalog.Set(true)
-	if res, err := wb4.Session.RunDeepSecurityAudit(context.Background(), 20, nil); err == nil {
+	if res, err := wb4.Session.RunScopedSecurityAudit(context.Background(), "bundles", 20, nil); err == nil {
+		wb4.AuditScope.Set("bundles")
+		wb4.AuditTab.Set("streams")
 		wb4.HashRows.Set(res.Rows)
 	}
 	if err := savePNG("04-yaml-malware-security-audit.png", wb4.RenderRootView, w, h); err != nil {
+		return err
+	}
+
+	// 04b: YAML Rules CRUD Manager
+	wbRules := NewWorkbench("", ViewAudit)
+	defer wbRules.Session.Close()
+	_ = wbRules.MountSampleArchive()
+	wbRules.AuditTab.Set("rules")
+	if err := savePNG("04b-yaml-rules-crud-manager.png", wbRules.RenderRootView, w, h); err != nil {
 		return err
 	}
 
@@ -883,6 +925,13 @@ func CaptureVerificationScreenshots(outDir string) error {
 	wbLoad.LoadingPercent.Set(64.0)
 	wbLoad.LoadingDetail.Set("198.4 MB / 310.0 MB · 54,784 entries indexed")
 	if err := savePNG("07-nonblocking-loading-progress.png", wbLoad.RenderRootView, w, h); err != nil {
+		return err
+	}
+
+	// 08: Dedicated Settings & Preferences Panel
+	wbSet := NewWorkbench("", ViewSettings)
+	defer wbSet.Session.Close()
+	if err := savePNG("08-settings-preferences-panel.png", wbSet.RenderRootView, w, h); err != nil {
 		return err
 	}
 

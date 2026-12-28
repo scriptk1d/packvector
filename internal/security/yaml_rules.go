@@ -167,6 +167,266 @@ func (e *RuleEngine) SetCategoryEnabled(category string, enabled bool) {
 	e.mu.Unlock()
 }
 
+// EditableRuleSpec describes a human-friendly, form-editable YAML threat detection rule for full UI CRUD.
+type EditableRuleSpec struct {
+	ID               string
+	Name             string
+	Category         string
+	Severity         RiskLevel
+	Description      string
+	Enabled          bool
+	CaseInsensitive  bool
+	RequireAll       bool
+	WordsAll         bool
+	Extensions       []string
+	ExcludeExts      []string
+	PathContains     []string
+	PathRegex        string
+	TargetExtensions []string
+	Words            []string
+	ContentRegex     []string
+	HexMagic         []string
+	MinEntropy       float64
+	MaxScanBytes     int64
+}
+
+// ToEditableSpec converts a CompiledRule into an EditableRuleSpec suitable for visual UI editing or YAML export.
+func (r CompiledRule) ToEditableSpec() EditableRuleSpec {
+	var pathRe string
+	if len(r.PathRegex) > 0 {
+		pathRe = strings.TrimPrefix(r.PathRegex[0].String(), "(?i)")
+	}
+	words := make([]string, 0, len(r.Words))
+	for _, w := range r.Words {
+		words = append(words, string(w))
+	}
+	cRegex := make([]string, 0, len(r.ContentRegex))
+	for _, re := range r.ContentRegex {
+		cRegex = append(cRegex, re.String())
+	}
+	hexes := make([]string, 0, len(r.HexMagics))
+	for _, hm := range r.HexMagics {
+		hexes = append(hexes, strings.ToUpper(hex.EncodeToString(hm)))
+	}
+	pathSubs := slices.Clone(r.PathContains)
+	pathSubs = append(pathSubs, r.PathPrefix...)
+	pathSubs = append(pathSubs, r.PathSuffix...)
+
+	return EditableRuleSpec{
+		ID:               r.ID,
+		Name:             r.Name,
+		Category:         r.Category,
+		Severity:         r.Severity,
+		Description:      r.Description,
+		Enabled:          r.Enabled,
+		CaseInsensitive:  r.CaseInsensitive,
+		RequireAll:       r.RequireAll,
+		WordsAll:         r.WordsAll,
+		Extensions:       slices.Clone(r.Extensions),
+		ExcludeExts:      slices.Clone(r.ExcludeExtensions),
+		PathContains:     pathSubs,
+		PathRegex:        pathRe,
+		TargetExtensions: slices.Clone(r.TargetExtensions),
+		Words:            words,
+		ContentRegex:     cRegex,
+		HexMagic:         hexes,
+		MinEntropy:       r.MinEntropy,
+		MaxScanBytes:     r.MaxScanBytes,
+	}
+}
+
+// GetRule looks up a single compiled rule by ID.
+func (e *RuleEngine) GetRule(ruleID string) (CompiledRule, bool) {
+	if e == nil {
+		return CompiledRule{}, false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, r := range e.rules {
+		if r.ID == ruleID {
+			return r, true
+		}
+	}
+	return CompiledRule{}, false
+}
+
+// DeleteRule removes a rule by ID and reports whether a matching rule existed.
+func (e *RuleEngine) DeleteRule(ruleID string) bool {
+	if e == nil || strings.TrimSpace(ruleID) == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := range e.rules {
+		if e.rules[i].ID == ruleID {
+			e.rules = slices.Delete(e.rules, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// NextCustomRuleID generates a collision-free rule ID (e.g. PV-CUSTOM-001) for newly authored rules.
+func (e *RuleEngine) NextCustomRuleID() string {
+	if e == nil {
+		return "PV-CUSTOM-001"
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	existing := make(map[string]bool, len(e.rules))
+	for _, r := range e.rules {
+		existing[strings.ToUpper(r.ID)] = true
+	}
+	for seq := 1; seq < 10000; seq++ {
+		cand := fmt.Sprintf("PV-CUSTOM-%03d", seq)
+		if !existing[cand] {
+			return cand
+		}
+	}
+	return "PV-CUSTOM-999"
+}
+
+// UpsertRule validates, compiles, and inserts or updates a detection rule in-place.
+func (e *RuleEngine) UpsertRule(spec EditableRuleSpec) (CompiledRule, error) {
+	if e == nil {
+		return CompiledRule{}, fmt.Errorf("security/rules: nil rule engine")
+	}
+	id := strings.TrimSpace(spec.ID)
+	if id == "" {
+		id = e.NextCustomRuleID()
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		return CompiledRule{}, fmt.Errorf("rule name cannot be empty")
+	}
+	cat := strings.TrimSpace(spec.Category)
+	if cat == "" {
+		cat = "custom"
+	}
+	sevStr := "warning"
+	if spec.Severity == RiskBlocked {
+		sevStr = "high_risk"
+	}
+	cond := "any"
+	if spec.RequireAll {
+		cond = "all"
+	}
+	wCond := "any"
+	if spec.WordsAll {
+		wCond = "all"
+	}
+	en := spec.Enabled
+	raw := rawPackVectorRule{
+		ID:               id,
+		Name:             name,
+		Category:         cat,
+		Severity:         sevStr,
+		Description:      strings.TrimSpace(spec.Description),
+		Enabled:          &en,
+		MaxScanBytes:     spec.MaxScanBytes,
+		Condition:        cond,
+		CaseInsensitive:  spec.CaseInsensitive,
+		Extensions:       spec.Extensions,
+		ExcludeExts:      spec.ExcludeExts,
+		PathContains:     spec.PathContains,
+		PathRegex:        strings.TrimSpace(spec.PathRegex),
+		TargetExtensions: spec.TargetExtensions,
+		Words:            spec.Words,
+		WordsCondition:   wCond,
+		Regex:            spec.ContentRegex,
+		HexMagic:         spec.HexMagic,
+		MinEntropy:       spec.MinEntropy,
+	}
+	compiled, err := compilePackVectorRule(raw, "user-ui", 1)
+	if err != nil {
+		return CompiledRule{}, err
+	}
+	if !compiled.HasMetadataOnly() && !compiled.NeedsPayload() {
+		return CompiledRule{}, fmt.Errorf("rule must define at least one matcher (extension, path keyword/regex, signature word, hex magic, or entropy)")
+	}
+
+	e.mu.Lock()
+	replaced := false
+	for i := range e.rules {
+		if e.rules[i].ID == compiled.ID {
+			e.rules[i] = compiled
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		e.rules = append([]CompiledRule{compiled}, e.rules...)
+	}
+	e.mu.Unlock()
+	return compiled, nil
+}
+
+// ExportYAML serializes all currently registered rules into standard PackVector YAML format.
+func (e *RuleEngine) ExportYAML() ([]byte, error) {
+	if e == nil {
+		return nil, nil
+	}
+	snap := e.RulesSnapshot()
+	bundle := rawPackVectorBundle{
+		Rules: make([]rawPackVectorRule, 0, len(snap)),
+	}
+	for _, r := range snap {
+		spec := r.ToEditableSpec()
+		en := spec.Enabled
+		sev := "warning"
+		if spec.Severity == RiskBlocked {
+			sev = "high_risk"
+		}
+		cond := ""
+		if spec.RequireAll {
+			cond = "all"
+		}
+		wCond := ""
+		if spec.WordsAll {
+			wCond = "all"
+		}
+		bundle.Rules = append(bundle.Rules, rawPackVectorRule{
+			ID:               spec.ID,
+			Name:             spec.Name,
+			Category:         spec.Category,
+			Severity:         sev,
+			Description:      spec.Description,
+			Tags:             slices.Clone(r.Tags),
+			Enabled:          &en,
+			MaxScanBytes:     spec.MaxScanBytes,
+			Condition:        cond,
+			CaseInsensitive:  spec.CaseInsensitive,
+			Extensions:       spec.Extensions,
+			ExcludeExts:      spec.ExcludeExts,
+			PathContains:     spec.PathContains,
+			PathRegex:        spec.PathRegex,
+			TargetExtensions: spec.TargetExtensions,
+			Words:            spec.Words,
+			WordsCondition:   wCond,
+			Regex:            spec.ContentRegex,
+			HexMagic:         spec.HexMagic,
+			MinEntropy:       spec.MinEntropy,
+		})
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(bundle); err != nil {
+		return nil, err
+	}
+	_ = enc.Close()
+	return buf.Bytes(), nil
+}
+
+// SaveYAMLFile exports the active rule catalog to filePath atomically.
+func (e *RuleEngine) SaveYAMLFile(filePath string) error {
+	data, err := e.ExportYAML()
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filePath, data, 0o644)
+}
+
 // LoadYAMLFile parses a local .yaml/.yml file (PackVector, Sigma, or Nuclei format) and merges/replaces rules by ID.
 func (e *RuleEngine) LoadYAMLFile(filePath string) (int, error) {
 	raw, err := os.ReadFile(filePath)

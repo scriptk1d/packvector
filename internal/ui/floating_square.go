@@ -24,6 +24,7 @@ const (
 	PaneStructure = "structure"
 	PaneAudit     = "audit"
 	PaneTransfers = "transfers"
+	PaneSettings  = "settings"
 )
 
 // PaneMeta returns the display title and vector icon for a composable workspace panel.
@@ -41,6 +42,8 @@ func PaneMeta(paneID string) (title string, icon *ui.SVG) {
 		return "YAML Malware & Security Audit", icons.Shield
 	case PaneTransfers:
 		return "Transfer Queue", icons.PanelBottom
+	case PaneSettings:
+		return "Settings & Preferences", icons.Settings
 	default:
 		return paneID, icons.Explorer
 	}
@@ -225,7 +228,7 @@ func (wb *Workbench) FloatPanel(paneID string) {
 		w, h, x, y = 260, 460, 24, 56
 	case PaneTransfers:
 		w, h, x, y = 560, 250, 380, 470
-	case PaneStructure, PaneAudit:
+	case PaneStructure, PaneAudit, PaneSettings:
 		w, h, x, y = 760, 500, 280, 52
 	}
 
@@ -296,12 +299,15 @@ func (wb *Workbench) ApplyWorkspacePreset(viewID string) {
 	case ViewAudit:
 		wb.SplitTree.Root.Set(layout.NewLeaf(PaneAudit))
 		wb.SplitTree.ActivePaneID.Set(PaneAudit)
+	case ViewSettings:
+		wb.SplitTree.Root.Set(layout.NewLeaf(PaneSettings))
+		wb.SplitTree.ActivePaneID.Set(PaneSettings)
 	default:
-		// Default clean Browser layout: collapsed lazy Directory Tree (18%) + Archive Files (82%), Preview hidden until requested!
+		// Default clean Browser layout: collapsed lazy Directory Tree (20.5%) + Archive Files (79.5%), Preview hidden until requested!
 		root := &layout.SplitNode{
 			ID:     "sp-default-browser",
 			Axis:   "horizontal",
-			Pct:    ui.NewSignal[float32](18.5),
+			Pct:    ui.NewSignal[float32](20.5),
 			First:  layout.NewLeaf(PaneDirTree),
 			Second: layout.NewLeaf(PaneFiles),
 		}

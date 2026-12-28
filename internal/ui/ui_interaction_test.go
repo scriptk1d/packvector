@@ -4,9 +4,13 @@
 package ui_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing/layout"
@@ -286,5 +290,195 @@ func TestLoadingProgressBarOverlayAndCancelInteraction(t *testing.T) {
 
 	if bad := tester.OwnedWrites(); len(bad) > 0 {
 		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
+
+func TestNavigationBackUpMouseSideButtonsParentRowAndContextMenus(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wb.Session.Close()
+	if err := wb.MountSampleArchive(); err != nil {
+		t.Fatal(err)
+	}
+
+	tester := ui.NewTester(func() {
+		wb.RenderRootView()
+	}, 1360, 840)
+	defer tester.Close()
+
+	// Navigate into nested folders: "" -> "src" -> "src/core"
+	wb.NavigateToDir("src")
+	tester.Frame()
+	wb.NavigateToDir("src/core")
+	tester.Frame()
+
+	if wb.CurrentDir.Peek() != "src/core" {
+		t.Fatalf("expected CurrentDir=src/core, got %q", wb.CurrentDir.Peek())
+	}
+	// Verify '..' parent folder row appears in subfolder
+	if _, ok := tester.Find(".."); !ok {
+		t.Fatal("expected '..' Parent Folder row at top of file list inside subfolder")
+	}
+
+	// 1. Test Mouse Side Back Button (ui.KeyBack) -> goes back to "src"
+	tester.Key(0, ui.KeyBack)
+	tester.Frame()
+	if wb.CurrentDir.Peek() != "src" {
+		t.Fatalf("expected Mouse Side Back (KeyBack) to return to 'src', got %q", wb.CurrentDir.Peek())
+	}
+
+	// 2. Test Mouse Side Forward Button (ui.KeyForward) -> goes forward to "src/core"
+	tester.Key(0, ui.KeyForward)
+	tester.Frame()
+	if wb.CurrentDir.Peek() != "src/core" {
+		t.Fatalf("expected Mouse Side Forward (KeyForward) to advance to 'src/core', got %q", wb.CurrentDir.Peek())
+	}
+
+	// 3. Test Backspace -> goes up to "src", and toolbar "Up" -> goes to ""
+	tester.Key(0, ui.KeyBackspace)
+	tester.Frame()
+	if wb.CurrentDir.Peek() != "src" {
+		t.Fatalf("expected Backspace to navigate up to 'src', got %q", wb.CurrentDir.Peek())
+	}
+	if err := tester.Click("Up"); err != nil {
+		t.Fatalf("click toolbar Up button: %v", err)
+	}
+	tester.Frame()
+	if wb.CurrentDir.Peek() != "" {
+		t.Fatalf("expected toolbar Up button to ascend to archive root, got %q", wb.CurrentDir.Peek())
+	}
+
+	// 4. Test Right-Click Context Menu on a folder row in directory tree ("tree-dir:bundles")
+	if err := tester.RightClick("tree-dir:bundles"); err != nil {
+		t.Fatalf("RightClick tree-dir:bundles: %v", err)
+	}
+	pointerClickText(t, tester, "Copy Folder Path")
+	if gotClip := tester.Clipboard(); gotClip != "bundles" {
+		t.Fatalf("expected context menu Copy Folder Path to write 'bundles' to clipboard, got %q", gotClip)
+	}
+
+	// 5. Test Scoped Audit via Right-Click Context Menu on folder
+	if err := tester.RightClick("tree-dir:bundles"); err != nil {
+		t.Fatalf("RightClick tree-dir:bundles: %v", err)
+	}
+	pointerClickText(t, tester, "Audit Only This Folder (YAML Scan)")
+	tester.Frame()
+	if wb.ActiveView.Peek() != pvui.ViewAudit || wb.AuditScope.Peek() != "bundles" {
+		t.Fatalf("expected right-click scoped audit to switch to Audit scoped to 'bundles', got view=%q scope=%q",
+			wb.ActiveView.Peek(), wb.AuditScope.Peek())
+	}
+	for _, hr := range wb.HashRows.Peek() {
+		if filepath.Dir(hr.Path) != "bundles" {
+			t.Fatalf("expected scoped audit to ONLY scan 'bundles/*', got %q", hr.Path)
+		}
+	}
+}
+
+func TestZeroFreeze10000FindingsAuditAndFloatDockRestore(t *testing.T) {
+	// Build a large synthetic Linux rootfs tarball with 10,000 escaping symlinks (matching PRS-7910G.tar workload)
+	// that generates 10,000+ ThreatIssue findings!
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	now := time.Now()
+	for i := range 10000 {
+		_ = tw.WriteHeader(&tar.Header{
+			Name:     fmt.Sprintf("etc/rc.d/S%04d-link", i),
+			Typeflag: tar.TypeSymlink,
+			Linkname: "/bin/busybox",
+			Mode:     0o777,
+			ModTime:  now,
+		})
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wb.Session.Close()
+	if err := wb.Session.OpenRootMemory(t.Context(), "PRS-7910G-stress.tar", tarBuf.Bytes(), nil); err != nil {
+		t.Fatal(err)
+	}
+	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+
+	meta, _, _, ok := wb.Session.ActiveLayerMeta()
+	if !ok || meta.IssueCount < 10000 {
+		t.Fatalf("expected >= 10,000 threat findings in stress archive, got %d", meta.IssueCount)
+	}
+	// Verify ActiveLayerMeta did NOT clone the 10,000-element Issues slice!
+	if len(meta.Audit.Issues) != 0 {
+		t.Fatalf("expected ActiveLayerMeta to omit Issues slice clone for O(1) toolbar render, got len=%d", len(meta.Audit.Issues))
+	}
+
+	tester := ui.NewTester(func() {
+		wb.RenderRootView()
+	}, 1360, 840)
+	defer tester.Close()
+
+	// 1. Click Audit on 10,000+ findings — MUST stay virtualized and complete in well under 250ms!
+	t0 := time.Now()
+	pointerClickText(t, tester, "Audit")
+	auditMountDur := time.Since(t0)
+	if auditMountDur > 300*time.Millisecond {
+		t.Fatalf("Audit view took %s on 10,000 findings (expected virtualized < 300ms)", auditMountDur)
+	}
+
+	// 2. Float PaneAudit with 10,000+ findings + 2,000 HashRows — MUST NOT freeze!
+	tFloat := time.Now()
+	wb.FloatPanel(pvui.PaneAudit)
+	tester.Frame()
+	floatDur := time.Since(tFloat)
+	if !wb.IsPaneFloating(pvui.PaneAudit) {
+		t.Fatal("expected PaneAudit to be floating")
+	}
+	if floatDur > 300*time.Millisecond {
+		t.Fatalf("Floating PaneAudit took %s on 10,000 findings (expected < 300ms)", floatDur)
+	}
+
+	// 3. Restore / Dock PaneAudit back into main SplitTree — MUST NOT freeze!
+	tRestore := time.Now()
+	wb.DockPanel(pvui.PaneAudit, layout.SplitRight)
+	tester.Frame()
+	restoreDur := time.Since(tRestore)
+	if !wb.IsPaneDocked(pvui.PaneAudit) {
+		t.Fatal("expected PaneAudit to dock back cleanly")
+	}
+	if restoreDur > 300*time.Millisecond {
+		t.Fatalf("Restoring/Docking PaneAudit took %s on 10,000 findings (expected < 300ms)", restoreDur)
+	}
+
+	// 4. Test Visual YAML Rule Builder Modal + Settings Panel Persistence
+	wb.OpenNewRuleModal()
+	tester.Frame()
+	wb.RuleEditID.Set("PV-UI-TEST-RULE")
+	wb.RuleEditName.Set("UI Authored Custom Rule")
+	wb.RuleEditExts.Set(".danger-ext")
+	wb.SaveRuleEditorModal()
+	tester.Frame()
+	if _, exists := wb.Session.RuleEngine().GetRule("PV-UI-TEST-RULE"); !exists {
+		t.Fatal("expected UI Rule Builder to compile and register PV-UI-TEST-RULE")
+	}
+	wb.DeleteRuleByID("PV-UI-TEST-RULE")
+
+	// 5. Switch to Settings Panel and verify JSON persistence round-trip
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	wb.EnableDiskSettingsPersistence(cfgPath)
+	wb.ApplyWorkspacePreset(pvui.ViewSettings)
+	tester.Frame()
+	if _, ok := tester.Find("PackVector Settings & Preferences"); !ok {
+		t.Fatal("expected Settings panel header to render")
+	}
+	wb.SettingConflictPolicy.Set("autorename")
+	wb.SettingBombRatio.Set("500")
+	wb.ApplyAndSaveSettings()
+
+	loaded := pvui.LoadSettingsFromFile(cfgPath)
+	if loaded.ConflictPolicy != "autorename" || loaded.MaxBombRatio != 500 {
+		t.Fatalf("expected saved settings autorename/500, got %+v", loaded)
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+	if bad := tester.DisposedMemos(); len(bad) > 0 {
+		t.Fatalf("unexpected disposed memo reads: %v", bad)
 	}
 }

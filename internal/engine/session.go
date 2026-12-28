@@ -45,14 +45,16 @@ type LoadProgress struct {
 // LoadProgressFunc receives throttled progress snapshots during archive open, nested drill, or charset re-indexing.
 type LoadProgressFunc func(p LoadProgress)
 
-// LayerMeta provides an O(1), zero-entry-clone metadata snapshot of the active archive layer for UI rendering.
+// LayerMeta provides an O(1), zero-entry-clone, zero-issue-slice-clone metadata snapshot of the active archive layer for UI rendering.
 type LayerMeta struct {
 	Name         string
 	DiskPath     string
 	Charset      string
+	Comment      string
 	TotalEntries int
 	RegularFiles int
 	TotalDirs    int
+	IssueCount   int
 	Audit        security.AuditReport
 }
 
@@ -209,18 +211,46 @@ func (t *trackingReaderAt) maybeEmit(sumBytes int64, force bool) {
 
 // Session manages an opened archive stack (root archive plus any drilled-down nested archives).
 type Session struct {
-	mu         sync.RWMutex
-	layers     []*LayerFrame
-	telemetry  *Telemetry
-	ruleEngine *security.RuleEngine
+	mu             sync.RWMutex
+	layers         []*LayerFrame
+	telemetry      *Telemetry
+	ruleEngine     *security.RuleEngine
+	maxBombRatio   float64
+	autoScanRules  bool
+	defaultCharset string
+	workerThreads  int
 }
 
 // NewSession constructs an empty archive workbench session backed by the default YAML rule engine.
 func NewSession() *Session {
 	return &Session{
-		telemetry:  NewTelemetry(),
-		ruleEngine: security.DefaultRuleEngine(),
+		telemetry:      NewTelemetry(),
+		ruleEngine:     security.DefaultRuleEngine(),
+		maxBombRatio:   200.0,
+		autoScanRules:  true,
+		defaultCharset: charset.EncodingAuto,
 	}
+}
+
+// SetEnginePreferences updates runtime security and charset preferences from the Settings panel.
+func (s *Session) SetEnginePreferences(maxBombRatio float64, autoScanRules bool, defaultCharset string, workerThreads int) {
+	s.mu.Lock()
+	if maxBombRatio >= 10 {
+		s.maxBombRatio = maxBombRatio
+	}
+	s.autoScanRules = autoScanRules
+	if defaultCharset != "" {
+		s.defaultCharset = defaultCharset
+	}
+	s.workerThreads = max(workerThreads, 0)
+	s.mu.Unlock()
+}
+
+// EnginePreferences returns the active runtime engine preferences.
+func (s *Session) EnginePreferences() (maxBombRatio float64, autoScanRules bool, defaultCharset string, workerThreads int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.maxBombRatio, s.autoScanRules, s.defaultCharset, s.workerThreads
 }
 
 // Telemetry returns the session's lock-free progress collector.
@@ -304,7 +334,14 @@ func (s *Session) OpenRootFileWithProgress(
 		return err
 	}
 
-	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, filePath, totalSize, ar, f, s.ruleEngine, onProg)
+	s.mu.RLock()
+	bombRatio, autoScan, defCharset, _ := s.maxBombRatio, s.autoScanRules, s.defaultCharset, s.workerThreads
+	s.mu.RUnlock()
+	var activeRules *security.RuleEngine
+	if autoScan {
+		activeRules = s.ruleEngine
+	}
+	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, filePath, totalSize, ar, f, activeRules, bombRatio, defCharset, onProg)
 	if idxErr != nil {
 		_ = ar.Close()
 		_ = f.Close()
@@ -328,7 +365,14 @@ func (s *Session) OpenRootMemory(ctx context.Context, name string, data []byte, 
 	if err != nil {
 		return err
 	}
-	frame, idxErr := buildLayerFrameWithProgress(ctx, name, "", int64(len(data)), ar, nil, s.ruleEngine, nil)
+	s.mu.RLock()
+	bombRatio, autoScan, defCharset := s.maxBombRatio, s.autoScanRules, s.defaultCharset
+	s.mu.RUnlock()
+	var activeRules *security.RuleEngine
+	if autoScan {
+		activeRules = s.ruleEngine
+	}
+	frame, idxErr := buildLayerFrameWithProgress(ctx, name, "", int64(len(data)), ar, nil, activeRules, bombRatio, defCharset, nil)
 	if idxErr != nil {
 		_ = ar.Close()
 		return idxErr
@@ -347,6 +391,8 @@ func buildLayerFrameWithProgress(
 	ar vfs.ArchiveReader,
 	f *os.File,
 	rules *security.RuleEngine,
+	maxBombRatio float64,
+	defaultEnc string,
 	onProg LoadProgressFunc,
 ) (*LayerFrame, error) {
 	if err := ctx.Err(); err != nil {
@@ -366,7 +412,10 @@ func buildLayerFrameWithProgress(
 		})
 	}
 
-	resolvedEnc, _ := charset.ApplyEntries(entries, charset.EncodingAuto)
+	if defaultEnc == "" {
+		defaultEnc = charset.EncodingAuto
+	}
+	resolvedEnc, _ := charset.ApplyEntries(entries, defaultEnc)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -379,7 +428,10 @@ func buildLayerFrameWithProgress(
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		audit = security.ScanEntriesWithEngine(entries, 200.0, rules)
+		if maxBombRatio <= 0 {
+			maxBombRatio = 200.0
+		}
+		audit = security.ScanEntriesWithEngine(entries, maxBombRatio, rules)
 	}()
 	go func() {
 		defer wg.Done()
@@ -735,7 +787,14 @@ func (s *Session) DrillIntoNestedWithProgress(
 		return err
 	}
 
-	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", int64(len(rawBytes)), subAr, nil, s.ruleEngine, onProg)
+	s.mu.RLock()
+	bombRatio, autoScan, defCharset := s.maxBombRatio, s.autoScanRules, s.defaultCharset
+	s.mu.RUnlock()
+	var activeRules *security.RuleEngine
+	if autoScan {
+		activeRules = s.ruleEngine
+	}
+	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", int64(len(rawBytes)), subAr, nil, activeRules, bombRatio, defCharset, onProg)
 	if idxErr != nil {
 		_ = subAr.Close()
 		return idxErr
@@ -773,7 +832,8 @@ func (s *Session) ActiveDiskPath() string {
 	return s.layers[0].DiskPath
 }
 
-// ActiveLayerMeta returns an O(1) metadata snapshot of the active layer WITHOUT cloning the Entries slice.
+// ActiveLayerMeta returns an O(1) metadata snapshot of the active layer WITHOUT cloning Entries or Audit.Issues.
+// Callers that need individual threat issues should call AuditIssues(scopePrefix, severityFilter, searchQuery).
 func (s *Session) ActiveLayerMeta() (LayerMeta, vfs.ReaderCaps, []string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -790,16 +850,19 @@ func (s *Session) ActiveLayerMeta() (LayerMeta, vfs.ReaderCaps, []string, bool) 
 		regFiles = cur.idx.regularFiles
 		totalDirs = cur.idx.totalDirs
 	}
-	auditCopy := cur.Audit
-	auditCopy.Issues = slices.Clone(cur.Audit.Issues)
+	auditSummary := cur.Audit
+	issueCount := len(cur.Audit.Issues)
+	auditSummary.Issues = nil
 	return LayerMeta{
 		Name:         cur.Name,
 		DiskPath:     cur.DiskPath,
 		Charset:      cur.Charset,
+		Comment:      cur.Reader.Comment(),
 		TotalEntries: len(cur.Entries),
 		RegularFiles: regFiles,
 		TotalDirs:    totalDirs,
-		Audit:        auditCopy,
+		IssueCount:   issueCount,
+		Audit:        auditSummary,
 	}, cur.Reader.Caps(), names, true
 }
 
@@ -887,7 +950,11 @@ func (s *Session) SetCharset(encName string) (resolved string, changed int) {
 	cur := s.layers[len(s.layers)-1]
 	resolved, changed = charset.ApplyEntries(cur.Entries, encName)
 	cur.Charset = resolved
-	cur.Audit = security.ScanEntriesWithEngine(cur.Entries, 200.0, s.ruleEngine)
+	var rules *security.RuleEngine
+	if s.autoScanRules {
+		rules = s.ruleEngine
+	}
+	cur.Audit = security.ScanEntriesWithEngine(cur.Entries, max(s.maxBombRatio, 10), rules)
 	cur.idx = buildLayerIndex(cur.Entries)
 	return resolved, changed
 }
@@ -900,14 +967,198 @@ func (s *Session) RescanMetadataRules() security.AuditReport {
 		return security.AuditReport{Level: security.RiskClean}
 	}
 	cur := s.layers[len(s.layers)-1]
-	cur.Audit = security.ScanEntriesWithEngine(cur.Entries, 200.0, s.ruleEngine)
+	cur.Audit = security.ScanEntriesWithEngine(cur.Entries, max(s.maxBombRatio, 10), s.ruleEngine)
 	return cur.Audit
 }
 
-// RunDeepSecurityAudit executes a multi-core streaming payload scan (CRC32 + SHA256 + Shannon entropy + YAML malware rules)
-// and merges any discovered payload malware hits into the active layer's AuditReport.
+func pathMatchesScope(entryPath, cleanScope string) bool {
+	if cleanScope == "" {
+		return true
+	}
+	cp := strings.Trim(strings.ReplaceAll(entryPath, "\\", "/"), "/")
+	return cp == cleanScope || strings.HasPrefix(cp, cleanScope+"/")
+}
+
+// AuditIssues returns filtered static + payload threat findings for a specific file/folder scope (or "" for entire archive).
+func (s *Session) AuditIssues(scopePath, severityFilter, searchQuery string) []security.ThreatIssue {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return nil
+	}
+	cur := s.layers[len(s.layers)-1]
+	issues := cur.Audit.Issues
+	if len(issues) == 0 {
+		return nil
+	}
+	cleanScope := strings.Trim(strings.ReplaceAll(strings.TrimSpace(scopePath), "\\", "/"), "/")
+	sev := strings.ToUpper(strings.TrimSpace(severityFilter))
+	if sev == "ALL" {
+		sev = ""
+	}
+	q := strings.ToLower(strings.TrimSpace(searchQuery))
+
+	if cleanScope == "" && sev == "" && q == "" {
+		return slices.Clone(issues)
+	}
+
+	out := make([]security.ThreatIssue, 0, min(len(issues), 256))
+	for i := range issues {
+		iss := &issues[i]
+		if cleanScope != "" && !pathMatchesScope(iss.Path, cleanScope) {
+			continue
+		}
+		if sev != "" && string(iss.Severity) != sev {
+			continue
+		}
+		if q != "" {
+			if !strings.Contains(strings.ToLower(iss.Path), q) &&
+				!strings.Contains(strings.ToLower(iss.RuleID), q) &&
+				!strings.Contains(strings.ToLower(iss.Kind), q) &&
+				!strings.Contains(strings.ToLower(iss.Category), q) &&
+				!strings.Contains(strings.ToLower(iss.Detail), q) {
+				continue
+			}
+		}
+		out = append(out, *iss)
+	}
+	return out
+}
+
+// ScopedAuditCounts returns (totalIssues, highRiskIssues, warningIssues, matchingRegularFiles) within scopePath.
+func (s *Session) ScopedAuditCounts(scopePath string) (totalIssues, highRisk, warnings, targetFiles int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return 0, 0, 0, 0
+	}
+	cur := s.layers[len(s.layers)-1]
+	cleanScope := strings.Trim(strings.ReplaceAll(strings.TrimSpace(scopePath), "\\", "/"), "/")
+	for i := range cur.Audit.Issues {
+		iss := &cur.Audit.Issues[i]
+		if !pathMatchesScope(iss.Path, cleanScope) {
+			continue
+		}
+		totalIssues++
+		if iss.Severity == security.RiskBlocked {
+			highRisk++
+		} else {
+			warnings++
+		}
+	}
+	if cleanScope == "" {
+		if cur.idx != nil {
+			targetFiles = cur.idx.regularFiles
+		}
+	} else {
+		for i := range cur.Entries {
+			if cur.Entries[i].Mode.IsRegular() && pathMatchesScope(cur.Entries[i].Path, cleanScope) {
+				targetFiles++
+			}
+		}
+	}
+	return totalIssues, highRisk, warnings, targetFiles
+}
+
+// ResolveSelectionTargets expands UI selection keys ("id:<N>" and "dir:<prefix>") into deduplicated vfs.EntryIDs.
+func (s *Session) ResolveSelectionTargets(keys []string) []vfs.EntryID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 || len(keys) == 0 {
+		return nil
+	}
+	cur := s.layers[len(s.layers)-1]
+	seen := make(map[vfs.EntryID]bool, len(keys))
+	var dirPrefixes []string
+	var out []vfs.EntryID
+
+	for _, k := range keys {
+		if after, ok := strings.CutPrefix(k, "id:"); ok {
+			var id uint32
+			if _, err := fmt.Sscanf(after, "%d", &id); err == nil && int(id) < len(cur.Entries) {
+				eid := vfs.EntryID(id)
+				if cur.Entries[eid].IsDir() {
+					dp := strings.Trim(cur.Entries[eid].Path, "/")
+					if dp != "" {
+						dirPrefixes = append(dirPrefixes, dp)
+					}
+				}
+				if !seen[eid] {
+					seen[eid] = true
+					out = append(out, eid)
+				}
+			}
+		} else if after, ok := strings.CutPrefix(k, "dir:"); ok {
+			clean := strings.Trim(after, "/")
+			if clean != "" {
+				dirPrefixes = append(dirPrefixes, clean)
+			}
+		}
+	}
+
+	if len(dirPrefixes) > 0 {
+		for i := range cur.Entries {
+			e := &cur.Entries[i]
+			if seen[e.ID] {
+				continue
+			}
+			cleanP := strings.Trim(e.Path, "/")
+			for _, pre := range dirPrefixes {
+				if cleanP == pre || strings.HasPrefix(cleanP, pre+"/") {
+					seen[e.ID] = true
+					out = append(out, e.ID)
+					break
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ResolveSelectionPaths converts UI selection keys ("id:<N>" and "dir:<prefix>") into clean relative archive paths.
+func (s *Session) ResolveSelectionPaths(keys []string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 || len(keys) == 0 {
+		return nil
+	}
+	cur := s.layers[len(s.layers)-1]
+	seen := make(map[string]bool, len(keys))
+	var out []string
+	for _, k := range keys {
+		var p string
+		if after, ok := strings.CutPrefix(k, "id:"); ok {
+			var id uint32
+			if _, err := fmt.Sscanf(after, "%d", &id); err == nil && int(id) < len(cur.Entries) {
+				p = strings.Trim(cur.Entries[id].Path, "/")
+			}
+		} else if after, ok := strings.CutPrefix(k, "dir:"); ok {
+			p = strings.Trim(after, "/")
+		}
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// RunDeepSecurityAudit executes a multi-core streaming payload scan across the entire active archive.
 func (s *Session) RunDeepSecurityAudit(
 	ctx context.Context,
+	maxEntries int,
+	onProgress func(done, total int),
+) (security.StreamAuditResult, error) {
+	return s.RunScopedSecurityAudit(ctx, "", maxEntries, onProgress)
+}
+
+// RunScopedSecurityAudit executes a multi-core streaming payload scan (CRC32 + SHA256 + Shannon entropy + YAML malware rules)
+// restricted to scopePath (a single file path, a specific folder subtree, or "" for the entire archive),
+// merging any discovered payload malware hits into the active layer's AuditReport.
+func (s *Session) RunScopedSecurityAudit(
+	ctx context.Context,
+	scopePath string,
 	maxEntries int,
 	onProgress func(done, total int),
 ) (security.StreamAuditResult, error) {
@@ -919,9 +1170,27 @@ func (s *Session) RunDeepSecurityAudit(
 	cur := s.layers[len(s.layers)-1]
 	reader := cur.Reader
 	eng := s.ruleEngine
+	cleanScope := strings.Trim(strings.ReplaceAll(strings.TrimSpace(scopePath), "\\", "/"), "/")
+
+	var targets []vfs.EntryID
+	if cleanScope != "" {
+		for i := range cur.Entries {
+			e := &cur.Entries[i]
+			if e.Mode.IsRegular() && pathMatchesScope(e.Path, cleanScope) {
+				targets = append(targets, e.ID)
+				if maxEntries > 0 && len(targets) >= maxEntries {
+					break
+				}
+			}
+		}
+		if len(targets) == 0 {
+			s.mu.RUnlock()
+			return security.StreamAuditResult{}, nil
+		}
+	}
 	s.mu.RUnlock()
 
-	res, err := security.AuditStreamWithRules(ctx, reader, eng, nil, maxEntries, onProgress)
+	res, err := security.AuditStreamWithRules(ctx, reader, eng, targets, maxEntries, onProgress)
 	if len(res.Issues) > 0 {
 		s.mu.Lock()
 		if len(s.layers) > 0 && s.layers[len(s.layers)-1].Reader == reader {
@@ -1236,6 +1505,10 @@ func (s *Session) ExtractActive(ctx context.Context, destDir string, useSmartDir
 	cur := s.layers[len(s.layers)-1]
 	reader := cur.Reader
 	name := cur.Name
+	workers := s.workerThreads
+	if opts.MaxBombRatio <= 0 {
+		opts.MaxBombRatio = s.maxBombRatio
+	}
 	s.mu.RUnlock()
 
 	return ExecuteExtract(ctx, reader, ExtractJob{
@@ -1243,6 +1516,7 @@ func (s *Session) ExtractActive(ctx context.Context, destDir string, useSmartDir
 		BaseDestDir: destDir,
 		UseSmartDir: useSmartDir,
 		Targets:     targets,
+		Concurrency: workers,
 		WriterOpts:  opts,
 		Telemetry:   s.telemetry,
 	})

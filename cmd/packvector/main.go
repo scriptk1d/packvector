@@ -30,7 +30,7 @@ func main() {
 	}
 
 	hudMode := flag.Bool("hud", false, "extract archive with frameless Quick-Extract HUD capsule")
-	initialView := flag.String("view", pvui.ViewBrowser, "initial workspace view (browser, structure, audit)")
+	initialView := flag.String("view", pvui.ViewBrowser, "initial workspace view (browser, structure, audit, settings)")
 	shotsDir := flag.String("screenshots", "", "render UI verification screenshots into directory and exit")
 	flag.Parse()
 
@@ -53,6 +53,7 @@ func main() {
 	}
 
 	wb := pvui.NewWorkbench(archiveArg, *initialView)
+	wb.EnableDiskSettingsPersistence("")
 	defer wb.Session.Close()
 
 	mygo.App.OnReady(func() {
