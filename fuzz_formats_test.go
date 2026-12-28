@@ -13,6 +13,7 @@ import (
 	"github.com/scriptk1d/packvector/pkg/format/cab"
 	"github.com/scriptk1d/packvector/pkg/format/cfb"
 	"github.com/scriptk1d/packvector/pkg/format/cpio"
+	"github.com/scriptk1d/packvector/pkg/format/erofs"
 	"github.com/scriptk1d/packvector/pkg/format/ext4"
 	"github.com/scriptk1d/packvector/pkg/format/fat"
 	"github.com/scriptk1d/packvector/pkg/format/iso"
@@ -67,7 +68,23 @@ func FuzzCABOpen(f *testing.F)      { fuzzDriver(f, cab.Driver{}, "fuzz.cab", fa
 func FuzzXAROpen(f *testing.F)      { fuzzDriver(f, xar.Driver{}, "fuzz.xar", false) }
 func FuzzFATOpen(f *testing.F)      { fuzzDriver(f, fat.Driver{}, "fuzz.img", false) }
 func FuzzEXT4Open(f *testing.F)     { fuzzDriver(f, ext4.Driver{}, "fuzz.ext4", false) }
+func FuzzEROFSOpen(f *testing.F)    { fuzzDriver(f, erofs.Driver{}, "fuzz.erofs", false) }
 func FuzzCFBOpen(f *testing.F)      { fuzzDriver(f, cfb.Driver{}, "fuzz.msi", false) }
+
+func FuzzVHD(f *testing.F) {
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		vr, vSize, err := vfs.OpenVHDReaderAt(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return
+		}
+		var buf [4096]byte
+		_, _ = vr.ReadAt(buf[:], 0)
+		if vSize > 4096 {
+			_, _ = vr.ReadAt(buf[:], 4096)
+		}
+	})
+}
 
 func FuzzAndroidSparse(f *testing.F) {
 	f.Add([]byte{})

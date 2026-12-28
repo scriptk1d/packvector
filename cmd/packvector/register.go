@@ -21,6 +21,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
+	_ "github.com/scriptk1d/packvector/pkg/format/erofs"
 	_ "github.com/scriptk1d/packvector/pkg/format/ext4"
 	_ "github.com/scriptk1d/packvector/pkg/format/fat"
 	_ "github.com/scriptk1d/packvector/pkg/format/iso"

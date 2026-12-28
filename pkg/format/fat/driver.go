@@ -34,15 +34,22 @@ type Driver struct{}
 
 func (Driver) ID() string { return "fat" }
 
-func (Driver) Extensions() []string { return []string{".img", ".fat", ".vfat", ".ima"} }
+func (Driver) Extensions() []string { return []string{".img", ".fat", ".vfat", ".ima", ".vhd"} }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 512 && isValidFATBootSector(p.Header[:512]) {
 		return 98
 	}
-	// Check GPT & MBR partition tables for a FAT/EFI partition.
 	if p.Source != nil {
-		if _, ok := findPartitionFATOffset(p.Source, p.Size); ok {
+		src, sz, wrapped := vfs.UnwrapDiskContainer(p.Source, p.Size, p.Header)
+		if wrapped != "" && sz >= 512 {
+			var boot [512]byte
+			if n, _ := src.ReadAt(boot[:], 0); n == 512 && isValidFATBootSector(boot[:]) {
+				return 97
+			}
+		}
+		// Check GPT & MBR partition tables (including inside VHD/simg) for a FAT/EFI partition.
+		if _, ok := findPartitionFATOffset(src, sz); ok {
 			return 96
 		}
 	}
@@ -144,6 +151,11 @@ type fatReader struct {
 }
 
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	if opts.Size >= 28 {
+		var lead [28]byte
+		n, _ := r.ReadAt(lead[:], 0)
+		r, opts.Size, _ = vfs.UnwrapDiskContainer(r, opts.Size, lead[:n])
+	}
 	if opts.Size < 512 {
 		return nil, vfs.ErrCorruptArchive
 	}

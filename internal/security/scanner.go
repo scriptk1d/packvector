@@ -4,16 +4,20 @@
 package security
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"path"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -82,50 +86,107 @@ func ScanEntriesWithEngine(entries []vfs.Entry, maxRatio float64, eng *RuleEngin
 
 	n := len(entries)
 	workers := max(runtime.GOMAXPROCS(0), 1)
+	var merged AuditReport
 	if n < 1024 || workers <= 1 {
-		return scanEntryChunk(entries, maxRatio, rules)
+		merged = scanEntryChunk(entries, maxRatio, rules)
+	} else {
+		chunkSize := (n + workers - 1) / workers
+		partials := make([]AuditReport, workers)
+		var wg sync.WaitGroup
+		actualWorkers := 0
+		for w := 0; w < workers; w++ {
+			lo := w * chunkSize
+			if lo >= n {
+				break
+			}
+			hi := min(lo+chunkSize, n)
+			idx := actualWorkers
+			actualWorkers++
+			wg.Add(1)
+			go func(slot int, sub []vfs.Entry) {
+				defer wg.Done()
+				partials[slot] = scanEntryChunk(sub, maxRatio, rules)
+			}(idx, entries[lo:hi])
+		}
+		wg.Wait()
+
+		merged = AuditReport{
+			Level:        RiskClean,
+			TotalEntries: n,
+		}
+		for i := 0; i < actualWorkers; i++ {
+			p := &partials[i]
+			merged.Level = maxRisk(merged.Level, p.Level)
+			merged.TotalUncompressed += p.TotalUncompressed
+			merged.TotalCompressed += p.TotalCompressed
+			if p.MaxRatio > merged.MaxRatio {
+				merged.MaxRatio = p.MaxRatio
+			}
+			merged.TraversalCount += p.TraversalCount
+			merged.LinkEscapeCount += p.LinkEscapeCount
+			merged.BombSuspectCount += p.BombSuspectCount
+			merged.SetuidModeCount += p.SetuidModeCount
+			merged.RuleHitCount += p.RuleHitCount
+			merged.Issues = append(merged.Issues, p.Issues...)
+		}
 	}
 
-	chunkSize := (n + workers - 1) / workers
-	partials := make([]AuditReport, workers)
-	var wg sync.WaitGroup
-	actualWorkers := 0
-	for w := 0; w < workers; w++ {
-		lo := w * chunkSize
-		if lo >= n {
-			break
-		}
-		hi := min(lo+chunkSize, n)
-		idx := actualWorkers
-		actualWorkers++
-		wg.Add(1)
-		go func(slot int, sub []vfs.Entry) {
-			defer wg.Done()
-			partials[slot] = scanEntryChunk(sub, maxRatio, rules)
-		}(idx, entries[lo:hi])
-	}
-	wg.Wait()
-
-	merged := AuditReport{
-		Level:        RiskClean,
-		TotalEntries: n,
-	}
-	for i := 0; i < actualWorkers; i++ {
-		p := &partials[i]
-		merged.Level = maxRisk(merged.Level, p.Level)
-		merged.TotalUncompressed += p.TotalUncompressed
-		merged.TotalCompressed += p.TotalCompressed
-		if p.MaxRatio > merged.MaxRatio {
-			merged.MaxRatio = p.MaxRatio
-		}
-		merged.TraversalCount += p.TraversalCount
-		merged.LinkEscapeCount += p.LinkEscapeCount
-		merged.BombSuspectCount += p.BombSuspectCount
-		merged.SetuidModeCount += p.SetuidModeCount
-		merged.RuleHitCount += p.RuleHitCount
-		merged.Issues = append(merged.Issues, p.Issues...)
-	}
+	// Cross-entry static check for CVE-2025-4517 / CVE-2025-11001 chained symlink escapes and cycles.
+	scanChainedSymlinks(entries, &merged)
 	return merged
+}
+
+func scanChainedSymlinks(entries []vfs.Entry, rep *AuditReport) {
+	var symMap map[string]string
+	for i := range entries {
+		e := &entries[i]
+		if !e.IsSymlink() {
+			continue
+		}
+		rawStr := string(e.RawName)
+		if rawStr == "" {
+			rawStr = e.Path
+		}
+		clean, err := SanitizeRelPath(rawStr)
+		if err != nil || clean == "" {
+			continue
+		}
+		if symMap == nil {
+			symMap = make(map[string]string, 16)
+		}
+		symMap[clean] = e.LinkTarget
+	}
+	if len(symMap) == 0 {
+		return
+	}
+	for i := range entries {
+		e := &entries[i]
+		if !e.IsSymlink() || e.Flags&vfs.EntryFlagThreatFlagged != 0 {
+			continue
+		}
+		rawStr := string(e.RawName)
+		if rawStr == "" {
+			rawStr = e.Path
+		}
+		clean, err := SanitizeRelPath(rawStr)
+		if err != nil || clean == "" {
+			continue
+		}
+		if _, cErr := ValidateSymlinkChain(clean, e.LinkTarget, symMap); cErr != nil {
+			e.Flags |= vfs.EntryFlagThreatFlagged
+			rep.LinkEscapeCount++
+			rep.Level = RiskBlocked
+			rep.Issues = append(rep.Issues, ThreatIssue{
+				EntryID:  e.ID,
+				Path:     e.Path,
+				RuleID:   "PV-CORE-LINKCHAIN",
+				Category: "archive-safety",
+				Kind:     "Chained Symlink Escape / Cycle",
+				Severity: RiskBlocked,
+				Detail:   cErr.Error(),
+			})
+		}
+	}
 }
 
 func scanEntryChunk(entries []vfs.Entry, maxRatio float64, rules []CompiledRule) AuditReport {
@@ -537,6 +598,9 @@ func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 
 	ent := ShannonEntropy(sample)
 	hits := matchPayloadRulesSlice(s.rules, entry, sample, ent)
+	if spoof, ok := DetectExtensionSpoofing(entry, sample); ok {
+		hits = append(hits, spoof)
+	}
 	matchedLabel := "-"
 	if len(hits) > 0 {
 		matchedLabel = hits[0].RuleID
@@ -572,4 +636,98 @@ func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 		s.onProgress(done, s.totalTargets)
 	}
 	return nil
+}
+
+var benignNonExecExts = map[string]bool{
+	".pdf": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
+	".txt": true, ".rtf": true, ".csv": true, ".md": true, ".json": true, ".xml": true, ".html": true, ".htm": true,
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true, ".ico": true, ".svg": true,
+	".mp3": true, ".mp4": true, ".wav": true, ".avi": true, ".mkv": true, ".mov": true, ".flac": true, ".ogg": true,
+}
+
+var strictNonScriptExts = map[string]bool{
+	".pdf": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true, ".ico": true,
+	".mp3": true, ".mp4": true, ".wav": true, ".avi": true, ".mkv": true, ".mov": true, ".flac": true, ".ogg": true,
+}
+
+// DetectExtensionSpoofing inspects leading payload magic bytes against the entry's declared
+// filename extension to catch disguised PE/ELF/Mach-O executables and shebang scripts masquerading
+// as benign documents or media files.
+func DetectExtensionSpoofing(entry *vfs.Entry, sample []byte) (ThreatIssue, bool) {
+	if entry == nil || len(sample) < 4 {
+		return ThreatIssue{}, false
+	}
+	ext := strings.ToLower(path.Ext(entry.Path))
+	if !benignNonExecExts[ext] {
+		return ThreatIssue{}, false
+	}
+
+	// 1. Windows PE executable ("MZ" + PE signature at e_lfanew, or classic DOS stub)
+	if len(sample) >= 64 && sample[0] == 'M' && sample[1] == 'Z' {
+		peOff := int(binary.LittleEndian.Uint32(sample[60:64]))
+		hasPESig := peOff >= 64 && peOff+4 <= len(sample) && bytes.Equal(sample[peOff:peOff+4], []byte("PE\x00\x00"))
+		hasDOSStub := bytes.Contains(sample[:min(len(sample), 512)], []byte("This program cannot be run"))
+		if hasPESig || hasDOSStub {
+			return ThreatIssue{
+				EntryID:  entry.ID,
+				Path:     entry.Path,
+				RuleID:   "PV-CORE-SPOOF-PE",
+				Category: "extension-spoofing",
+				Kind:     "Disguised Windows PE Executable",
+				Severity: RiskBlocked,
+				Detail:   fmt.Sprintf("file claims %s extension but payload begins with Windows PE executable header", ext),
+			}, true
+		}
+	}
+
+	// 2. Linux/Unix ELF binary ("\x7fELF")
+	if bytes.HasPrefix(sample, []byte{0x7f, 'E', 'L', 'F'}) {
+		return ThreatIssue{
+			EntryID:  entry.ID,
+			Path:     entry.Path,
+			RuleID:   "PV-CORE-SPOOF-ELF",
+			Category: "extension-spoofing",
+			Kind:     "Disguised ELF Executable",
+			Severity: RiskBlocked,
+			Detail:   fmt.Sprintf("file claims %s extension but payload begins with ELF binary header", ext),
+		}, true
+	}
+
+	// 3. macOS Mach-O / Universal Mach-O binary
+	magicBE := binary.BigEndian.Uint32(sample[0:4])
+	isMachO := magicBE == 0xfeedface || magicBE == 0xcefaedfe || magicBE == 0xfeedfacf || magicBE == 0xcffaedfe
+	if !isMachO && magicBE == 0xcafebabe && len(sample) >= 8 {
+		nfat := binary.BigEndian.Uint32(sample[4:8])
+		// Universal Mach-O has small nfat_arch (1..16), distinguishing it from Java classfiles (minor/major >= 45).
+		if nfat >= 1 && nfat <= 16 {
+			isMachO = true
+		}
+	}
+	if isMachO {
+		return ThreatIssue{
+			EntryID:  entry.ID,
+			Path:     entry.Path,
+			RuleID:   "PV-CORE-SPOOF-MACHO",
+			Category: "extension-spoofing",
+			Kind:     "Disguised Mach-O Executable",
+			Severity: RiskBlocked,
+			Detail:   fmt.Sprintf("file claims %s extension but payload begins with macOS Mach-O executable header", ext),
+		}, true
+	}
+
+	// 4. Executable shell/interpreter script ("#!/") masquerading as document/media
+	if strictNonScriptExts[ext] && bytes.HasPrefix(sample, []byte("#!/")) {
+		return ThreatIssue{
+			EntryID:  entry.ID,
+			Path:     entry.Path,
+			RuleID:   "PV-CORE-SPOOF-SCRIPT",
+			Category: "extension-spoofing",
+			Kind:     "Disguised Executable Script",
+			Severity: RiskWarning,
+			Detail:   fmt.Sprintf("file claims %s extension but payload begins with Unix shebang (#!/)", ext),
+		}, true
+	}
+
+	return ThreatIssue{}, false
 }
