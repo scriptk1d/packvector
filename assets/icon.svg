@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#131e36"/>
+      <stop offset="55%" stop-color="#0b1222"/>
+      <stop offset="100%" stop-color="#070b15"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="pkgBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#162a48"/>
+      <stop offset="100%" stop-color="#0b172a"/>
+    </linearGradient>
+    <linearGradient id="cyanStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="strapGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1e36"/>
+      <stop offset="100%" stop-color="#071120"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Signature studio squircle (matching myterm palette, zero terminal chrome) -->
+  <rect x="56" y="56" width="912" height="912" rx="212" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="32"/>
+
+  <!-- Stacked back archive layers (compressed file sheets peeking at top) -->
+  <rect x="276" y="176" width="472" height="120" rx="34" fill="#10233c" stroke="#0e7490" stroke-width="18"/>
+  <rect x="228" y="232" width="568" height="130" rx="38" fill="#132a47" stroke="#06b6d4" stroke-width="22"/>
+
+  <!-- Main archive package fill -->
+  <rect x="180" y="294" width="664" height="534" rx="58" fill="url(#pkgBody)"/>
+
+  <!-- Central vertical zipper track recessed cleanly inside the archive frame -->
+  <rect x="430" y="310" width="164" height="502" fill="url(#strapGrad)"/>
+  <rect x="424" y="310" width="12" height="502" fill="#1e3a5f"/>
+  <rect x="588" y="310" width="12" height="502" fill="#1e3a5f"/>
+
+  <!-- Continuous glowing cyan outer frame on top -->
+  <rect x="180" y="294" width="664" height="534" rx="58" fill="none" stroke="url(#cyanStroke)" stroke-width="32"/>
+
+  <!-- Subtle compression clamp chevrons on left and right flanks (Pack + Vector) -->
+  <path d="M262 508 L322 560 L262 612" fill="none" stroke="#38bdf8" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" opacity="0.6"/>
+  <path d="M762 508 L702 560 L762 612" fill="none" stroke="#38bdf8" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" opacity="0.6"/>
+
+  <!-- Interlocking alternating zipper teeth (crisp & readable at 16px-256px) -->
+  <rect x="454" y="340" width="64" height="32" rx="14" fill="#7dd3fc"/>
+  <rect x="506" y="390" width="64" height="32" rx="14" fill="#38bdf8"/>
+  <rect x="454" y="440" width="64" height="32" rx="14" fill="#22d3ee"/>
+  <rect x="506" y="490" width="64" height="32" rx="14" fill="#06b6d4"/>
+
+  <!-- Glowing emerald zipper slider body & vector V pull-tab -->
+  <rect x="444" y="544" width="136" height="82" rx="26" fill="url(#emeraldGrad)"/>
+  <rect x="488" y="569" width="48" height="32" rx="12" fill="#0b1222"/>
+
+  <!-- Pull-tab pendant with crisp vector V silhouette -->
+  <path d="M462 642 L562 642 L562 726 L512 776 L462 726 Z" fill="url(#emeraldGrad)" stroke="#34d399" stroke-width="14" stroke-linejoin="round"/>
+  <circle cx="512" cy="708" r="24" fill="#0b1222"/>
+</svg>

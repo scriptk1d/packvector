@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -80,6 +79,8 @@ type EntryRow struct {
 	RatioPct   float64
 	ModTimeStr string
 	ModeStr    string
+	CRC32      uint32
+	CRC32Str   string
 	Method     string
 	Flags      vfs.EntryFlags
 	LinkTarget string
@@ -105,15 +106,16 @@ type layerIndex struct {
 
 // LayerFrame represents one mounted archive level in the nested navigation stack.
 type LayerFrame struct {
-	Name        string
-	DiskPath    string
-	Reader      vfs.ArchiveReader
-	BackingFile *os.File
-	Entries     []vfs.Entry
-	Charset     string
-	Audit       security.AuditReport
-	CurrentDir  string
-	idx         *layerIndex
+	Name          string
+	DiskPath      string
+	Reader        vfs.ArchiveReader
+	BackingCloser io.Closer
+	VolumePaths   []string
+	Entries       []vfs.Entry
+	Charset       string
+	Audit         security.AuditReport
+	CurrentDir    string
+	idx           *layerIndex
 }
 
 // trackingReaderAt wraps an io.ReaderAt so archive mounting reports smooth byte-level progress
@@ -275,8 +277,8 @@ func (s *Session) closeFromLocked(idx int) error {
 				firstErr = err
 			}
 		}
-		if lf.BackingFile != nil {
-			if err := lf.BackingFile.Close(); err != nil && firstErr == nil {
+		if lf.BackingCloser != nil {
+			if err := lf.BackingCloser.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -293,45 +295,52 @@ func (s *Session) OpenRootFile(ctx context.Context, filePath string, pwd vfs.Pas
 }
 
 // OpenRootFileWithProgress opens a local archive file with real-time byte, entry, and stage progress callbacks.
+// Multi-volume split archives (.001/.002/..., .z01/.zip) and self-extracting executables (SFX) are detected automatically.
 func (s *Session) OpenRootFileWithProgress(
 	ctx context.Context,
 	filePath string,
 	pwd vfs.PasswordProvider,
 	onProg LoadProgressFunc,
 ) error {
-	f, err := os.Open(filePath)
+	src, err := vfs.OpenLocalArchiveSource(filePath)
 	if err != nil {
-		return err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
 		return err
 	}
 
-	baseName := filepath.Base(filePath)
-	totalSize := st.Size()
+	displayName := src.DisplayName
+	totalSize := src.TotalSize
 	if onProg != nil {
+		stage := "Probing archive container format..."
+		if src.VolumeCount > 1 {
+			stage = fmt.Sprintf("Stitching %d split volumes & probing container...", src.VolumeCount)
+		}
 		onProg(LoadProgress{
-			ArchiveName: baseName,
-			Stage:       "Probing archive container format...",
+			ArchiveName: displayName,
+			Stage:       stage,
 			Percent:     3,
 			BytesTotal:  totalSize,
 		})
 	}
 
-	tracker := newTrackingReaderAt(ctx, f, totalSize, baseName, onProg)
+	var volOpener vfs.VolumeOpener
+	if src.VolumeCount <= 1 {
+		volOpener = vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)}
+	}
+	tracker := newTrackingReaderAt(ctx, src.Reader, totalSize, displayName, onProg)
 	ar, err := vfs.DefaultRegistry.Open(ctx, tracker, vfs.OpenOptions{
-		Name:           baseName,
+		Name:           src.LogicalName,
 		Size:           totalSize,
 		Password:       pwd,
-		Volumes:        vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)},
+		Volumes:        volOpener,
 		OnEntryIndexed: tracker.noteEntries,
 	})
 	tracker.stopTracking()
 	if err != nil {
-		_ = f.Close()
+		_ = src.Close()
 		return err
+	}
+	if src.VolumeCount > 1 {
+		ar = vfs.WithMultiVolumeCaps(ar, src.VolumeCount)
 	}
 
 	s.mu.RLock()
@@ -341,10 +350,10 @@ func (s *Session) OpenRootFileWithProgress(
 	if autoScan {
 		activeRules = s.ruleEngine
 	}
-	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, filePath, totalSize, ar, f, activeRules, bombRatio, defCharset, onProg)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, displayName, filePath, totalSize, ar, src, src.VolumePaths, activeRules, bombRatio, defCharset, onProg)
 	if idxErr != nil {
 		_ = ar.Close()
-		_ = f.Close()
+		_ = src.Close()
 		return idxErr
 	}
 
@@ -372,7 +381,7 @@ func (s *Session) OpenRootMemory(ctx context.Context, name string, data []byte, 
 	if autoScan {
 		activeRules = s.ruleEngine
 	}
-	frame, idxErr := buildLayerFrameWithProgress(ctx, name, "", int64(len(data)), ar, nil, activeRules, bombRatio, defCharset, nil)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, name, "", int64(len(data)), ar, nil, nil, activeRules, bombRatio, defCharset, nil)
 	if idxErr != nil {
 		_ = ar.Close()
 		return idxErr
@@ -389,7 +398,8 @@ func buildLayerFrameWithProgress(
 	name, diskPath string,
 	archiveBytes int64,
 	ar vfs.ArchiveReader,
-	f *os.File,
+	closer io.Closer,
+	volumePaths []string,
 	rules *security.RuleEngine,
 	maxBombRatio float64,
 	defaultEnc string,
@@ -454,14 +464,15 @@ func buildLayerFrameWithProgress(
 	}
 
 	return &LayerFrame{
-		Name:        name,
-		DiskPath:    diskPath,
-		Reader:      ar,
-		BackingFile: f,
-		Entries:     entries,
-		Charset:     resolvedEnc,
-		Audit:       audit,
-		idx:         idx,
+		Name:          name,
+		DiskPath:      diskPath,
+		Reader:        ar,
+		BackingCloser: closer,
+		VolumePaths:   volumePaths,
+		Entries:       entries,
+		Charset:       resolvedEnc,
+		Audit:         audit,
+		idx:           idx,
 	}, nil
 }
 
@@ -622,6 +633,7 @@ func buildLayerIndex(entries []vfs.Entry) *layerIndex {
 			CompSize:   -1,
 			ModTimeStr: modStr,
 			ModeStr:    modeStr,
+			CRC32Str:   "-",
 			Method:     "Directory",
 		})
 	}
@@ -784,7 +796,7 @@ func (s *Session) DrillIntoNestedWithProgress(
 	if autoScan {
 		activeRules = s.ruleEngine
 	}
-	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", int64(len(rawBytes)), subAr, nil, activeRules, bombRatio, defCharset, onProg)
+	frame, idxErr := buildLayerFrameWithProgress(ctx, baseName, "", int64(len(rawBytes)), subAr, nil, nil, activeRules, bombRatio, defCharset, onProg)
 	if idxErr != nil {
 		_ = subAr.Close()
 		return idxErr
@@ -1319,6 +1331,10 @@ func entryToRow(e *vfs.Entry, displayName string) EntryRow {
 	if e.IsDir() && !strings.HasSuffix(displayName, "/") {
 		displayName += "/"
 	}
+	crcStr := "-"
+	if !e.IsDir() && (e.Flags&vfs.EntryFlagHasCRC32 != 0 || e.CRC32 != 0) {
+		crcStr = fmt.Sprintf("%08X", e.CRC32)
+	}
 	return EntryRow{
 		Key:        fmt.Sprintf("id:%d", e.ID),
 		ID:         e.ID,
@@ -1331,6 +1347,8 @@ func entryToRow(e *vfs.Entry, displayName string) EntryRow {
 		RatioPct:   e.CompressionRatio(),
 		ModTimeStr: formatModTime(e),
 		ModeStr:    e.Mode.String(),
+		CRC32:      e.CRC32,
+		CRC32Str:   crcStr,
 		Method:     e.Method,
 		Flags:      e.Flags,
 		LinkTarget: e.LinkTarget,
@@ -1454,6 +1472,20 @@ func rankDirSlices(m map[string]DirSlice, limit int) []DirSlice {
 // ReadEntryPreview reads up to 64 KiB of an entry into memory without creating temporary files,
 // classifying whether the payload is UTF-8 text or binary.
 func (s *Session) ReadEntryPreview(ctx context.Context, id vfs.EntryID) (data []byte, entry vfs.Entry, isBinary bool, err error) {
+	return s.ReadEntryPreviewWithLimit(ctx, id, previewCapBytes)
+}
+
+// ReadEntryPreviewWithLimit reads up to maxBytes (clamped to [previewCapBytes, 16 MiB]) of an entry
+// directly in memory without creating temporary files.
+func (s *Session) ReadEntryPreviewWithLimit(ctx context.Context, id vfs.EntryID, maxBytes int64) (data []byte, entry vfs.Entry, isBinary bool, err error) {
+	if maxBytes <= 0 {
+		maxBytes = previewCapBytes
+	}
+	const hardPreviewLimit = 16 << 20
+	if maxBytes > hardPreviewLimit {
+		maxBytes = hardPreviewLimit
+	}
+
 	s.mu.RLock()
 	if len(s.layers) == 0 {
 		s.mu.RUnlock()
@@ -1477,7 +1509,7 @@ func (s *Session) ReadEntryPreview(ctx context.Context, id vfs.EntryID) (data []
 	}
 	defer rc.Close()
 
-	data, err = io.ReadAll(io.LimitReader(rc, previewCapBytes))
+	data, err = io.ReadAll(io.LimitReader(rc, maxBytes))
 	if err != nil {
 		return nil, entry, false, err
 	}

@@ -109,9 +109,10 @@ func (wb *Workbench) renderStructureView() {
 		// Upper row: KPI metrics + Directory Footprint Donut + File Extension BarChart
 		ui.Dynamic(func() {
 			_ = wb.ArchiveEpoch.Get()
+			_ = wb.Language.Get()
 			meta, caps, stackNames, ok := wb.Session.ActiveLayerMeta()
 			if !ok {
-				ui.Text("Open an archive to inspect space and compression efficiency.").
+				ui.Text(wb.tPeek("storage.empty")).
 					Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				return
 			}
@@ -130,27 +131,27 @@ func (wb *Workbench) renderStructureView() {
 			ui.Row().Style(s.Width(s.Fill), s.Height(206), s.Shrink(0), s.Gap(10), s.Align(s.Stretch)).Children(func() {
 				ui.Column().Style(s.Width(256), s.Shrink(0), s.Gap(8)).Children(func() {
 					renderSquareMetricBox(
-						"UNCOMPRESSED PAYLOAD",
+						wb.tPeek("storage.uncompressed"),
 						explorer.FormatSize(meta.Audit.TotalUncompressed),
-						fmt.Sprintf("%d files · %d folders · %s", meta.RegularFiles, meta.TotalDirs, caps.Topology.String()),
+						wb.tPeek("storage.uncompressed_detail", meta.RegularFiles, meta.TotalDirs, caps.Topology.String()),
 						s.Hex("#3b82f6"),
 					)
-					savedRatio := "Streamed"
+					savedRatio := wb.tPeek("storage.streamed")
 					if meta.Audit.TotalCompressed > 0 && meta.Audit.TotalUncompressed > 0 {
 						pct := (1.0 - float64(meta.Audit.TotalCompressed)/float64(meta.Audit.TotalUncompressed)) * 100.0
-						savedRatio = fmt.Sprintf("%s (%.1f%% saved)", explorer.FormatSize(meta.Audit.TotalCompressed), max(pct, 0))
+						savedRatio = wb.tPeek("storage.saved_val", explorer.FormatSize(meta.Audit.TotalCompressed), max(pct, 0))
 					}
 					renderSquareMetricBox(
-						"COMPRESSED FOOTPRINT",
+						wb.tPeek("storage.compressed"),
 						savedRatio,
-						fmt.Sprintf("Layer %d · %s", len(stackNames), codecSummary),
+						wb.tPeek("storage.layer_detail", len(stackNames), codecSummary),
 						s.Hex("#10b981"),
 					)
 				})
 
 				renderSquareSectionCard(
-					"Directory Footprint",
-					"Top-level folders by uncompressed bytes",
+					wb.tPeek("storage.dir_title"),
+					wb.tPeek("storage.dir_sub"),
 					icons.Folder,
 					nil,
 					func() {
@@ -163,13 +164,13 @@ func (wb *Workbench) renderStructureView() {
 							})
 						}
 						if len(donutSlices) == 0 {
-							ui.Text("No regular file payload").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							ui.Text(wb.tPeek("storage.no_files")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 						} else {
 							chart.DonutChart(donutSlices, chart.DonutChartOptions{
 								Diameter:    112,
 								Thickness:   18,
 								CenterTitle: explorer.FormatSize(meta.Audit.TotalUncompressed),
-								CenterSub:   "Total",
+								CenterSub:   wb.tPeek("storage.total"),
 								FormatValue: func(v float64) string { return explorer.FormatSize(int64(v)) },
 							})
 						}
@@ -178,8 +179,8 @@ func (wb *Workbench) renderStructureView() {
 				)
 
 				renderSquareSectionCard(
-					"File Type Distribution",
-					"Top extensions by uncompressed bytes",
+					wb.tPeek("storage.ext_title"),
+					wb.tPeek("storage.ext_sub"),
 					icons.Cpu,
 					nil,
 					func() {
@@ -192,7 +193,7 @@ func (wb *Workbench) renderStructureView() {
 							})
 						}
 						if len(bars) == 0 {
-							ui.Text("No extension metrics").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							ui.Text(wb.tPeek("storage.no_ext")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 						} else {
 							chart.BarChart(bars, chart.BarChartOptions{
 								Height:      116,
@@ -228,10 +229,10 @@ func (wb *Workbench) renderStructureView() {
 				s.BorderWidth(0, 0, 1, 0),
 				s.BorderColor(s.Palette.Border),
 			).Children(func() {
-				ui.Text("LARGEST FILES & CODEC EFFICIENCY RANKING").
+				ui.Text(func() string { return wb.t("storage.largest_title") }).
 					Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 				ui.Text(func() string {
-					return fmt.Sprintf("Top %d files", len(largestMemo.Get()))
+					return wb.t("storage.top_files", len(largestMemo.Get()))
 				}).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 			})
 
@@ -246,12 +247,12 @@ func (wb *Workbench) renderStructureView() {
 				s.BorderWidth(0, 0, 1, 0),
 				s.BorderColor(s.Palette.Border),
 			).Children(func() {
-				ui.Text("PATH").Style(s.Grow(1), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-				ui.Text("RAW SIZE").Style(s.Width(86), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-				ui.Text("PACKED").Style(s.Width(86), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-				ui.Text("SAVED").Style(s.Width(64), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-				ui.Text("CODEC").Style(s.Width(90), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-				ui.Text("ACTION").Style(s.Width(134), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return wb.t("storage.col.path") }).Style(s.Grow(1), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return wb.t("storage.col.raw") }).Style(s.Width(86), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return wb.t("storage.col.packed") }).Style(s.Width(86), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return wb.t("storage.col.saved") }).Style(s.Width(64), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return wb.t("storage.col.codec") }).Style(s.Width(90), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return wb.t("storage.col.action") }).Style(s.Width(134), s.TextAlign(s.End), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			})
 
 			ui.Box().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
@@ -262,7 +263,7 @@ func (wb *Workbench) renderStructureView() {
 						ui.Row().
 							PopoverMenu(func(m *ui.Menu) {
 								applySquareMenuTheme(m)
-								m.Item("Locate in Browser").OnClick(func() {
+								m.Item(wb.tPeek("ctx.locate_browser")).OnClick(func() {
 									parent := path.Dir(r.FullPath)
 									if parent == "." {
 										parent = ""
@@ -271,15 +272,15 @@ func (wb *Workbench) renderStructureView() {
 									wb.NavigateToDir(parent)
 									wb.SelectedRow.Set(r.Key)
 								})
-								m.Item("Preview File").OnClick(func() {
+								m.Item(wb.tPeek("ctx.preview_file")).OnClick(func() {
 									wb.SelectEntryByPath(r.FullPath)
 								})
-								m.Item("Audit Only This File").OnClick(func() {
+								m.Item(wb.tPeek("ctx.audit_file")).OnClick(func() {
 									wb.TriggerAuditScope(r.FullPath, true)
 								})
 								m.Separator()
-								m.Item("Copy Entry Path").OnClick(func() {
-									wb.CopyTextToClipboard("Path", r.FullPath)
+								m.Item(wb.tPeek("ctx.copy_path")).OnClick(func() {
+									wb.CopyTextToClipboard(wb.tPeek("storage.col.path"), r.FullPath)
 								})
 							}).
 							Style(
@@ -321,7 +322,7 @@ func (wb *Workbench) renderStructureView() {
 								s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 							)
 							ui.Row().Style(s.Width(134), s.Shrink(0), s.Justify(s.End), s.Gap(4)).Children(func() {
-								renderSquareHeaderBtn("Locate", nil, "Jump to folder in Browser", func() {
+								renderSquareHeaderBtn(wb.tPeek("storage.btn.locate"), nil, wb.tPeek("ctx.locate_browser"), func() {
 									parent := path.Dir(r.FullPath)
 									if parent == "." {
 										parent = ""
@@ -330,10 +331,10 @@ func (wb *Workbench) renderStructureView() {
 									wb.NavigateToDir(parent)
 									wb.SelectedRow.Set(r.Key)
 								})
-								renderSquareHeaderBtn("Audit", nil, "Audit only this file", func() {
+								renderSquareHeaderBtn(wb.tPeek("storage.btn.audit"), nil, wb.tPeek("ctx.audit_file"), func() {
 									wb.TriggerAuditScope(r.FullPath, true)
 								})
-								renderSquareHeaderBtn("Inspect", nil, "Open in Preview Inspector", func() {
+								renderSquareHeaderBtn(wb.tPeek("storage.btn.inspect"), nil, wb.tPeek("ctx.preview_file"), func() {
 									wb.SelectEntryByPath(r.FullPath)
 								})
 							})
@@ -361,17 +362,18 @@ func (wb *Workbench) renderAuditView() {
 		ui.Dynamic(func() {
 			_ = wb.ArchiveEpoch.Get()
 			_ = wb.RulesEpoch.Get()
+			_ = wb.Language.Get()
 			scope := wb.AuditScope.Get()
 			meta, _, _, ok := wb.Session.ActiveLayerMeta()
 
 			borderCol := s.Palette.Accent
 			badgeTone := badge.ToneAccent
-			statusLabel := "READY"
-			headline := "YAML Malware & Threat Engine Ready (PackVector / Sigma / Nuclei compatible)"
+			statusLabel := wb.tPeek("audit.status.ready")
+			headline := wb.tPeek("audit.headline.ready")
 
 			if ok {
 				totalIss, highIss, warnIss, targetFiles := wb.Session.ScopedAuditCounts(scope)
-				scopeName := "Entire Archive"
+				scopeName := wb.tPeek("audit.scope.entire")
 				if scope != "" {
 					scopeName = scope
 				}
@@ -379,21 +381,18 @@ func (wb *Workbench) renderAuditView() {
 				case highIss > 0:
 					borderCol = s.Palette.Danger
 					badgeTone = badge.ToneDanger
-					statusLabel = "HIGH RISK"
-					headline = fmt.Sprintf("%s: %d high-risk threat(s) & %d warning(s) across %d regular file(s)",
-						scopeName, highIss, warnIss, targetFiles)
+					statusLabel = wb.tPeek("audit.status.high")
+					headline = wb.tPeek("audit.headline.high", scopeName, highIss, warnIss, targetFiles)
 				case totalIss > 0:
 					borderCol = s.Palette.Warning
 					badgeTone = badge.ToneWarning
-					statusLabel = "WARNING"
-					headline = fmt.Sprintf("%s: %d warning finding(s) across %d regular file(s) (peak ratio %.1fx)",
-						scopeName, warnIss, targetFiles, meta.Audit.MaxRatio)
+					statusLabel = wb.tPeek("audit.status.warn")
+					headline = wb.tPeek("audit.headline.warn", scopeName, warnIss, targetFiles, meta.Audit.MaxRatio)
 				default:
 					borderCol = s.Hex("#10b981")
 					badgeTone = badge.ToneSuccess
-					statusLabel = "CLEAN"
-					headline = fmt.Sprintf("%s: 0 static/YAML threats across %d regular file(s) (%d total entries)",
-						scopeName, targetFiles, meta.TotalEntries)
+					statusLabel = wb.tPeek("audit.status.clean")
+					headline = wb.tPeek("audit.headline.clean", scopeName, targetFiles, meta.TotalEntries)
 				}
 			}
 
@@ -420,22 +419,22 @@ func (wb *Workbench) renderAuditView() {
 				// Scope Quick Controls + Primary Deep Scan Button
 				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(0)).Children(func() {
 					if scope != "" {
-						badge.Pill("Scope: "+path.Base(scope), badge.ToneAccent)
-						renderSquareToolbarButton("All Archive", "Reset scope to entire archive", icons.Close, false, func() {
+						badge.Pill(wb.tPeek("audit.scope_badge", path.Base(scope)), badge.ToneAccent)
+						renderSquareToolbarButton(wb.tPeek("audit.all_archive"), wb.tPeek("audit.all_archive"), icons.Close, false, func() {
 							wb.AuditScope.Set("")
 						})
 					} else if curDir := wb.CurrentDir.Get(); curDir != "" && ok {
-						renderSquareToolbarButton("Scope: "+path.Base(curDir)+"/", "Restrict audit to current Browser folder "+curDir, icons.Folder, false, func() {
+						renderSquareToolbarButton(wb.tPeek("audit.scope_badge", path.Base(curDir)+"/"), wb.tPeek("ctx.audit_cur_folder", curDir), icons.Folder, false, func() {
 							wb.AuditScope.Set(curDir)
 						})
 					}
 
 					if wb.AuditRunning.Get() {
-						renderSquareToolbarButton("Cancel Scan", "Stop active stream malware scan", icons.Close, false, func() {
+						renderSquareToolbarButton(wb.tPeek("audit.cancel_scan"), wb.tPeek("audit.cancel_scan"), icons.Close, false, func() {
 							wb.CancelActiveAudit()
 						})
 					} else {
-						renderSquareToolbarButton("Run Stream Malware & Hash Audit", "Execute multi-core in-memory payload malware, SHA-256 & entropy scan", icons.Shield, true, func() {
+						renderSquareToolbarButton(wb.tPeek("audit.run_scan"), wb.tPeek("audit.run_scan"), icons.Shield, true, func() {
 							wb.AuditTab.Set("streams")
 							wb.startScopedSecurityAuditAsync(wb.AuditScope.Peek())
 						})
@@ -473,6 +472,7 @@ func (wb *Workbench) renderAuditView() {
 			ui.Dynamic(func() {
 				_ = wb.ArchiveEpoch.Get()
 				_ = wb.RulesEpoch.Get()
+				_ = wb.Language.Get()
 				scope := wb.AuditScope.Get()
 				issCount, _, _, _ := wb.Session.ScopedAuditCounts(scope)
 				streamCount := len(wb.HashRows.Get())
@@ -485,10 +485,10 @@ func (wb *Workbench) renderAuditView() {
 				}
 
 				renderSquareSegmented([]input.SegmentOption{
-					{Key: "findings", Label: fmt.Sprintf("Threat Findings (%d)", issCount)},
-					{Key: "streams", Label: fmt.Sprintf("Stream Hash & Entropy (%d)", streamCount)},
-					{Key: "rules", Label: fmt.Sprintf("YAML Rules CRUD (%d/%d)", enRules, len(rules))},
-					{Key: "charset", Label: "Charset Healer"},
+					{Key: "findings", Label: wb.tPeek("audit.tab.findings", issCount)},
+					{Key: "streams", Label: wb.tPeek("audit.tab.streams", streamCount)},
+					{Key: "rules", Label: wb.tPeek("audit.tab.rules", enRules, len(rules))},
+					{Key: "charset", Label: wb.tPeek("audit.tab.charset")},
 				}, wb.AuditTab, func(tab string) {
 					if tab == "charset" {
 						wb.RefreshCharsetPreviewAsync()
@@ -496,16 +496,19 @@ func (wb *Workbench) renderAuditView() {
 				})
 			})
 
-			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(0)).Children(func() {
-				renderSquareToolbarButton("New Rule", "Create a new YAML malware detection rule", icons.Plus, false, func() {
-					wb.AuditTab.Set("rules")
-					wb.OpenNewRuleModal()
-				})
-				renderSquareToolbarButton("Import YAML...", "Import PackVector, Sigma, or Nuclei .yaml rules", icons.FilePlus, false, func() {
-					wb.TriggerNativeImportYAMLRules()
-				})
-				renderSquareToolbarButton("Export YAML...", "Export active rule catalog to .yaml file", icons.Save, false, func() {
-					wb.TriggerExportYAMLRules()
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(0)).Children(func() {
+					renderSquareToolbarButton(wb.tPeek("audit.btn.new_rule"), wb.tPeek("audit.btn.new_rule"), icons.Plus, false, func() {
+						wb.AuditTab.Set("rules")
+						wb.OpenNewRuleModal()
+					})
+					renderSquareToolbarButton(wb.tPeek("audit.btn.import_yaml"), wb.tPeek("audit.btn.import_yaml"), icons.FilePlus, false, func() {
+						wb.TriggerNativeImportYAMLRules()
+					})
+					renderSquareToolbarButton(wb.tPeek("audit.btn.export_yaml"), wb.tPeek("audit.btn.export_yaml"), icons.Save, false, func() {
+						wb.TriggerExportYAMLRules()
+					})
 				})
 			})
 		})
@@ -567,17 +570,18 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				renderSquareSegmented([]input.SegmentOption{
-					{Key: "ALL", Label: "All Findings"},
-					{Key: string(security.RiskBlocked), Label: "High Risk"},
-					{Key: string(security.RiskWarning), Label: "Warnings"},
-				}, wb.AuditSeverityFilter, nil)
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					renderSquareSegmented([]input.SegmentOption{
+						{Key: "ALL", Label: wb.tPeek("audit.filter.all")},
+						{Key: string(security.RiskBlocked), Label: wb.tPeek("audit.filter.high")},
+						{Key: string(security.RiskWarning), Label: wb.tPeek("audit.filter.warn")},
+					}, wb.AuditSeverityFilter, nil)
 
-				ui.Dynamic(func() {
 					scope := wb.AuditScope.Get()
 					if scope != "" {
-						ui.Text("Scoped to: "+scope).
+						ui.Text(wb.tPeek("audit.scoped_to", scope)).
 							Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent), s.SingleLine(true))
 					}
 				})
@@ -585,8 +589,8 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 
 			ui.Box().Style(s.Width(240), s.Shrink(0)).Children(func() {
 				input.Search(wb.AuditSearchQuery, input.SearchOptions{
-					Placeholder:  func() string { return "Filter path, rule ID, or detail..." },
-					ClearTooltip: "Clear finding filter",
+					Placeholder:  func() string { return wb.t("audit.search_findings") },
+					ClearTooltip: wb.tPeek("toolbar.clear_filter"),
 					SearchIcon:   icons.Search,
 					ClearIcon:    icons.Close,
 				})
@@ -605,25 +609,26 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
-			ui.Text("SEVERITY").Style(s.Width(82), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("RULE ID").Style(s.Width(116), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("ENTRY PATH").Style(s.Width(250), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("DETECTION DETAIL").Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("ACTIONS").Style(s.Width(124), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.severity") }).Style(s.Width(82), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.rule_id") }).Style(s.Width(116), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.entry_path") }).Style(s.Width(250), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.detail") }).Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.actions") }).Style(s.Width(124), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		})
 
 		// Virtualized O(visible) Findings Viewport
 		ui.Box().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Dynamic(func() {
+				_ = wb.Language.Get()
 				items := findingsMemo.Get()
 				if len(items) == 0 {
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
 						ui.Icon(icons.Shield).Style(s.Width(24), s.Height(24), s.TextColor(s.Hex("#10b981")))
 						if !wb.Session.HasActive() {
-							ui.Text("Open or drop an archive to inspect static and YAML threat findings.").
+							ui.Text(wb.tPeek("audit.empty.no_arc")).
 								Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 						} else {
-							ui.Text("0 matching threat findings in the selected scope. Click 'Run Stream Malware & Hash Audit' above for deep payload inspection.").
+							ui.Text(wb.tPeek("audit.empty.clean")).
 								Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 						}
 					})
@@ -643,7 +648,7 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 						ui.Row().
 							PopoverMenu(func(m *ui.Menu) {
 								applySquareMenuTheme(m)
-								m.Item("Locate File in Browser").OnClick(func() {
+								m.Item(wb.tPeek("ctx.locate_browser")).OnClick(func() {
 									parent := path.Dir(strings.Trim(iss.Path, "/"))
 									if parent == "." {
 										parent = ""
@@ -652,28 +657,25 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 									wb.NavigateToDir(parent)
 									wb.SelectedRow.Set(fmt.Sprintf("id:%d", iss.EntryID))
 								})
-								m.Item("Inspect File in Preview").OnClick(func() {
+								m.Item(wb.tPeek("ctx.preview_file")).OnClick(func() {
 									wb.SelectEntryByPath(iss.Path)
 								})
-								m.Item("Audit Only This File").OnClick(func() {
+								m.Item(wb.tPeek("ctx.audit_file")).OnClick(func() {
 									wb.TriggerAuditScope(iss.Path, true)
 								})
 								if iss.RuleID != "" && !strings.HasPrefix(iss.RuleID, "PV-CORE-") {
 									m.Separator()
-									m.Item("Edit YAML Rule " + iss.RuleID + "...").OnClick(func() {
+									m.Item(wb.tPeek("audit.rules.edit")).OnClick(func() {
 										wb.OpenEditRuleModal(iss.RuleID, false)
 									})
-									m.Item("Disable Rule " + iss.RuleID).OnClick(func() {
+									m.Item(wb.tPeek("audit.rules.disable")).OnClick(func() {
 										wb.Session.RuleEngine().SetRuleEnabled(iss.RuleID, false)
-										wb.rescanMetadataRulesAsync("Disabled rule " + iss.RuleID)
+										wb.rescanMetadataRulesAsync(iss.RuleID)
 									})
 								}
 								m.Separator()
-								m.Item("Copy Entry Path").OnClick(func() {
-									wb.CopyTextToClipboard("Path", iss.Path)
-								})
-								m.Item("Copy Finding Detail").OnClick(func() {
-									wb.CopyTextToClipboard("Finding", fmt.Sprintf("[%s] %s: %s — %s", iss.RuleID, iss.Path, iss.Kind, iss.Detail))
+								m.Item(wb.tPeek("ctx.copy_path")).OnClick(func() {
+									wb.CopyTextToClipboard(wb.tPeek("storage.col.path"), iss.Path)
 								})
 							}).
 							Style(
@@ -703,7 +705,7 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 								s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 							)
 							ui.Row().Style(s.Width(124), s.Shrink(0), s.Justify(s.End), s.Gap(4)).Children(func() {
-								renderSquareHeaderBtn("Locate", nil, "Jump to file in Browser", func() {
+								renderSquareHeaderBtn(wb.tPeek("storage.btn.locate"), nil, wb.tPeek("ctx.locate_browser"), func() {
 									parent := path.Dir(strings.Trim(iss.Path, "/"))
 									if parent == "." {
 										parent = ""
@@ -712,7 +714,7 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 									wb.NavigateToDir(parent)
 									wb.SelectedRow.Set(fmt.Sprintf("id:%d", iss.EntryID))
 								})
-								renderSquareHeaderBtn("Inspect", nil, "Open file in Preview Inspector", func() {
+								renderSquareHeaderBtn(wb.tPeek("storage.btn.inspect"), nil, wb.tPeek("ctx.preview_file"), func() {
 									wb.SelectEntryByPath(iss.Path)
 								})
 							})
@@ -767,17 +769,18 @@ func (wb *Workbench) renderVirtualizedStreamHashTab() {
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
 			ui.Text(func() string {
+				_ = wb.Language.Get()
 				scope := wb.AuditScope.Get()
 				if scope == "" {
-					return "Multi-Core Stream Payload Scan (CRC-32 · SHA-256 · Shannon Entropy · YAML Payload Signatures)"
+					return wb.tPeek("audit.stream.title")
 				}
-				return "Scoped Stream Payload Scan: " + scope
+				return wb.tPeek("audit.stream.scoped", scope)
 			}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 
 			ui.Box().Style(s.Width(240), s.Shrink(0)).Children(func() {
 				input.Search(wb.AuditSearchQuery, input.SearchOptions{
-					Placeholder:  func() string { return "Filter path, SHA-256, or rule..." },
-					ClearTooltip: "Clear filter",
+					Placeholder:  func() string { return wb.t("audit.stream.search") },
+					ClearTooltip: wb.tPeek("toolbar.clear_filter"),
 					SearchIcon:   icons.Search,
 					ClearIcon:    icons.Close,
 				})
@@ -796,21 +799,22 @@ func (wb *Workbench) renderVirtualizedStreamHashTab() {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
-			ui.Text("STATUS").Style(s.Width(96), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("YAML RULE").Style(s.Width(108), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("ENTROPY").Style(s.Width(62), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("ENTRY PATH").Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.stream.col.status") }).Style(s.Width(96), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.stream.col.rule") }).Style(s.Width(108), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.stream.col.entropy") }).Style(s.Width(62), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.entry_path") }).Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text("CRC-32").Style(s.Width(76), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text("SHA-256").Style(s.Width(236), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		})
 
 		ui.Box().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Dynamic(func() {
+				_ = wb.Language.Get()
 				rows := filteredHashesMemo.Get()
 				if len(rows) == 0 {
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
 						ui.Icon(icons.Cpu).Style(s.Width(24), s.Height(24), s.TextColor(s.Palette.Accent))
-						ui.Text("Click 'Run Stream Malware & Hash Audit' above (or right-click any file/folder in Browser -> Audit) to verify streams.").
+						ui.Text(wb.tPeek("audit.stream.empty")).
 							Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 					})
 					return
@@ -823,20 +827,20 @@ func (wb *Workbench) renderVirtualizedStreamHashTab() {
 						ui.Row().
 							PopoverMenu(func(m *ui.Menu) {
 								applySquareMenuTheme(m)
-								m.Item("Copy SHA-256").OnClick(func() {
+								m.Item(wb.tPeek("ctx.copy_sha256")).OnClick(func() {
 									wb.CopyTextToClipboard("SHA-256", r.SHA256)
 								})
-								m.Item("Copy CRC-32").OnClick(func() {
+								m.Item(wb.tPeek("ctx.copy_crc32")).OnClick(func() {
 									wb.CopyTextToClipboard("CRC-32", r.ActualCRC)
 								})
-								m.Item("Copy Entry Path").OnClick(func() {
-									wb.CopyTextToClipboard("Path", r.Path)
+								m.Item(wb.tPeek("ctx.copy_path")).OnClick(func() {
+									wb.CopyTextToClipboard(wb.tPeek("storage.col.path"), r.Path)
 								})
 								m.Separator()
-								m.Item("Inspect File in Preview").OnClick(func() {
+								m.Item(wb.tPeek("ctx.preview_file")).OnClick(func() {
 									wb.SelectEntryByPath(r.Path)
 								})
-								m.Item("Locate in Browser").OnClick(func() {
+								m.Item(wb.tPeek("ctx.locate_browser")).OnClick(func() {
 									parent := path.Dir(strings.Trim(r.Path, "/"))
 									if parent == "." {
 										parent = ""
@@ -956,14 +960,14 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 						}
 					}
 
-					renderSquareToolbarButton("All", "Show all categories", nil, activeCat == "", func() {
+					renderSquareToolbarButton(wb.tPeek("audit.rules.all"), wb.tPeek("audit.rules.all"), nil, activeCat == "", func() {
 						wb.RuleCategoryFilter.Set("")
 					})
 					for _, cs := range cats {
 						cCopy := cs
 						lbl := fmt.Sprintf("%s (%d/%d)", cCopy.name, cCopy.enabled, cCopy.total)
 						isSelected := strings.EqualFold(activeCat, cCopy.name)
-						renderSquareToolbarButton(lbl, "Filter by "+cCopy.name+" (right-click to toggle category)", nil, isSelected, func() {
+						renderSquareToolbarButton(lbl, lbl, nil, isSelected, func() {
 							if isSelected {
 								wb.RuleCategoryFilter.Set("")
 							} else {
@@ -974,18 +978,21 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 				})
 			})
 
-			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(0)).Children(func() {
-				ui.Box().Style(s.Width(200)).Children(func() {
-					input.Search(wb.RuleSearchQuery, input.SearchOptions{
-						Placeholder:  func() string { return "Search rules..." },
-						ClearTooltip: "Clear search",
-						SearchIcon:   icons.Search,
-						ClearIcon:    icons.Close,
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(0)).Children(func() {
+					ui.Box().Style(s.Width(200)).Children(func() {
+						input.Search(wb.RuleSearchQuery, input.SearchOptions{
+							Placeholder:  func() string { return wb.t("audit.rules.search") },
+							ClearTooltip: wb.tPeek("toolbar.clear_filter"),
+							SearchIcon:   icons.Search,
+							ClearIcon:    icons.Close,
+						})
 					})
-				})
-				renderSquareToolbarButton("Reset Built-in", "Restore embedded YAML rule set", icons.Refresh, false, func() {
-					_ = wb.Session.RuleEngine().ResetToBuiltin()
-					wb.rescanMetadataRulesAsync("Restored built-in YAML rule pack")
+					renderSquareToolbarButton(wb.tPeek("audit.rules.reset"), wb.tPeek("audit.rules.reset"), icons.Refresh, false, func() {
+						_ = wb.Session.RuleEngine().ResetToBuiltin()
+						wb.rescanMetadataRulesAsync(wb.tPeek("audit.rules.reset"))
+					})
 				})
 			})
 		})
@@ -1002,12 +1009,12 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
-			ui.Text("ON").Style(s.Width(24), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("RULE ID").Style(s.Width(116), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("FORMAT / SCOPE").Style(s.Width(118), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("SEVERITY").Style(s.Width(84), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("NAME & DESCRIPTION").Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text("CRUD ACTIONS").Style(s.Width(154), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.rules.col.on") }).Style(s.Width(24), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.rule_id") }).Style(s.Width(116), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.rules.col.scope") }).Style(s.Width(118), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.severity") }).Style(s.Width(84), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.rules.col.name") }).Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.rules.col.actions") }).Style(s.Width(154), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		})
 
 		// Virtualized O(visible) YAML Rule Catalog
@@ -1015,43 +1022,43 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 			ui.List(
 				rulesMemo.Get,
 				func(r security.CompiledRule) string {
-					return fmt.Sprintf("rule:%s:%t:%s:%s", r.ID, r.Enabled, r.Name, r.Severity)
+					return fmt.Sprintf("rule:%s:%t:%s:%s:%s", r.ID, r.Enabled, r.Name, r.Severity, wb.Language.Get())
 				},
 				func(rc security.CompiledRule, _ ui.ListRow) {
 					sevTone := badge.ToneWarning
 					if rc.Severity == security.RiskBlocked {
 						sevTone = badge.ToneDanger
 					}
-					modeTag := "HEADER"
+					modeTag := wb.tPeek("audit.rules.header")
 					if rc.NeedsPayload() {
-						modeTag = "STREAM"
+						modeTag = wb.tPeek("audit.rules.stream")
 					}
 					ui.Row().
 						PopoverMenu(func(m *ui.Menu) {
 							applySquareMenuTheme(m)
-							toggleLbl := "Disable Rule"
+							toggleLbl := wb.tPeek("audit.rules.disable")
 							if !rc.Enabled {
-								toggleLbl = "Enable Rule"
+								toggleLbl = wb.tPeek("audit.rules.enable")
 							}
 							m.Item(toggleLbl).OnClick(func() {
 								wb.Session.RuleEngine().SetRuleEnabled(rc.ID, !rc.Enabled)
 								wb.rescanMetadataRulesAsync("")
 							})
-							m.Item("Edit Rule...").OnClick(func() {
+							m.Item(wb.tPeek("audit.rules.edit")).OnClick(func() {
 								wb.OpenEditRuleModal(rc.ID, false)
 							})
-							m.Item("Duplicate Rule...").OnClick(func() {
+							m.Item(wb.tPeek("audit.rules.dup")).OnClick(func() {
 								wb.OpenEditRuleModal(rc.ID, true)
 							})
-							m.Item("Toggle Entire Category (" + rc.Category + ")").OnClick(func() {
+							m.Item(wb.tPeek("audit.rules.toggle_cat", rc.Category)).OnClick(func() {
 								wb.Session.RuleEngine().SetCategoryEnabled(rc.Category, !rc.Enabled)
-								wb.rescanMetadataRulesAsync("Updated category " + rc.Category)
+								wb.rescanMetadataRulesAsync(rc.Category)
 							})
 							m.Separator()
-							m.Item("Copy Rule ID").OnClick(func() {
-								wb.CopyTextToClipboard("Rule ID", rc.ID)
+							m.Item(wb.tPeek("audit.rules.copy_id")).OnClick(func() {
+								wb.CopyTextToClipboard(wb.tPeek("audit.col.rule_id"), rc.ID)
 							})
-							m.Item("Delete Rule").Danger().OnClick(func() {
+							m.Item(wb.tPeek("audit.rules.delete")).Danger().OnClick(func() {
 								wb.DeleteRuleByID(rc.ID)
 							})
 						}).
@@ -1066,7 +1073,7 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 							s.Hover(s.Background(s.Palette.SurfaceHover)),
 						).Children(func() {
 						ui.Row().Style(s.Width(24), s.Shrink(0)).Children(func() {
-							renderSquareCheck(rc.Enabled, "Enable rule "+rc.ID, func() {
+							renderSquareCheck(rc.Enabled, rc.ID, func() {
 								wb.Session.RuleEngine().SetRuleEnabled(rc.ID, !rc.Enabled)
 								wb.rescanMetadataRulesAsync("")
 							})
@@ -1089,13 +1096,13 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 							}
 						})
 						ui.Row().Style(s.Width(154), s.Shrink(0), s.Justify(s.End), s.Gap(4)).Children(func() {
-							renderSquareHeaderBtn("Edit", icons.Edit, "Edit rule "+rc.ID, func() {
+							renderSquareHeaderBtn(wb.tPeek("audit.rules.btn_edit"), icons.Edit, wb.tPeek("audit.rules.edit"), func() {
 								wb.OpenEditRuleModal(rc.ID, false)
 							})
-							renderSquareHeaderBtn("Clone", icons.Clone, "Duplicate rule "+rc.ID, func() {
+							renderSquareHeaderBtn(wb.tPeek("audit.rules.btn_clone"), icons.Clone, wb.tPeek("audit.rules.dup"), func() {
 								wb.OpenEditRuleModal(rc.ID, true)
 							})
-							renderSquareHeaderBtn("", icons.Trash, "Delete rule "+rc.ID, func() {
+							renderSquareHeaderBtn("", icons.Trash, wb.tPeek("audit.rules.delete"), func() {
 								wb.DeleteRuleByID(rc.ID)
 							})
 						})
@@ -1107,87 +1114,91 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 }
 
 func (wb *Workbench) renderAsyncCharsetHealerTab() {
-	renderSquareSectionCard(
-		"Zero-I/O Legacy Filename Charset Healer",
-		"Asynchronously preview and repair GB18030 / Shift-JIS / Big5 / EUC-KR / CP437 filenames in memory",
-		icons.Globe,
-		func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				var encOpts []input.SelectOption
-				for _, name := range charset.SupportedEncodings() {
-					encOpts = append(encOpts, input.SelectOption{Key: name, Label: name})
-				}
-				input.Select(encOpts, wb.CharsetChoice, input.SelectOptions{
-					Width:  146,
-					Height: 26,
-					OnChange: func(_ string) {
-						wb.RefreshCharsetPreviewAsync()
-					},
-				})
-				renderSquareToolbarButton("Apply Charset", "Re-decode archive filenames in memory", icons.Check, true, func() {
-					chosen := wb.CharsetChoice.Peek()
-					if wb.MainWin == nil {
-						resolved, changed := wb.Session.SetCharset(chosen)
-						wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
-						wb.RefreshCharsetPreviewAsync()
-						wb.ToastMgr.Push(
-							"Filename Charset Applied",
-							fmt.Sprintf("Decoded headers as %s (%d paths updated, 0 disk I/O)", resolved, changed),
-							feedback.ToneSuccess,
-						)
-						return
+	ui.Dynamic(func() {
+		_ = wb.Language.Get()
+		renderSquareSectionCard(
+			wb.tPeek("audit.charset.title"),
+			wb.tPeek("audit.charset.sub"),
+			icons.Globe,
+			func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					var encOpts []input.SelectOption
+					for _, name := range charset.SupportedEncodings() {
+						encOpts = append(encOpts, input.SelectOption{Key: name, Label: name})
 					}
-					_, seq := wb.beginLoadOperation("Applying Charset "+chosen, "Transcoding filenames & rebuilding VFS directory index...")
-					go func() {
-						resolved, changed := wb.Session.SetCharset(chosen)
-						if !wb.finishLoadOperation(seq) {
-							return
-						}
-						wb.postUI(func() {
+					input.Select(encOpts, wb.CharsetChoice, input.SelectOptions{
+						Width:  146,
+						Height: 26,
+						OnChange: func(_ string) {
+							wb.RefreshCharsetPreviewAsync()
+						},
+					})
+					renderSquareToolbarButton(wb.tPeek("audit.charset.apply"), wb.tPeek("audit.charset.apply"), icons.Check, true, func() {
+						chosen := wb.CharsetChoice.Peek()
+						if wb.MainWin == nil {
+							resolved, changed := wb.Session.SetCharset(chosen)
 							wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
 							wb.RefreshCharsetPreviewAsync()
 							wb.ToastMgr.Push(
-								"Filename Charset Applied",
-								fmt.Sprintf("Decoded headers as %s (%d paths updated, 0 disk I/O)", resolved, changed),
+								wb.tPeek("toast.charset_done.title"),
+								wb.tPeek("toast.charset_done.msg", resolved, changed),
 								feedback.ToneSuccess,
 							)
-						})
-					}()
+							return
+						}
+						_, seq := wb.beginLoadOperation(wb.tPeek("load.applying_charset", chosen), wb.tPeek("load.converting_names"))
+						go func() {
+							resolved, changed := wb.Session.SetCharset(chosen)
+							if !wb.finishLoadOperation(seq) {
+								return
+							}
+							wb.postUI(func() {
+								wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+								wb.RefreshCharsetPreviewAsync()
+								wb.ToastMgr.Push(
+									wb.tPeek("toast.charset_done.title"),
+									wb.tPeek("toast.charset_done.msg", resolved, changed),
+									feedback.ToneSuccess,
+								)
+							})
+						}()
+					})
 				})
-			})
-		},
-		func() {
-			ui.Dynamic(func() {
-				_ = wb.ArchiveEpoch.Get()
-				if !wb.Session.HasActive() {
-					ui.Text("Open an archive first to preview legacy filename encodings.").
-						Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					return
-				}
-				beforeTxt := wb.CharsetDiffBefore.Get()
-				afterTxt := wb.CharsetDiffAfter.Get()
-				resolved := wb.CharsetDiffResolved.Get()
-				if beforeTxt == "" && afterTxt == "" {
-					wb.RefreshCharsetPreviewAsync()
-					ui.Text("Computing encoding preview sample...").
-						Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-					return
-				}
-				inspector.DiffViewer(beforeTxt, afterTxt, inspector.DiffOptions{
-					Title:     fmt.Sprintf("Current Decoded Paths vs %s Sample Preview", resolved),
-					SplitView: true,
-					MaxHeight: 280,
+			},
+			func() {
+				ui.Dynamic(func() {
+					_ = wb.ArchiveEpoch.Get()
+					_ = wb.Language.Get()
+					if !wb.Session.HasActive() {
+						ui.Text(wb.tPeek("audit.charset.empty")).
+							Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+						return
+					}
+					beforeTxt := wb.CharsetDiffBefore.Get()
+					afterTxt := wb.CharsetDiffAfter.Get()
+					resolved := wb.CharsetDiffResolved.Get()
+					if beforeTxt == "" && afterTxt == "" {
+						wb.RefreshCharsetPreviewAsync()
+						ui.Text(wb.tPeek("audit.charset.computing")).
+							Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+						return
+					}
+					inspector.DiffViewer(beforeTxt, afterTxt, inspector.DiffOptions{
+						Title:     wb.tPeek("audit.charset.diff_title", resolved),
+						SplitView: true,
+						MaxHeight: 280,
+					})
 				})
-			})
-		},
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-	)
+			},
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+		)
+	})
 }
 
 func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 	if !wb.Session.HasActive() {
-		wb.ToastMgr.Push("No Archive Mounted", "Open or drop an archive first", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.no_archive.title"), wb.tPeek("toast.no_archive.msg"), feedback.ToneWarning)
 		return
 	}
 	cleanScope := strings.Trim(strings.ReplaceAll(strings.TrimSpace(scopePath), "\\", "/"), "/")
@@ -1205,7 +1216,7 @@ func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 		wb.HashRows.Set(res.Rows)
 		wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
 		if err != nil {
-			wb.ToastMgr.Push("Deep Audit Error", err.Error(), feedback.ToneDanger)
+			wb.ToastMgr.Push(wb.tPeek("toast.audit_err.title"), err.Error(), feedback.ToneDanger)
 		}
 		return
 	}
@@ -1218,13 +1229,13 @@ func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 	wb.auditCancel = cancel
 	wb.auditMu.Unlock()
 
-	scopeDesc := "entire archive"
+	scopeDesc := wb.tPeek("audit.scope.entire")
 	if cleanScope != "" {
 		scopeDesc = cleanScope
 	}
 	wb.AuditRunning.Set(true)
 	wb.AuditProgressPct.Set(1)
-	wb.AuditProgressText.Set("Initializing multi-core stream scanner for " + scopeDesc + " ...")
+	wb.AuditProgressText.Set(wb.tPeek("audit.progress.init", scopeDesc))
 
 	var lastEmitNs atomic.Int64
 	go func() {
@@ -1247,7 +1258,7 @@ func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 					return
 				}
 				wb.AuditProgressPct.Set(pct)
-				wb.AuditProgressText.Set(fmt.Sprintf("Scanning %s: %d / %d file streams (%.0f%%)", scopeDesc, done, total, pct))
+				wb.AuditProgressText.Set(wb.tPeek("audit.progress.scan", scopeDesc, done, total, pct))
 			})
 		})
 		cancel()
@@ -1257,23 +1268,23 @@ func (wb *Workbench) startScopedSecurityAuditAsync(scopePath string) {
 			wb.auditMu.Unlock()
 			wb.AuditRunning.Set(false)
 			if errors.Is(err, context.Canceled) {
-				wb.StatusText.Set("Security stream audit canceled")
+				wb.StatusText.Set(wb.tPeek("status.audit_canceled"))
 				return
 			}
 			wb.HashRows.Set(res.Rows)
 			wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
 			if err != nil {
-				wb.ToastMgr.Push("Stream Audit Error", err.Error(), feedback.ToneDanger)
+				wb.ToastMgr.Push(wb.tPeek("toast.audit_err.title"), err.Error(), feedback.ToneDanger)
 				return
 			}
 			tone := feedback.ToneSuccess
-			msg := fmt.Sprintf("Verified %d stream(s) in %s (0 payload malware hits)", len(res.Rows), scopeDesc)
+			msg := wb.tPeek("toast.audit_clean.msg", len(res.Rows), scopeDesc)
 			if len(res.Issues) > 0 {
 				tone = feedback.ToneDanger
-				msg = fmt.Sprintf("Detected %d YAML malware hit(s) across %d stream(s) in %s!", len(res.Issues), len(res.Rows), scopeDesc)
+				msg = wb.tPeek("toast.audit_hits.msg", len(res.Issues), len(res.Rows), scopeDesc)
 				wb.AuditTab.Set("findings")
 			}
-			wb.ToastMgr.Push("Security Audit Complete", msg, tone)
+			wb.ToastMgr.Push(wb.tPeek("toast.audit_done.title"), msg, tone)
 		})
 	}()
 }

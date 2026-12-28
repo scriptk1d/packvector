@@ -62,6 +62,8 @@ type ArchivePhysicalInfo struct {
 	EncryptedEntries  int
 	HeaderEncrypted   bool
 	IsMultiVolume     bool
+	IsSFX             bool
+	VolumeCount       int
 	WritableInPlace   bool
 	ContainerSHA256   string
 }
@@ -132,6 +134,7 @@ func (s *Session) InspectPhysicalInfo(computeFileSHA bool) (ArchivePhysicalInfo,
 	caps := cur.Reader.Caps()
 	comment := cur.Reader.Comment()
 	diskPath := cur.DiskPath
+	volPaths := slices.Clone(cur.VolumePaths)
 	name := cur.Name
 	cset := cur.Charset
 	totalEntries := len(cur.Entries)
@@ -153,9 +156,21 @@ func (s *Session) InspectPhysicalInfo(computeFileSHA bool) (ArchivePhysicalInfo,
 	writable, _, _ := s.CanMutateInPlace()
 	var fileSize int64
 	var fileSHA string
+	if len(volPaths) > 1 {
+		for _, vp := range volPaths {
+			if st, err := os.Stat(vp); err == nil {
+				fileSize += st.Size()
+			}
+		}
+		if comp <= 0 {
+			comp = fileSize
+		}
+	}
 	if diskPath != "" {
 		if st, err := os.Stat(diskPath); err == nil {
-			fileSize = st.Size()
+			if fileSize == 0 {
+				fileSize = st.Size()
+			}
 			if comp <= 0 {
 				comp = fileSize
 			}
@@ -176,6 +191,11 @@ func (s *Session) InspectPhysicalInfo(computeFileSHA bool) (ArchivePhysicalInfo,
 		saved = (1.0 - float64(comp)/float64(uncomp)) * 100.0
 	}
 
+	volCount := caps.VolumeCount
+	if volCount <= 0 {
+		volCount = 1
+	}
+
 	return ArchivePhysicalInfo{
 		Name:              name,
 		DiskPath:          diskPath,
@@ -193,6 +213,8 @@ func (s *Session) InspectPhysicalInfo(computeFileSHA bool) (ArchivePhysicalInfo,
 		EncryptedEntries:  encCount,
 		HeaderEncrypted:   caps.HeaderEncrypted,
 		IsMultiVolume:     caps.IsMultiVolume,
+		IsSFX:             caps.IsSFX,
+		VolumeCount:       volCount,
 		WritableInPlace:   writable,
 		ContainerSHA256:   fileSHA,
 	}, true
@@ -381,6 +403,73 @@ func (s *Session) SetActiveComment(
 	return s.rewriteActiveInPlace(ctx, pwd, onProg, 0, &comment, func(e *vfs.Entry) (bool, vfs.EntryHeader) {
 		return true, entryToHeader(e)
 	}, nil, nil)
+}
+
+// UpdateEntryBytesInActive atomically replaces the payload bytes of an existing regular file entry
+// in the active writable archive while preserving its POSIX mode/metadata and raw-copying all other entries.
+func (s *Session) UpdateEntryBytesInActive(
+	ctx context.Context,
+	entryPath string,
+	newBytes []byte,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) error {
+	writable, _, reason := s.CanMutateInPlace()
+	if !writable {
+		return fmt.Errorf("archive cannot be edited in-place: %s", reason)
+	}
+	cleanTarget := strings.Trim(strings.ReplaceAll(strings.TrimSpace(entryPath), "\\", "/"), "/")
+	if cleanTarget == "" {
+		return fmt.Errorf("invalid target entry path")
+	}
+
+	s.mu.RLock()
+	var origEntry vfs.Entry
+	found := false
+	if len(s.layers) > 0 {
+		cur := s.layers[len(s.layers)-1]
+		for i := range cur.Entries {
+			if strings.Trim(cur.Entries[i].Path, "/") == cleanTarget {
+				origEntry = cur.Entries[i]
+				found = true
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+	if !found {
+		return fmt.Errorf("entry %q not found in active archive", cleanTarget)
+	}
+	if origEntry.IsDir() || origEntry.IsSymlink() {
+		return fmt.Errorf("cannot edit non-regular entry %q", cleanTarget)
+	}
+
+	payloadCopy := bytes.Clone(newBytes)
+	mode := origEntry.Mode
+	if mode == 0 || !mode.IsRegular() {
+		mode = 0o644
+	}
+	newHdr := vfs.EntryHeader{
+		Path:             cleanTarget,
+		UncompressedSize: int64(len(payloadCopy)),
+		ModTime:          time.Now(),
+		Mode:             mode,
+		UID:              origEntry.UID,
+		GID:              origEntry.GID,
+		Xattrs:           origEntry.Xattrs,
+	}
+
+	extra := []sourceFileItem{{
+		hasMem:  true,
+		memData: payloadCopy,
+		hdr:     newHdr,
+	}}
+	return s.rewriteActiveInPlace(ctx, pwd, onProg, int64(len(payloadCopy)), nil, func(e *vfs.Entry) (bool, vfs.EntryHeader) {
+		if strings.Trim(e.Path, "/") == cleanTarget {
+			return false, vfs.EntryHeader{}
+		}
+		return true, entryToHeader(e)
+	}, extra, nil)
 }
 
 // ConvertOrEncryptActive converts ANY mounted archive (including read-only 7z/RAR/TAR or nested archives)
@@ -771,7 +860,12 @@ func (s *Session) rewriteActiveInPlace(
 				for _, it := range appendItems {
 					itemCopy := it
 					var openFn func(context.Context) (io.ReadCloser, error)
-					if itemCopy.diskPath != "" && itemCopy.hdr.Mode.IsRegular() {
+					if itemCopy.hasMem && itemCopy.hdr.Mode.IsRegular() {
+						data := itemCopy.memData
+						openFn = func(_ context.Context) (io.ReadCloser, error) {
+							return io.NopCloser(bytes.NewReader(data)), nil
+						}
+					} else if itemCopy.diskPath != "" && itemCopy.hdr.Mode.IsRegular() {
 						openFn = func(_ context.Context) (io.ReadCloser, error) {
 							return os.Open(itemCopy.diskPath)
 						}
@@ -803,7 +897,16 @@ func (s *Session) rewriteActiveInPlace(
 					_ = aw.Close()
 					return cErr
 				}
-				if item.diskPath != "" && item.hdr.Mode.IsRegular() {
+				if item.hasMem && item.hdr.Mode.IsRegular() {
+					n, wErr := ew.Write(item.memData)
+					if wErr != nil {
+						_ = ew.Close()
+						vfs.PutLargeBuf(buf)
+						_ = aw.Close()
+						return wErr
+					}
+					sink.addProgress(int64(n), 1, "Updating "+path.Base(item.hdr.Path)+"...")
+				} else if item.diskPath != "" && item.hdr.Mode.IsRegular() {
 					sf, oErr := os.Open(item.diskPath)
 					if oErr != nil {
 						_ = ew.Close()

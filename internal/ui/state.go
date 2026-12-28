@@ -22,8 +22,10 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/code"
 	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/feedback"
 	"github.com/scriptk1d/nothing/hexview"
@@ -39,6 +41,8 @@ import (
 
 	"github.com/scriptk1d/packvector/internal/charset"
 	"github.com/scriptk1d/packvector/internal/engine"
+	"github.com/scriptk1d/packvector/internal/i18n"
+	"github.com/scriptk1d/packvector/internal/platform"
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
@@ -49,7 +53,9 @@ const (
 	ViewAudit     = "audit"
 	ViewSettings  = "settings"
 
-	maxTextPreviewRenderBytes = 24 << 10
+	maxTextPreviewRenderBytes = 64 << 10
+	maxEditableEntryBytes     = 4 << 20
+	maxImagePreviewBytes      = 8 << 20
 	ParentNavRowKey           = "nav:parent"
 )
 
@@ -61,7 +67,9 @@ const (
 	PreviewCode     PreviewKind = "code"
 	PreviewMarkdown PreviewKind = "markdown"
 	PreviewJSON     PreviewKind = "json"
+	PreviewEdit     PreviewKind = "edit"
 	PreviewHex      PreviewKind = "hex"
+	PreviewImage    PreviewKind = "image"
 )
 
 // PackSourceItem represents one user-picked or dropped local file/directory queued for packing.
@@ -78,8 +86,15 @@ type passwordReply struct {
 }
 
 type navLocation struct {
+	viewID     string
 	layerDepth int
 	dir        string
+}
+
+type hexEditSnapshot struct {
+	data      []byte
+	cursor    int
+	selectEnd int
 }
 
 // Workbench holds all reactive signals, composable panel managers, navigation history, and native dialog hooks.
@@ -101,11 +116,26 @@ type Workbench struct {
 
 	// Coarse structural signals
 	ActiveView         *ui.Signal[string]
+	Language           *ui.Signal[string]
+	ToolbarTier        *ui.Signal[string]
 	ArchiveEpoch       *ui.Signal[uint64]
 	RulesEpoch         *ui.Signal[uint64]
 	NavEpoch           *ui.Signal[uint64]
 	WinMaximized       *ui.Signal[bool]
 	PreviewPreferFloat *ui.Signal[bool]
+
+	// Responsive toolbar width tier tracking (updated cleanly via UICtx.Post from Draw)
+	toolbarTierMu   sync.Mutex
+	lastToolbarTier string
+
+	// 3-second toast auto-dismiss timer tracking
+	ToastTTL       time.Duration
+	toastTimerMu   sync.Mutex
+	toastScheduled map[string]*time.Timer
+	toastClosed    bool
+
+	// System file manager context-menu integration status
+	IntegrationStatus *ui.Signal[platform.IntegrationReport]
 
 	// Back / Forward / Up navigation history
 	navMu      sync.Mutex
@@ -121,30 +151,69 @@ type Workbench struct {
 	SelectedRow   *ui.Signal[string]
 	SelectedRows  *ui.Signal[map[string]bool]
 	ColWidths     *ui.Signal[map[string]float32]
+	ColHidden     *ui.Signal[map[string]bool]
 	FocusedID     *ui.Signal[int]
 	CharsetChoice *ui.Signal[string]
 
 	// Zero-temp-file inline/floating preview signals
-	PreviewLoading *ui.Signal[bool]
-	PreviewKind    *ui.Signal[PreviewKind]
-	PreviewTitle   *ui.Signal[string]
-	PreviewLang    *ui.Signal[string]
-	PreviewText    *ui.Signal[string]
-	previewMu      sync.Mutex
-	previewCancel  context.CancelFunc
-	previewSeq     uint64
+	PreviewLoading        *ui.Signal[bool]
+	PreviewKind           *ui.Signal[PreviewKind]
+	PreviewTitle          *ui.Signal[string]
+	PreviewLang           *ui.Signal[string]
+	PreviewText           *ui.Signal[string]
+	PreviewImageSrc       *ui.Signal[ui.ImageSource]
+	PreviewImageInfo      *ui.Signal[string]
+	PreviewSearchQuery    *ui.Signal[string]
+	PreviewSearchMatchIdx *ui.Signal[int]
+	PreviewJSONFilter     *ui.Signal[string]
+	PreviewImageBackdrop  *ui.Signal[string]
+	PreviewShowDetails    *ui.Signal[bool]
+	PreviewEditText       *ui.Signal[string]
+	PreviewEditOrig       *ui.Signal[string]
+	PreviewEditWrap       *ui.Signal[bool]
+	PreviewHexEditMode    *ui.Signal[bool]
+	PreviewHexDirty       *ui.Signal[map[int]bool]
+	PreviewHexNibble      *ui.Signal[int]
+	previewHexOrig        []byte
+	hexUndoStack          []hexEditSnapshot
+	hexRedoStack          []hexEditSnapshot
+	activeEditorState     *code.EditorState
+	previewMu             sync.Mutex
+	previewCancel         context.CancelFunc
+	previewSeq            uint64
+	previewLastID         int
 
 	// Non-blocking archive loading / mutation progress bar signals
-	LoadingActive  *ui.Signal[bool]
-	LoadingTitle   *ui.Signal[string]
-	LoadingStage   *ui.Signal[string]
-	LoadingPercent *ui.Signal[float32]
-	LoadingDetail  *ui.Signal[string]
-	loadMu         sync.Mutex
-	loadCancel     context.CancelFunc
-	loadSeq        uint64
-	initialPending string
-	initialOnce    sync.Once
+	LoadingActive    *ui.Signal[bool]
+	LoadingTitle     *ui.Signal[string]
+	LoadingStage     *ui.Signal[string]
+	LoadingPercent   *ui.Signal[float32]
+	LoadingDetail    *ui.Signal[string]
+	loadMu           sync.Mutex
+	loadCancel       context.CancelFunc
+	loadSeq          uint64
+	initialPending   string
+	initialPackPaths []string
+	initialExtractTo string
+	initialOnce      sync.Once
+
+	// Visual live extract / compress progress bar & throughput speed HUD signals
+	TransferActive     *ui.Signal[bool]
+	TransferMinimized  *ui.Signal[bool]
+	TransferMode       *ui.Signal[string] // "extract" or "pack"
+	TransferTitle      *ui.Signal[string]
+	TransferSubtitle   *ui.Signal[string]
+	TransferPercent    *ui.Signal[float32]
+	TransferBytesDone  *ui.Signal[int64]
+	TransferBytesTotal *ui.Signal[int64]
+	TransferFilesDone  *ui.Signal[int64]
+	TransferFilesTotal *ui.Signal[int64]
+	TransferSpeedMB    *ui.Signal[float64]
+	TransferPeakMB     *ui.Signal[float64]
+	TransferETAText    *ui.Signal[string]
+	transferMu         sync.Mutex
+	transferCancel     context.CancelFunc
+	transferSeq        uint64
 
 	// Scoped YAML malware & stream integrity audit signals
 	AuditTab            *ui.Signal[string]
@@ -209,6 +278,30 @@ type Workbench struct {
 	InfoData         *ui.Signal[engine.ArchivePhysicalInfo]
 	InfoCommentInput *ui.Signal[string]
 
+	// Global recursive archive search modal (Ctrl+F) signals
+	SearchModal       *ui.Signal[bool]
+	SearchQuery       *ui.Signal[string]
+	SearchScope       *ui.Signal[string]
+	SearchRegex       *ui.Signal[bool]
+	SearchEncrypted   *ui.Signal[bool]
+	SearchNested      *ui.Signal[bool]
+	SearchSelectedKey *ui.Signal[string]
+
+	// In-memory Archive Diff modal (Ctrl+D) signals
+	DiffModal        *ui.Signal[bool]
+	DiffLoading      *ui.Signal[bool]
+	DiffError        *ui.Signal[string]
+	DiffReport       *ui.Signal[engine.ArchiveDiffReport]
+	DiffFilter       *ui.Signal[string]
+	DiffSearch       *ui.Signal[string]
+	DiffSelectedPath *ui.Signal[string]
+	DiffLineLoading  *ui.Signal[bool]
+	DiffLines        *ui.Signal[[]engine.UnifiedDiffLine]
+	DiffLineNote     *ui.Signal[string]
+	diffMu           sync.Mutex
+	diffSessionB     *engine.Session
+	diffSeq          uint64
+
 	// Zero-path-input Pack workflow signals
 	PackModal      *ui.Signal[bool]
 	PackSources    *ui.Signal[[]PackSourceItem]
@@ -227,6 +320,7 @@ type Workbench struct {
 	pwdWaitCh        chan passwordReply
 
 	// Persistent Settings panel signals
+	lastClipboardText     string
 	SettingsPath          string
 	SettingDefaultPreview *ui.Signal[string]
 	SettingShowParentRow  *ui.Signal[bool]
@@ -261,11 +355,12 @@ type Workbench struct {
 
 var archiveDialogFilters = []mygo.FileFilter{
 	{
-		Name: "Archives & Packages",
+		Name: "Archives, Split Volumes & SFX",
 		Extensions: []string{
 			"zip", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz", "bz2", "tbz2",
 			"lz4", "br", "s2", "sz", "7z", "rar", "deb", "udeb", "ipk", "rpm",
 			"cpio", "ar", "a", "jar", "whl", "apk", "ipa", "xpi", "nupkg",
+			"001", "z01", "exe", "sfx",
 		},
 	},
 	{
@@ -314,7 +409,10 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 
 		Keys: nothing.NewKeymapRegistry([]keymap.ActionSpec{
 			{ID: "command_palette", Label: "Command Palette", Description: "Search archive actions, panel layouts, and themes", DefaultBinding: "Ctrl+K"},
+			{ID: "global_search", Label: "Find in Archive", Description: "Search entries recursively across all folders", DefaultBinding: "Ctrl+F"},
+			{ID: "compare_archives", Label: "Compare With Archive", Description: "Compare active archive with another archive in memory", DefaultBinding: "Ctrl+D"},
 			{ID: "open_archive", Label: "Open Archive", Description: "Choose an archive via native file picker", DefaultBinding: "Ctrl+O"},
+			{ID: "close_archive", Label: "Close Archive", Description: "Close the currently open archive and free handles", DefaultBinding: "Ctrl+W"},
 			{ID: "new_archive", Label: "Create Archive", Description: "Pack selected files or folders", DefaultBinding: "Ctrl+N"},
 			{ID: "extract_archive", Label: "Extract To Folder", Description: "Choose destination folder and extract", DefaultBinding: "Ctrl+E"},
 			{ID: "encrypt_archive", Label: "Set Password / Convert Archive", Description: "Encrypt with AES-256 or convert archive format", DefaultBinding: "Ctrl+L"},
@@ -329,13 +427,20 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		}),
 
 		ActiveView:         ui.NewSignal(startView),
+		Language:           ui.NewSignal(defCfg.Language),
+		ToolbarTier:        ui.NewSignal("wide"),
+		lastToolbarTier:    "wide",
 		ArchiveEpoch:       ui.NewSignal[uint64](1),
 		RulesEpoch:         ui.NewSignal[uint64](1),
 		NavEpoch:           ui.NewSignal[uint64](1),
 		WinMaximized:       ui.NewSignal(false),
 		PreviewPreferFloat: ui.NewSignal(false),
 
-		navHistory: []navLocation{{layerDepth: 0, dir: ""}},
+		ToastTTL:          3 * time.Second,
+		toastScheduled:    make(map[string]*time.Timer),
+		IntegrationStatus: ui.NewSignalFunc(platform.ContextMenuStatus(), nil),
+
+		navHistory: []navLocation{{viewID: startView, layerDepth: 0, dir: ""}},
 		navIndex:   0,
 
 		CurrentDir:    ui.NewSignal(""),
@@ -346,14 +451,29 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		SelectedRow:   ui.NewSignal(""),
 		SelectedRows:  table.NewSelectedKeys(),
 		ColWidths:     table.NewColumnWidths(),
+		ColHidden:     ui.NewSignalFunc(map[string]bool{}, nil),
 		FocusedID:     ui.NewSignal(-1),
 		CharsetChoice: ui.NewSignal(charset.EncodingAuto),
 
-		PreviewLoading: ui.NewSignal(false),
-		PreviewKind:    ui.NewSignal(PreviewEmpty),
-		PreviewTitle:   ui.NewSignal("No entry selected"),
-		PreviewLang:    ui.NewSignal("text"),
-		PreviewText:    ui.NewSignal(""),
+		PreviewLoading:        ui.NewSignal(false),
+		PreviewKind:           ui.NewSignal(PreviewEmpty),
+		PreviewTitle:          ui.NewSignal("No entry selected"),
+		PreviewLang:           ui.NewSignal("text"),
+		PreviewText:           ui.NewSignal(""),
+		PreviewImageSrc:       ui.NewSignalFunc[ui.ImageSource](nil, nil),
+		PreviewImageInfo:      ui.NewSignal(""),
+		PreviewSearchQuery:    ui.NewSignal(""),
+		PreviewSearchMatchIdx: ui.NewSignal(0),
+		PreviewJSONFilter:     ui.NewSignal(""),
+		PreviewImageBackdrop:  ui.NewSignal("dark"),
+		PreviewShowDetails:    ui.NewSignal(false),
+		PreviewEditText:       ui.NewSignal(""),
+		PreviewEditOrig:       ui.NewSignal(""),
+		PreviewEditWrap:       ui.NewSignal(false),
+		PreviewHexEditMode:    ui.NewSignal(false),
+		PreviewHexDirty:       ui.NewSignalFunc(map[int]bool{}, nil),
+		PreviewHexNibble:      ui.NewSignal(0),
+		previewLastID:         -1,
 
 		LoadingActive:  ui.NewSignal(false),
 		LoadingTitle:   ui.NewSignal(""),
@@ -361,6 +481,20 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		LoadingPercent: ui.NewSignal[float32](0),
 		LoadingDetail:  ui.NewSignal(""),
 		initialPending: strings.TrimSpace(initialArchivePath),
+
+		TransferActive:     ui.NewSignal(false),
+		TransferMinimized:  ui.NewSignal(false),
+		TransferMode:       ui.NewSignal("extract"),
+		TransferTitle:      ui.NewSignal(""),
+		TransferSubtitle:   ui.NewSignal(""),
+		TransferPercent:    ui.NewSignal[float32](0),
+		TransferBytesDone:  ui.NewSignal[int64](0),
+		TransferBytesTotal: ui.NewSignal[int64](0),
+		TransferFilesDone:  ui.NewSignal[int64](0),
+		TransferFilesTotal: ui.NewSignal[int64](0),
+		TransferSpeedMB:    ui.NewSignal(0.0),
+		TransferPeakMB:     ui.NewSignal(0.0),
+		TransferETAText:    ui.NewSignal(""),
 
 		AuditTab:            ui.NewSignal("findings"),
 		AuditScope:          ui.NewSignal(""),
@@ -417,6 +551,25 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		InfoData:         ui.NewSignal(engine.ArchivePhysicalInfo{}),
 		InfoCommentInput: ui.NewSignal(""),
 
+		SearchModal:       ui.NewSignal(false),
+		SearchQuery:       ui.NewSignal(""),
+		SearchScope:       ui.NewSignal(string(engine.SearchScopeAll)),
+		SearchRegex:       ui.NewSignal(false),
+		SearchEncrypted:   ui.NewSignal(false),
+		SearchNested:      ui.NewSignal(false),
+		SearchSelectedKey: ui.NewSignal(""),
+
+		DiffModal:        ui.NewSignal(false),
+		DiffLoading:      ui.NewSignal(false),
+		DiffError:        ui.NewSignal(""),
+		DiffReport:       ui.NewSignalFunc(engine.ArchiveDiffReport{}, nil),
+		DiffFilter:       ui.NewSignal("changes"),
+		DiffSearch:       ui.NewSignal(""),
+		DiffSelectedPath: ui.NewSignal(""),
+		DiffLineLoading:  ui.NewSignal(false),
+		DiffLines:        ui.NewSignalFunc([]engine.UnifiedDiffLine(nil), nil),
+		DiffLineNote:     ui.NewSignal(""),
+
 		PackModal:      ui.NewSignal(false),
 		PackSources:    ui.NewSignalFunc([]PackSourceItem(nil), nil),
 		PackPreset:     ui.NewSignal(defCfg.DefaultFormat),
@@ -445,7 +598,7 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		SettingDeepAuditLimit: ui.NewSignal(strconv.Itoa(defCfg.DeepAuditLimit)),
 
 		DrawerOpen:   ui.NewSignal(false),
-		StatusText:   ui.NewSignal("Ready - click Open (Ctrl+O) or drop any archive onto the window"),
+		StatusText:   ui.NewSignal(i18n.T(defCfg.Language, "status.ready")),
 		ThroughputMB: ui.NewSignal(0.0),
 		RateHistory:  ui.NewSignalFunc([]float64{0, 0, 0, 0, 0, 0, 0, 0}, slices.Equal),
 	}
@@ -483,6 +636,8 @@ func (wb *Workbench) AnyModalOpen() bool {
 		wb.DeleteConfirmModal.Peek() ||
 		wb.InfoModal.Peek() ||
 		wb.RuleEditorModal.Peek() ||
+		wb.SearchModal.Peek() ||
+		wb.DiffModal.Peek() ||
 		wb.LoadingActive.Peek()
 }
 
@@ -497,25 +652,36 @@ func (wb *Workbench) activeStackDepth() int {
 }
 
 func (wb *Workbench) resetNavHistory(depth int, dir string) {
+	viewID := wb.ActiveView.Peek()
+	if viewID == "" {
+		viewID = ViewBrowser
+	}
 	wb.navMu.Lock()
-	wb.navHistory = []navLocation{{layerDepth: depth, dir: dir}}
+	wb.navHistory = []navLocation{{viewID: viewID, layerDepth: depth, dir: dir}}
 	wb.navIndex = 0
 	wb.navMu.Unlock()
 	wb.NavEpoch.Update(func(v uint64) uint64 { return v + 1 })
 }
 
 func (wb *Workbench) pushNavHistory(depth int, dir string) {
+	wb.pushViewNavHistory(wb.ActiveView.Peek(), depth, dir)
+}
+
+func (wb *Workbench) pushViewNavHistory(viewID string, depth int, dir string) {
+	if viewID == "" {
+		viewID = ViewBrowser
+	}
 	cleanDir := strings.Trim(dir, "/")
 	wb.navMu.Lock()
 	if wb.navIndex >= 0 && wb.navIndex < len(wb.navHistory) {
 		cur := wb.navHistory[wb.navIndex]
-		if cur.layerDepth == depth && cur.dir == cleanDir {
+		if cur.viewID == viewID && cur.layerDepth == depth && cur.dir == cleanDir {
 			wb.navMu.Unlock()
 			return
 		}
 		wb.navHistory = wb.navHistory[:wb.navIndex+1]
 	}
-	wb.navHistory = append(wb.navHistory, navLocation{layerDepth: depth, dir: cleanDir})
+	wb.navHistory = append(wb.navHistory, navLocation{viewID: viewID, layerDepth: depth, dir: cleanDir})
 	if len(wb.navHistory) > 128 {
 		wb.navHistory = wb.navHistory[len(wb.navHistory)-128:]
 	}
@@ -617,34 +783,47 @@ func (wb *Workbench) NavigateUp() bool {
 	return false
 }
 
-// NavigateBack steps backward in folder/layer history (invoked by Mouse Back side button, Alt+Left, or toolbar Back).
-// If history is at index 0 while inside a subfolder/nested layer, it gracefully ascends via NavigateUp.
+// NavigateBack steps backward in view/folder/layer history (invoked by Mouse Back side button, Alt+Left, Cmd+[, or toolbar Back).
+// If history is at index 0 while in a secondary view, returns to Browser; while in a subfolder/nested layer, ascends via NavigateUp.
 func (wb *Workbench) NavigateBack() bool {
 	curDepth := wb.activeStackDepth()
 	wb.navMu.Lock()
 	if wb.navIndex <= 0 {
 		wb.navMu.Unlock()
+		if wb.ActiveView.Peek() != ViewBrowser {
+			wb.applyWorkspacePresetInternal(ViewBrowser, false)
+			return true
+		}
 		return wb.NavigateUp()
 	}
 	wb.navIndex--
 	target := wb.navHistory[wb.navIndex]
 	wb.navMu.Unlock()
 
-	if target.layerDepth < curDepth {
-		wb.Session.PopToLayer(target.layerDepth)
-		wb.afterLayerChangedKeepHistory(target.dir)
-	} else {
-		wb.CurrentDir.Set(target.dir)
-		wb.SelectedRow.Set("")
-		if target.dir != "" {
-			wb.ExpandAncestorsOf(target.dir)
+	targetView := target.viewID
+	if targetView == "" {
+		targetView = ViewBrowser
+	}
+	if wb.ActiveView.Peek() != targetView {
+		wb.applyWorkspacePresetInternal(targetView, false)
+	}
+	if wb.Session.HasActive() {
+		if target.layerDepth < curDepth {
+			wb.Session.PopToLayer(target.layerDepth)
+			wb.afterLayerChangedKeepHistory(target.dir)
+		} else if targetView == ViewBrowser {
+			wb.CurrentDir.Set(target.dir)
+			wb.SelectedRow.Set("")
+			if target.dir != "" {
+				wb.ExpandAncestorsOf(target.dir)
+			}
 		}
 	}
 	wb.NavEpoch.Update(func(v uint64) uint64 { return v + 1 })
 	return true
 }
 
-// NavigateForward steps forward in folder history (invoked by Mouse Forward side button, Alt+Right, or toolbar Forward).
+// NavigateForward steps forward in view/folder history (invoked by Mouse Forward side button, Alt+Right, Cmd+], or toolbar Forward).
 func (wb *Workbench) NavigateForward() bool {
 	curDepth := wb.activeStackDepth()
 	wb.navMu.Lock()
@@ -660,14 +839,23 @@ func (wb *Workbench) NavigateForward() bool {
 	wb.navIndex++
 	wb.navMu.Unlock()
 
-	if next.layerDepth < curDepth {
-		wb.Session.PopToLayer(next.layerDepth)
-		wb.afterLayerChangedKeepHistory(next.dir)
-	} else {
-		wb.CurrentDir.Set(next.dir)
-		wb.SelectedRow.Set("")
-		if next.dir != "" {
-			wb.ExpandAncestorsOf(next.dir)
+	nextView := next.viewID
+	if nextView == "" {
+		nextView = ViewBrowser
+	}
+	if wb.ActiveView.Peek() != nextView {
+		wb.applyWorkspacePresetInternal(nextView, false)
+	}
+	if wb.Session.HasActive() {
+		if next.layerDepth < curDepth {
+			wb.Session.PopToLayer(next.layerDepth)
+			wb.afterLayerChangedKeepHistory(next.dir)
+		} else if nextView == ViewBrowser {
+			wb.CurrentDir.Set(next.dir)
+			wb.SelectedRow.Set("")
+			if next.dir != "" {
+				wb.ExpandAncestorsOf(next.dir)
+			}
 		}
 	}
 	wb.NavEpoch.Update(func(v uint64) uint64 { return v + 1 })
@@ -675,12 +863,527 @@ func (wb *Workbench) NavigateForward() bool {
 }
 
 // StartPendingInitialArchive launches asynchronous loading of any CLI-supplied archive path.
+// StartPendingInitialArchive launches any archive, pack-dialog, or extract-to target supplied on startup.
 func (wb *Workbench) StartPendingInitialArchive() {
 	wb.initialOnce.Do(func() {
+		if len(wb.initialPackPaths) > 0 {
+			paths := slices.Clone(wb.initialPackPaths)
+			wb.initialPackPaths = nil
+			wb.AddPackSourcePaths(paths)
+			wb.PackModal.Set(true)
+			return
+		}
+		if wb.initialExtractTo != "" {
+			target := wb.initialExtractTo
+			wb.initialExtractTo = ""
+			wb.openArchiveAndTriggerExtractTo(target)
+			return
+		}
 		if wb.initialPending != "" {
 			wb.openArchivePathAsync(wb.initialPending, wb.ActiveView.Peek() == ViewBrowser)
 		}
 	})
+}
+
+// QueueInitialPackPaths queues local file/folder paths to open directly in the Create Archive modal on startup.
+func (wb *Workbench) QueueInitialPackPaths(paths []string) {
+	wb.initialPackPaths = slices.Clone(paths)
+}
+
+// QueueInitialExtractTo queues an archive file to mount and immediately prompt for an extraction destination folder.
+func (wb *Workbench) QueueInitialExtractTo(archivePath string) {
+	wb.initialExtractTo = strings.TrimSpace(archivePath)
+}
+
+func (wb *Workbench) openArchiveAndTriggerExtractTo(filePath string) {
+	cleanPath := filepath.Clean(strings.TrimSpace(filePath))
+	if cleanPath == "" {
+		return
+	}
+	wb.LastDir = filepath.Dir(cleanPath)
+	baseName := filepath.Base(cleanPath)
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.opening", baseName), wb.tPeek("load.probing"))
+	run := func() {
+		err := wb.Session.OpenRootFileWithProgress(ctx, cleanPath, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
+			wb.updateLoadProgress(seq, p)
+		})
+		if !wb.finishLoadOperation(seq) {
+			return
+		}
+		wb.postUI(func() {
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					wb.ToastMgr.Push("Open Failed", err.Error(), feedback.ToneDanger)
+				}
+				return
+			}
+			wb.afterLayerChanged()
+			wb.TriggerExtractToFolder()
+		})
+	}
+	if wb.MainWin == nil {
+		run()
+		return
+	}
+	go run()
+}
+
+// ResetFileColumns restores default Archive Files column widths and visibility.
+func (wb *Workbench) ResetFileColumns() {
+	wb.ColWidths.Set(map[string]float32{})
+	wb.ColHidden.Set(map[string]bool{})
+}
+
+// SetFileColWidth updates the width of an Archive Files table column (clamped to safe bounds).
+func (wb *Workbench) SetFileColWidth(colID string, w float32) {
+	if w < 44 {
+		w = 44
+	}
+	if w > 640 {
+		w = 640
+	}
+	cur := wb.ColWidths.Peek()
+	next := make(map[string]float32, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	next[colID] = w
+	wb.ColWidths.Set(next)
+}
+
+// ClearFileColWidth resets one column back to its default/flex width.
+func (wb *Workbench) ClearFileColWidth(colID string) {
+	cur := wb.ColWidths.Peek()
+	if _, ok := cur[colID]; !ok {
+		return
+	}
+	next := make(map[string]float32, len(cur))
+	for k, v := range cur {
+		if k != colID {
+			next[k] = v
+		}
+	}
+	wb.ColWidths.Set(next)
+}
+
+// ToggleFileColVisible shows or hides an optional Archive Files table column.
+func (wb *Workbench) ToggleFileColVisible(colID string) {
+	if colID == "name" {
+		return
+	}
+	cur := wb.ColHidden.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	if next[colID] {
+		delete(next, colID)
+	} else {
+		next[colID] = true
+	}
+	wb.ColHidden.Set(next)
+}
+
+// fileColWidth returns the active reactive width for colID, falling back to defW.
+func (wb *Workbench) fileColWidth(colID string, defW float32) float32 {
+	if w, ok := wb.ColWidths.Get()[colID]; ok && w > 0 {
+		return w
+	}
+	return defW
+}
+
+// fileColWidthPeek returns the non-reactive width for colID, falling back to defW.
+func (wb *Workbench) fileColWidthPeek(colID string, defW float32) float32 {
+	if w, ok := wb.ColWidths.Peek()[colID]; ok && w > 0 {
+		return w
+	}
+	return defW
+}
+
+// Close releases background timers, comparison sessions, and mounted archive file handles cleanly.
+func (wb *Workbench) Close() {
+	wb.cancelActivePreview()
+	wb.CancelActiveLoad()
+	wb.CancelActiveTransfer()
+	wb.CancelActiveAudit()
+	wb.CloseDiffModal()
+
+	wb.toastTimerMu.Lock()
+	wb.toastClosed = true
+	for id, tm := range wb.toastScheduled {
+		if tm != nil {
+			tm.Stop()
+		}
+		delete(wb.toastScheduled, id)
+	}
+	wb.toastTimerMu.Unlock()
+
+	if wb.Session != nil {
+		_ = wb.Session.Close()
+	}
+}
+
+// bindToastAutoDismiss subscribes to ToastMgr.Items and automatically dismisses every toast after ToastTTL (default 3s).
+func (wb *Workbench) bindToastAutoDismiss() {
+	ui.Effect(func() {
+		items := wb.ToastMgr.Items.Get()
+		ttl := wb.ToastTTL
+		if ttl <= 0 {
+			return
+		}
+		active := make(map[string]struct{}, len(items))
+		wb.toastTimerMu.Lock()
+		if wb.toastClosed {
+			wb.toastTimerMu.Unlock()
+			return
+		}
+		for _, item := range items {
+			active[item.ID] = struct{}{}
+			if _, exists := wb.toastScheduled[item.ID]; exists {
+				continue
+			}
+			toastID := item.ID
+			wb.toastScheduled[toastID] = time.AfterFunc(ttl, func() {
+				wb.toastTimerMu.Lock()
+				closed := wb.toastClosed
+				delete(wb.toastScheduled, toastID)
+				wb.toastTimerMu.Unlock()
+				if closed {
+					return
+				}
+				wb.postUI(func() {
+					wb.ToastMgr.Dismiss(toastID)
+				})
+			})
+		}
+		for id, tm := range wb.toastScheduled {
+			if _, stillActive := active[id]; !stillActive {
+				if tm != nil {
+					tm.Stop()
+				}
+				delete(wb.toastScheduled, id)
+			}
+		}
+		wb.toastTimerMu.Unlock()
+	})
+}
+
+// BeginTransfer starts a cancellable extract or compress progress HUD session.
+func (wb *Workbench) BeginTransfer(mode, title, subtitle string, bytesTotal, filesTotal int64) (context.Context, uint64) {
+	ctx, cancel := context.WithCancel(context.Background())
+	wb.transferMu.Lock()
+	if wb.transferCancel != nil {
+		wb.transferCancel()
+	}
+	wb.transferSeq++
+	seq := wb.transferSeq
+	wb.transferCancel = cancel
+	wb.transferMu.Unlock()
+
+	wb.postUI(func() {
+		wb.transferMu.Lock()
+		cur := wb.transferSeq == seq
+		wb.transferMu.Unlock()
+		if !cur {
+			return
+		}
+		wb.TransferMode.Set(mode)
+		wb.TransferTitle.Set(title)
+		wb.TransferSubtitle.Set(subtitle)
+		wb.TransferPercent.Set(0)
+		wb.TransferBytesDone.Set(0)
+		wb.TransferBytesTotal.Set(max(bytesTotal, 0))
+		wb.TransferFilesDone.Set(0)
+		wb.TransferFilesTotal.Set(max(filesTotal, 0))
+		wb.TransferSpeedMB.Set(0)
+		wb.TransferPeakMB.Set(0)
+		wb.TransferETAText.Set(wb.tPeek("transfer.calculating"))
+		wb.TransferMinimized.Set(false)
+		wb.RateHistory.Set([]float64{0, 0, 0, 0, 0, 0, 0, 0})
+		wb.TransferActive.Set(true)
+	})
+	return ctx, seq
+}
+
+// UpdateTransferProgress pushes live byte/file progress, speed (MB/s), peak speed, ETA, and sparkline samples.
+func (wb *Workbench) UpdateTransferProgress(seq uint64, snap engine.TelemetrySnapshot) {
+	wb.postUI(func() {
+		wb.transferMu.Lock()
+		cur := wb.transferSeq == seq
+		wb.transferMu.Unlock()
+		if !cur || !wb.TransferActive.Peek() {
+			return
+		}
+		pct := float32(snap.ProgressRatio * 100.0)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		wb.TransferPercent.Set(pct)
+		wb.TransferBytesDone.Set(snap.BytesDone)
+		if snap.BytesTotal > 0 {
+			wb.TransferBytesTotal.Set(snap.BytesTotal)
+		}
+		wb.TransferFilesDone.Set(snap.FilesDone)
+		if snap.FilesTotal > 0 {
+			wb.TransferFilesTotal.Set(snap.FilesTotal)
+		}
+		wb.TransferSpeedMB.Set(snap.MBPerSec)
+		if snap.MBPerSec > wb.TransferPeakMB.Peek() {
+			wb.TransferPeakMB.Set(snap.MBPerSec)
+		}
+		wb.TransferETAText.Set(formatTransferETA(snap.ETASeconds, wb.tPeek("transfer.calculating")))
+		wb.ThroughputMB.Set(snap.MBPerSec)
+		wb.RateHistory.Update(func(prev []float64) []float64 {
+			next := slices.Clone(prev)
+			if len(next) >= 24 {
+				next = next[1:]
+			}
+			return append(next, max(snap.MBPerSec, 0.1))
+		})
+	})
+}
+
+// FinishTransfer closes the live transfer progress HUD if seq is still the active transfer.
+func (wb *Workbench) FinishTransfer(seq uint64) {
+	wb.transferMu.Lock()
+	cur := wb.transferSeq == seq
+	if cur && wb.transferCancel != nil {
+		wb.transferCancel()
+		wb.transferCancel = nil
+	}
+	wb.transferMu.Unlock()
+	if !cur {
+		return
+	}
+	wb.postUI(func() {
+		wb.transferMu.Lock()
+		stillCur := wb.transferSeq == seq
+		wb.transferMu.Unlock()
+		if !stillCur {
+			return
+		}
+		wb.TransferActive.Set(false)
+		wb.TransferMinimized.Set(false)
+		wb.TransferPercent.Set(100)
+	})
+}
+
+// CancelActiveTransfer cancels the active extract or compress operation and hides the transfer progress HUD.
+func (wb *Workbench) CancelActiveTransfer() {
+	wb.transferMu.Lock()
+	cancel := wb.transferCancel
+	wb.transferCancel = nil
+	wb.transferSeq++
+	wb.transferMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if wb.TransferActive != nil {
+		wb.TransferActive.Set(false)
+		wb.TransferMinimized.Set(false)
+	}
+}
+
+func formatTransferETA(sec int64, fallback string) string {
+	if sec <= 0 {
+		return fallback
+	}
+	if sec < 60 {
+		return fmt.Sprintf("00:%02d", sec)
+	}
+	mins := sec / 60
+	rem := sec % 60
+	if mins < 60 {
+		return fmt.Sprintf("%02d:%02d", mins, rem)
+	}
+	hrs := mins / 60
+	mins = mins % 60
+	return fmt.Sprintf("%d:%02d:%02d", hrs, mins, rem)
+}
+
+// updateToolbarWidth adjusts the responsive toolbar width tier without writing signals during Draw.
+func (wb *Workbench) updateToolbarWidth(width float32) {
+	if width <= 0 {
+		return
+	}
+	next := "wide"
+	if width < 760 {
+		next = "compact"
+	} else if width < 960 {
+		next = "medium"
+	}
+	wb.toolbarTierMu.Lock()
+	if wb.lastToolbarTier == next {
+		wb.toolbarTierMu.Unlock()
+		return
+	}
+	wb.lastToolbarTier = next
+	wb.toolbarTierMu.Unlock()
+
+	if wb.UICtx != nil {
+		wb.UICtx.Post(func() {
+			wb.ToolbarTier.Set(next)
+		})
+	}
+}
+
+// t translates key reactively using the current Language signal (subscribes UI components to live language switches).
+func (wb *Workbench) t(key string, args ...any) string {
+	return i18n.T(wb.Language.Get(), key, args...)
+}
+
+// tPeek translates key non-reactively for event handlers and toast notifications.
+func (wb *Workbench) tPeek(key string, args ...any) string {
+	return i18n.T(wb.Language.Peek(), key, args...)
+}
+
+// SetLanguage updates the active UI language immediately, persists settings, and shows a 3s confirmation toast.
+func (wb *Workbench) SetLanguage(pref string) {
+	norm := i18n.Normalize(pref)
+	wb.Language.Set(norm)
+	wb.ApplyAndSaveSettings()
+
+	// Immediately refresh reactive text signals (status bar, empty preview title, floating window headers)
+	// so switching language never leaves stale strings in the previous language.
+	if wb.Session != nil && wb.Session.HasActive() {
+		if meta, caps, _, ok := wb.Session.ActiveLayerMeta(); ok {
+			wb.StatusText.Set(wb.tPeek("status.mounted", meta.Name, caps.FormatID, meta.TotalEntries, meta.TotalDirs))
+		}
+	} else {
+		wb.StatusText.Set(wb.tPeek("status.ready"))
+	}
+	if wb.PreviewKind.Peek() == PreviewEmpty {
+		wb.PreviewTitle.Set(wb.tPeek("preview.no_selection"))
+	}
+	if wb.FloatMgr != nil {
+		for _, sw := range wb.FloatMgr.Windows.Peek() {
+			if sw != nil && sw.ID != PanePreview {
+				sw.Title.Set(wb.localizedPaneTitle(sw.ID))
+			}
+		}
+	}
+
+	label := i18n.T(norm, "_meta.native_name")
+	if norm == i18n.LangAuto {
+		label = i18n.T(norm, "menu.lang.auto") + " (" + label + ")"
+	}
+	wb.ToastMgr.Push(
+		wb.tPeek("toast.lang_changed.title"),
+		wb.tPeek("toast.lang_changed.msg", label),
+		feedback.ToneSuccess,
+	)
+}
+
+// CloseActiveArchive closes the currently mounted archive, frees all OS file descriptors, resets preview/selection,
+// and returns the workbench to the clean Welcome Drop Canvas.
+func (wb *Workbench) CloseActiveArchive() {
+	meta, _, _, ok := wb.Session.ActiveLayerMeta()
+	if !ok {
+		return
+	}
+	closedName := meta.Name
+
+	wb.cancelActivePreview()
+	wb.CancelActiveLoad()
+	wb.CancelActiveAudit()
+	wb.CloseDiffModal()
+	_ = wb.Session.Close()
+
+	wb.SearchModal.Set(false)
+	wb.EncryptModal.Set(false)
+	wb.NamePromptModal.Set(false)
+	wb.DeleteConfirmModal.Set(false)
+	wb.InfoModal.Set(false)
+	wb.RuleEditorModal.Set(false)
+
+	wb.CurrentDir.Set("")
+	wb.ExpandedDirs.Set(map[string]bool{"": true})
+	wb.FilterQuery.Set("")
+	wb.SelectedRow.Set("")
+	wb.SelectedRows.Set(map[string]bool{})
+	wb.FocusedID.Set(-1)
+	wb.previewLastID = -1
+
+	wb.PreviewLoading.Set(false)
+	wb.PreviewKind.Set(PreviewEmpty)
+	wb.PreviewTitle.Set(wb.tPeek("preview.no_selection"))
+	wb.PreviewLang.Set("text")
+	wb.PreviewText.Set("")
+	wb.PreviewImageSrc.Set(nil)
+	wb.PreviewImageInfo.Set("")
+	wb.PreviewSearchQuery.Set("")
+	wb.PreviewJSONFilter.Set("")
+	wb.PreviewShowDetails.Set(false)
+	wb.PreviewEditText.Set("")
+	wb.PreviewEditOrig.Set("")
+	wb.PreviewHexEditMode.Set(false)
+	wb.PreviewHexDirty.Set(map[int]bool{})
+	wb.PreviewHexNibble.Set(0)
+	wb.previewHexOrig = nil
+	wb.clearHexHistory()
+	if wb.HexState != nil {
+		wb.HexState.SetData(nil)
+	}
+
+	wb.HashRows.Set(nil)
+	wb.AuditScope.Set("")
+
+	wb.navMu.Lock()
+	wb.navHistory = []navLocation{{layerDepth: 0, dir: ""}}
+	wb.navIndex = 0
+	wb.navMu.Unlock()
+
+	wb.CollapsePanel(PanePreview)
+	wb.ApplyWorkspacePreset(ViewBrowser)
+	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+	wb.NavEpoch.Update(func(v uint64) uint64 { return v + 1 })
+
+	wb.StatusText.Set(wb.tPeek("status.closed"))
+	wb.ToastMgr.Push(
+		wb.tPeek("toast.archive_closed.title"),
+		wb.tPeek("toast.archive_closed.msg", closedName),
+		feedback.ToneSuccess,
+	)
+}
+
+// RefreshIntegrationStatus queries the current OS's file manager context menu registration state.
+func (wb *Workbench) RefreshIntegrationStatus() {
+	wb.IntegrationStatus.Set(platform.ContextMenuStatus())
+}
+
+// InstallSystemIntegration registers PackVector right-click menus across the current OS's file managers.
+func (wb *Workbench) InstallSystemIntegration() {
+	rep, err := platform.InstallContextMenus("")
+	if err != nil {
+		wb.ToastMgr.Push(wb.tPeek("toast.integrate_fail.title"), err.Error(), feedback.ToneDanger)
+		return
+	}
+	wb.IntegrationStatus.Set(rep)
+	wb.ToastMgr.Push(
+		wb.tPeek("toast.integrate_ok.title"),
+		fmt.Sprintf("%d/%d targets registered (%s)", rep.InstalledCount(), len(rep.Targets), rep.Platform),
+		feedback.ToneSuccess,
+	)
+}
+
+// UninstallSystemIntegration removes all PackVector file-manager context menu registrations cleanly.
+func (wb *Workbench) UninstallSystemIntegration() {
+	rep, err := platform.UninstallContextMenus()
+	if err != nil {
+		wb.ToastMgr.Push(wb.tPeek("toast.integrate_fail.title"), err.Error(), feedback.ToneDanger)
+		return
+	}
+	wb.IntegrationStatus.Set(rep)
+	wb.ToastMgr.Push(
+		wb.tPeek("toast.unintegrate_ok.title"),
+		fmt.Sprintf("%d/%d remaining (%s)", rep.InstalledCount(), len(rep.Targets), rep.Platform),
+		feedback.ToneSuccess,
+	)
 }
 
 func (wb *Workbench) beginLoadOperation(title, initialStage string) (context.Context, uint64) {
@@ -917,6 +1620,7 @@ func (wb *Workbench) CopyTextToClipboard(label, value string) {
 	if strings.TrimSpace(value) == "" {
 		return
 	}
+	wb.lastClipboardText = value
 	if wb.UICtx != nil {
 		wb.UICtx.WriteClipboard(value)
 	} else {
@@ -926,7 +1630,17 @@ func (wb *Workbench) CopyTextToClipboard(label, value string) {
 	if len(preview) > 48 {
 		preview = preview[:48] + "..."
 	}
-	wb.ToastMgr.Push("Copied "+label, preview, feedback.ToneSuccess)
+	wb.ToastMgr.Push(wb.tPeek("toast.copied", label), preview, feedback.ToneSuccess)
+}
+
+// ReadClipboardText reads text from the OS clipboard (or internal fallback in headless tests).
+func (wb *Workbench) ReadClipboardText() string {
+	if wb.MainWin != nil {
+		if txt := mygo.Clipboard.ReadText(); txt != "" {
+			return txt
+		}
+	}
+	return wb.lastClipboardText
 }
 
 // CopyEntrySHA256Async computes an archive entry's SHA-256 on a worker goroutine and copies it to the clipboard.
@@ -963,7 +1677,7 @@ func (wb *Workbench) CopyEntrySHA256Async(id vfs.EntryID, entryPath string) {
 		run()
 		return
 	}
-	wb.StatusText.Set("Computing SHA-256 for " + entryPath + " ...")
+	wb.StatusText.Set(wb.tPeek("status.computing_sha", entryPath))
 	go run()
 }
 
@@ -1009,7 +1723,7 @@ func (wb *Workbench) openArchivePathAsync(filePath string, returnToBrowser bool)
 	}
 	wb.LastDir = filepath.Dir(cleanPath)
 	baseName := filepath.Base(cleanPath)
-	ctx, seq := wb.beginLoadOperation("Loading "+baseName, "Probing archive container...")
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.opening", baseName), wb.tPeek("load.probing"))
 
 	run := func() {
 		err := wb.Session.OpenRootFileWithProgress(ctx, cleanPath, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
@@ -1052,7 +1766,7 @@ func (wb *Workbench) TriggerAddFilesToArchive(targetArchiveDir string) {
 	}
 	writable, _, reason := wb.Session.CanMutateInPlace()
 	if !writable {
-		wb.ToastMgr.Push("Read-Only Container", reason, feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.readonly.title"), reason, feedback.ToneWarning)
 		wb.OpenEncryptConvertModal(false)
 		return
 	}
@@ -1076,7 +1790,7 @@ func (wb *Workbench) TriggerAddFolderToArchive(targetArchiveDir string) {
 	}
 	writable, _, reason := wb.Session.CanMutateInPlace()
 	if !writable {
-		wb.ToastMgr.Push("Read-Only Container", reason, feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.readonly.title"), reason, feedback.ToneWarning)
 		wb.OpenEncryptConvertModal(false)
 		return
 	}
@@ -1110,7 +1824,7 @@ func (wb *Workbench) AddQueuedPackSourcesToActiveArchive() {
 
 func (wb *Workbench) runAddPathsToActiveAsync(targetArchiveDir string, diskPaths []string) {
 	prevDir := wb.CurrentDir.Peek()
-	ctx, seq := wb.beginLoadOperation("Adding Files to Archive", "Preparing atomic archive rewrite...")
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.adding_files"), wb.tPeek("load.preparing_rewrite"))
 
 	run := func() {
 		added, err := wb.Session.AddPathsToActive(ctx, targetArchiveDir, diskPaths, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
@@ -1127,7 +1841,7 @@ func (wb *Workbench) runAddPathsToActiveAsync(targetArchiveDir string, diskPaths
 				return
 			}
 			wb.afterLayerChangedKeepHistory(prevDir)
-			wb.ToastMgr.Push("Archive Updated", fmt.Sprintf("Added %d item(s) into archive", added), feedback.ToneSuccess)
+			wb.ToastMgr.Push(wb.tPeek("toast.archive_updated.title"), wb.tPeek("toast.added_items.msg", added), feedback.ToneSuccess)
 		})
 	}
 	if wb.MainWin == nil {
@@ -1184,7 +1898,7 @@ func (wb *Workbench) SubmitNamePromptModal() {
 		if target != "" {
 			fullFolder = target + "/" + newName
 		}
-		ctx, seq := wb.beginLoadOperation("Creating Folder "+newName, "Updating archive directory table...")
+		ctx, seq := wb.beginLoadOperation(wb.tPeek("load.creating_folder", newName), wb.tPeek("load.updating_dir"))
 		run := func() {
 			err := wb.Session.CreateFolderInActive(ctx, fullFolder, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
 				wb.updateLoadProgress(seq, p)
@@ -1198,7 +1912,7 @@ func (wb *Workbench) SubmitNamePromptModal() {
 					return
 				}
 				wb.afterLayerChangedKeepHistory(prevDir)
-				wb.ToastMgr.Push("Folder Created", "Created "+fullFolder+"/", feedback.ToneSuccess)
+				wb.ToastMgr.Push(wb.tPeek("toast.folder_created.title"), wb.tPeek("toast.folder_created.msg", fullFolder), feedback.ToneSuccess)
 			})
 		}
 		if wb.MainWin == nil {
@@ -1209,7 +1923,7 @@ func (wb *Workbench) SubmitNamePromptModal() {
 		return
 	}
 
-	ctx, seq := wb.beginLoadOperation("Renaming "+path.Base(target), "Rewriting archive headers atomically...")
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.renaming", path.Base(target)), wb.tPeek("load.rewriting_headers"))
 	run := func() {
 		count, err := wb.Session.RenamePathInActive(ctx, target, newName, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
 			wb.updateLoadProgress(seq, p)
@@ -1223,7 +1937,7 @@ func (wb *Workbench) SubmitNamePromptModal() {
 				return
 			}
 			wb.afterLayerChangedKeepHistory(prevDir)
-			wb.ToastMgr.Push("Renamed in Archive", fmt.Sprintf("Updated %d entry path(s) -> %s", count, newName), feedback.ToneSuccess)
+			wb.ToastMgr.Push(wb.tPeek("toast.renamed.title"), wb.tPeek("toast.renamed.msg", count, newName), feedback.ToneSuccess)
 		})
 	}
 	if wb.MainWin == nil {
@@ -1266,7 +1980,7 @@ func (wb *Workbench) ConfirmDeletePaths() {
 		return
 	}
 	prevDir := wb.CurrentDir.Peek()
-	ctx, seq := wb.beginLoadOperation("Deleting Entries", "Atomically repacking remaining entries...")
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.deleting"), wb.tPeek("load.repacking"))
 
 	run := func() {
 		removed, err := wb.Session.DeletePathsFromActive(ctx, targets, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
@@ -1281,7 +1995,7 @@ func (wb *Workbench) ConfirmDeletePaths() {
 				return
 			}
 			wb.afterLayerChangedKeepHistory(prevDir)
-			wb.ToastMgr.Push("Deleted from Archive", fmt.Sprintf("Removed %d entry item(s)", removed), feedback.ToneSuccess)
+			wb.ToastMgr.Push(wb.tPeek("toast.deleted.title"), wb.tPeek("toast.deleted.msg", removed), feedback.ToneSuccess)
 		})
 	}
 	if wb.MainWin == nil {
@@ -1324,7 +2038,7 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	enablePwd := strings.HasPrefix(fmtKey, "zip") && wb.EncryptEnablePwd.Peek()
 	pwd := wb.EncryptPassword.Peek()
 	if enablePwd && len(pwd) < 4 {
-		wb.ToastMgr.Push("Password Too Short", "AES-256 password must be at least 4 characters", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("toast.pwd_short.msg"), feedback.ToneWarning)
 		return
 	}
 	inPlace := wb.EncryptInPlace.Peek()
@@ -1371,7 +2085,7 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 
 	if inPlace {
 		prevDir := wb.CurrentDir.Peek()
-		ctx, seq := wb.beginLoadOperation("Encrypting Archive (AES-256)", "Re-compressing & encrypting entries...")
+		ctx, seq := wb.beginLoadOperation(wb.tPeek("load.encrypting"), wb.tPeek("load.recompressing"))
 		run := func() {
 			_, err := wb.Session.ConvertOrEncryptActive(ctx, engine.ConvertArchiveJob{
 				InPlace:   true,
@@ -1429,7 +2143,7 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 			return
 		}
 		wb.LastDir = filepath.Dir(chosenOut)
-		ctx, seq := wb.beginLoadOperation("Converting -> "+filepath.Base(chosenOut), "Streaming & compressing archive...")
+		ctx, seq := wb.beginLoadOperation(wb.tPeek("load.converting", filepath.Base(chosenOut)), wb.tPeek("load.streaming_compress"))
 		res, cErr := wb.Session.ConvertOrEncryptActive(ctx, engine.ConvertArchiveJob{
 			OutputPath: chosenOut,
 			InPlace:    false,
@@ -1458,10 +2172,10 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 // TriggerTestIntegrity verifies CRC-32 and stream decompression integrity across all or selected entries.
 func (wb *Workbench) TriggerTestIntegrity(targets []vfs.EntryID) {
 	if !wb.Session.HasActive() {
-		wb.ToastMgr.Push("No Archive Mounted", "Open an archive first", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.no_archive.title"), wb.tPeek("toast.no_archive.msg"), feedback.ToneWarning)
 		return
 	}
-	ctx, seq := wb.beginLoadOperation("Testing Archive Integrity", "Verifying multi-core stream decompression & CRC-32...")
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.testing"), wb.tPeek("load.verifying_crc"))
 	run := func() {
 		res, err := wb.Session.TestActiveIntegrity(ctx, targets, func(done, total int, bytesVerified int64) {
 			pct := float32(done) / float32(max(total, 1)) * 96.0
@@ -1488,13 +2202,13 @@ func (wb *Workbench) TriggerTestIntegrity(targets []vfs.EntryID) {
 					fmt.Sprintf("%d corrupted file(s): %s", len(res.FailedEntries), res.FailedEntries[0]),
 					feedback.ToneDanger,
 				)
-				wb.StatusText.Set(fmt.Sprintf("Integrity test FAILED: %d error(s) across %d files", len(res.FailedEntries), res.TestedFiles))
+				wb.StatusText.Set(wb.tPeek("status.integrity_fail", len(res.FailedEntries), res.TestedFiles))
 				return
 			}
 			msg := fmt.Sprintf("All %d files (%s, %d CRC-32s) verified OK in %s",
 				res.TestedFiles, explorer.FormatSize(res.VerifiedBytes), res.CRCChecked, res.Elapsed.Round(time.Millisecond))
-			wb.ToastMgr.Push("Archive Integrity OK", msg, feedback.ToneSuccess)
-			wb.StatusText.Set("Integrity OK — " + msg)
+			wb.ToastMgr.Push(wb.tPeek("toast.integrity_ok.title"), msg, feedback.ToneSuccess)
+			wb.StatusText.Set(wb.tPeek("status.integrity_ok", msg))
 		})
 	}
 	if wb.MainWin == nil {
@@ -1507,7 +2221,7 @@ func (wb *Workbench) TriggerTestIntegrity(targets []vfs.EntryID) {
 // OpenArchiveInfoModal computes physical archive properties + SHA-256 off-thread and opens the properties/comment modal.
 func (wb *Workbench) OpenArchiveInfoModal() {
 	if !wb.Session.HasActive() {
-		wb.ToastMgr.Push("No Archive Mounted", "Open an archive first", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.no_archive.title"), wb.tPeek("toast.no_archive.msg"), feedback.ToneWarning)
 		return
 	}
 	run := func() {
@@ -1533,7 +2247,7 @@ func (wb *Workbench) SaveArchiveComment() {
 	comment := wb.InfoCommentInput.Peek()
 	wb.InfoModal.Set(false)
 	prevDir := wb.CurrentDir.Peek()
-	ctx, seq := wb.beginLoadOperation("Saving Archive Comment", "Rewriting ZIP central directory comment...")
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.saving_comment"), wb.tPeek("load.rewriting_comment"))
 
 	run := func() {
 		err := wb.Session.SetActiveComment(ctx, comment, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
@@ -2064,8 +2778,10 @@ func (wb *Workbench) afterLayerChangedKeepHistory(restoreDir string) {
 	wb.cancelActivePreview()
 	wb.PreviewLoading.Set(false)
 	wb.PreviewKind.Set(PreviewEmpty)
-	wb.PreviewTitle.Set("No entry selected")
+	wb.PreviewTitle.Set(wb.tPeek("preview.no_selection"))
 	wb.PreviewText.Set("")
+	wb.PreviewImageSrc.Set(nil)
+	wb.PreviewImageInfo.Set("")
 
 	meta, caps, _, ok := wb.Session.ActiveLayerMeta()
 	if !ok {
@@ -2074,8 +2790,7 @@ func (wb *Workbench) afterLayerChangedKeepHistory(restoreDir string) {
 	wb.CharsetChoice.Set(meta.Charset)
 	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
 	wb.NavEpoch.Update(func(v uint64) uint64 { return v + 1 })
-	wb.StatusText.Set(fmt.Sprintf("Mounted %s (%s, %d entries across %d dirs, security=%s)",
-		meta.Name, caps.FormatID, meta.TotalEntries, meta.TotalDirs, meta.Audit.Level))
+	wb.StatusText.Set(wb.tPeek("status.mounted", meta.Name, caps.FormatID, meta.TotalEntries, meta.TotalDirs))
 }
 
 // SelectEntryByPath focuses a named entry in the active layer and loads preview if Preview is open.
@@ -2111,36 +2826,563 @@ func (wb *Workbench) loadFocusedPreviewIfNeeded() {
 	}
 }
 
+type previewLoadMode uint8
+
+const (
+	previewModeAuto previewLoadMode = iota
+	previewModeForceHex
+	previewModeForceASCII
+	previewModeForceSource
+	previewModeEditText
+	previewModeEditHex
+)
+
 // OpenPreviewForEntry opens the Preview Inspector (floating or docked per preference)
 // and streams entry id once without triggering a duplicate background load.
 func (wb *Workbench) OpenPreviewForEntry(id vfs.EntryID, forceHex bool) {
 	wb.FocusedID.Set(int(id))
 	wb.ensurePreviewVisibleWithoutLoad()
-	wb.loadPreview(id, forceHex, wb.MainWin != nil)
+	mode := previewModeAuto
+	if forceHex {
+		mode = previewModeForceHex
+	}
+	wb.loadPreview(id, mode, wb.MainWin != nil)
 }
 
 // LoadPreviewSync loads up to 64 KiB of entry id synchronously (useful for deterministic screenshot tests).
 func (wb *Workbench) LoadPreviewSync(id vfs.EntryID) {
-	wb.loadPreview(id, false, false)
+	wb.loadPreview(id, previewModeAuto, false)
 }
 
 // LoadPreviewAsync streams up to 64 KiB of entry id on a background goroutine with cancellation and loading feedback.
 func (wb *Workbench) LoadPreviewAsync(id vfs.EntryID) {
-	wb.loadPreview(id, false, wb.MainWin != nil)
+	wb.loadPreview(id, previewModeAuto, wb.MainWin != nil)
 }
 
 // LoadPreviewHexAsync streams up to 64 KiB of entry id in raw 16-byte HexView mode off the UI thread.
 func (wb *Workbench) LoadPreviewHexAsync(id vfs.EntryID) {
-	wb.loadPreview(id, true, wb.MainWin != nil)
+	wb.PreviewHexEditMode.Set(false)
+	wb.PreviewHexDirty.Set(map[int]bool{})
+	wb.PreviewHexNibble.Set(0)
+	wb.clearHexHistory()
+	wb.loadPreview(id, previewModeForceHex, wb.MainWin != nil)
+}
+
+// LoadPreviewSourceAsync streams up to 64 KiB of entry id as raw syntax-highlighted source text
+// (e.g. raw Markdown or raw JSON text instead of rendered views).
+func (wb *Workbench) LoadPreviewSourceAsync(id vfs.EntryID) {
+	wb.loadPreview(id, previewModeForceSource, wb.MainWin != nil)
+}
+
+// LoadPreviewEditAsync loads the full entry (up to 4 MiB) into the multi-line text editor.
+func (wb *Workbench) LoadPreviewEditAsync(id vfs.EntryID) {
+	if e, ok := wb.Session.EntryAt(id); ok && e.UncompressedSize > maxEditableEntryBytes {
+		wb.ToastMgr.Push("File Too Large for Inline Edit",
+			fmt.Sprintf("%s exceeds %s inline editor limit", path.Base(e.Path), explorer.FormatSize(maxEditableEntryBytes)),
+			feedback.ToneWarning)
+		return
+	}
+	wb.loadPreview(id, previewModeEditText, wb.MainWin != nil)
+}
+
+// ToggleHexEditMode enables or disables live in-place hex byte patching for the currently focused entry.
+func (wb *Workbench) ToggleHexEditMode() {
+	fid := wb.FocusedID.Peek()
+	if fid < 0 {
+		return
+	}
+	if wb.PreviewHexEditMode.Peek() {
+		wb.PreviewHexEditMode.Set(false)
+		wb.PreviewHexNibble.Set(0)
+		return
+	}
+	if e, ok := wb.Session.EntryAt(vfs.EntryID(fid)); ok && e.UncompressedSize > maxEditableEntryBytes {
+		wb.ToastMgr.Push("File Too Large for Hex Edit",
+			fmt.Sprintf("%s exceeds %s inline hex edit limit", path.Base(e.Path), explorer.FormatSize(maxEditableEntryBytes)),
+			feedback.ToneWarning)
+		return
+	}
+	wb.loadPreview(vfs.EntryID(fid), previewModeEditHex, wb.MainWin != nil)
+}
+
+func (wb *Workbench) clearHexHistory() {
+	wb.hexUndoStack = nil
+	wb.hexRedoStack = nil
+}
+
+func (wb *Workbench) pushHexUndoSnapshot() {
+	if wb.HexState == nil {
+		return
+	}
+	raw := wb.HexState.Data.Peek()
+	if len(raw) == 0 {
+		return
+	}
+	snap := hexEditSnapshot{
+		data:      append([]byte(nil), raw...),
+		cursor:    wb.HexState.CursorOffset.Peek(),
+		selectEnd: wb.HexState.SelectEnd.Peek(),
+	}
+	wb.hexUndoStack = append(wb.hexUndoStack, snap)
+	if len(wb.hexUndoStack) > 100 {
+		wb.hexUndoStack = wb.hexUndoStack[len(wb.hexUndoStack)-100:]
+	}
+	wb.hexRedoStack = nil
+}
+
+func (wb *Workbench) recomputeHexDirty(cur []byte) {
+	dirty := make(map[int]bool)
+	for i := range cur {
+		if i >= len(wb.previewHexOrig) || cur[i] != wb.previewHexOrig[i] {
+			dirty[i] = true
+		}
+	}
+	wb.PreviewHexDirty.Set(dirty)
+}
+
+// CanUndoHex reports whether at least one Hex byte edit can be undone.
+func (wb *Workbench) CanUndoHex() bool { return len(wb.hexUndoStack) > 0 }
+
+// CanRedoHex reports whether at least one undone Hex byte edit can be redone.
+func (wb *Workbench) CanRedoHex() bool { return len(wb.hexRedoStack) > 0 }
+
+// UndoHexEdit reverts the most recent Hex byte edit / paste operation.
+func (wb *Workbench) UndoHexEdit() bool {
+	if wb.HexState == nil || len(wb.hexUndoStack) == 0 {
+		return false
+	}
+	cur := wb.HexState.Data.Peek()
+	wb.hexRedoStack = append(wb.hexRedoStack, hexEditSnapshot{
+		data:      append([]byte(nil), cur...),
+		cursor:    wb.HexState.CursorOffset.Peek(),
+		selectEnd: wb.HexState.SelectEnd.Peek(),
+	})
+	last := wb.hexUndoStack[len(wb.hexUndoStack)-1]
+	wb.hexUndoStack = wb.hexUndoStack[:len(wb.hexUndoStack)-1]
+	wb.HexState.Data.Set(append([]byte(nil), last.data...))
+	wb.HexState.CursorOffset.Set(last.cursor)
+	wb.HexState.SelectEnd.Set(last.selectEnd)
+	wb.PreviewHexNibble.Set(0)
+	wb.recomputeHexDirty(last.data)
+	return true
+}
+
+// RedoHexEdit reapplies the most recently undone Hex byte edit / paste operation.
+func (wb *Workbench) RedoHexEdit() bool {
+	if wb.HexState == nil || len(wb.hexRedoStack) == 0 {
+		return false
+	}
+	cur := wb.HexState.Data.Peek()
+	wb.hexUndoStack = append(wb.hexUndoStack, hexEditSnapshot{
+		data:      append([]byte(nil), cur...),
+		cursor:    wb.HexState.CursorOffset.Peek(),
+		selectEnd: wb.HexState.SelectEnd.Peek(),
+	})
+	next := wb.hexRedoStack[len(wb.hexRedoStack)-1]
+	wb.hexRedoStack = wb.hexRedoStack[:len(wb.hexRedoStack)-1]
+	wb.HexState.Data.Set(append([]byte(nil), next.data...))
+	wb.HexState.CursorOffset.Set(next.cursor)
+	wb.HexState.SelectEnd.Set(next.selectEnd)
+	wb.PreviewHexNibble.Set(0)
+	wb.recomputeHexDirty(next.data)
+	return true
+}
+
+// HandleGlobalSave dispatches Ctrl+S / Cmd+S to the active modal or preview editor.
+func (wb *Workbench) HandleGlobalSave() bool {
+	if wb.RuleEditorModal.Peek() {
+		wb.SaveRuleEditorModal()
+		return true
+	}
+	if wb.InfoModal.Peek() {
+		info := wb.InfoData.Peek()
+		if info.WritableInPlace && info.FormatID == "ZIP" {
+			wb.SaveArchiveComment()
+			return true
+		}
+		return false
+	}
+	if wb.IsPaneVisible(PanePreview) {
+		switch wb.PreviewKind.Peek() {
+		case PreviewEdit:
+			if wb.PreviewEditText.Peek() != wb.PreviewEditOrig.Peek() {
+				wb.SavePreviewEditToArchive()
+				return true
+			}
+		case PreviewHex:
+			if wb.PreviewHexEditMode.Peek() && len(wb.PreviewHexDirty.Peek()) > 0 {
+				wb.SavePreviewEditToArchive()
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HandleGlobalUndo dispatches Ctrl+Z / Cmd+Z to Hex Editor or active Code Editor.
+func (wb *Workbench) HandleGlobalUndo() bool {
+	if wb.IsPaneVisible(PanePreview) {
+		switch wb.PreviewKind.Peek() {
+		case PreviewHex:
+			return wb.UndoHexEdit()
+		case PreviewEdit:
+			if st := wb.activeEditorState; st != nil && st.Core != nil {
+				if st.Core.Run(editor.Undo) {
+					return true
+				}
+				if st.Core.Buffer != nil {
+					return st.Core.Buffer.Undo()
+				}
+			}
+		}
+	}
+	return false
+}
+
+// HandleGlobalRedo dispatches Ctrl+Shift+Z / Cmd+Shift+Z / Ctrl+Y to Hex Editor or active Code Editor.
+func (wb *Workbench) HandleGlobalRedo() bool {
+	if wb.IsPaneVisible(PanePreview) {
+		switch wb.PreviewKind.Peek() {
+		case PreviewHex:
+			return wb.RedoHexEdit()
+		case PreviewEdit:
+			if st := wb.activeEditorState; st != nil && st.Core != nil {
+				if st.Core.Run(editor.Redo) {
+					return true
+				}
+				if st.Core.Buffer != nil {
+					return st.Core.Buffer.Redo()
+				}
+			}
+		}
+	}
+	return false
+}
+
+// SelectAllCurrentDirRows selects all entries in the active archive folder view (Ctrl+A).
+func (wb *Workbench) SelectAllCurrentDirRows() int {
+	if !wb.Session.HasActive() {
+		return 0
+	}
+	rows := wb.Session.QueryRows(wb.CurrentDir.Peek(), wb.FilterQuery.Peek())
+	keys := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.Key != "" && r.Key != ParentNavRowKey {
+			keys = append(keys, r.Key)
+		}
+	}
+	table.SetAllRowKeys(wb.SelectedRows, keys, true)
+	return len(keys)
+}
+
+// CopyActiveBrowserSelection copies selected archive entry paths to clipboard (Ctrl+C in file browser).
+func (wb *Workbench) CopyActiveBrowserSelection() bool {
+	paths := wb.activeSelectedArchivePaths()
+	if len(paths) == 0 {
+		return false
+	}
+	wb.CopyTextToClipboard(wb.tPeek("storage.col.path"), strings.Join(paths, "\n"))
+	return true
+}
+
+// RefreshActiveView refreshes the active view (F5 / Ctrl+R).
+func (wb *Workbench) RefreshActiveView() {
+	switch wb.ActiveView.Peek() {
+	case ViewSettings:
+		wb.RefreshIntegrationStatus()
+	case ViewAudit:
+		if wb.AuditTab.Peek() == "charset" {
+			wb.RefreshCharsetPreviewAsync()
+		} else {
+			wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+		}
+	default:
+		wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+	}
+}
+
+// ApplyHexEditNibble overwrites the high or low nibble of the currently selected byte in Hex Edit Mode
+// and advances to the next byte after completing the low nibble.
+func (wb *Workbench) ApplyHexEditNibble(nib byte) bool {
+	if !wb.PreviewHexEditMode.Peek() || wb.HexState == nil {
+		return false
+	}
+	cur := wb.HexState.Data.Peek()
+	off := wb.HexState.CursorOffset.Peek()
+	if off < 0 || off >= len(cur) {
+		return false
+	}
+	if wb.PreviewHexNibble.Peek() == 0 {
+		wb.pushHexUndoSnapshot()
+	}
+	next := make([]byte, len(cur))
+	copy(next, cur)
+	if wb.PreviewHexNibble.Peek() == 0 {
+		next[off] = (nib << 4) | (next[off] & 0x0f)
+		wb.PreviewHexNibble.Set(1)
+	} else {
+		next[off] = (next[off] & 0xf0) | (nib & 0x0f)
+		wb.PreviewHexNibble.Set(0)
+		if off+1 < len(next) {
+			wb.HexState.CursorOffset.Set(off + 1)
+			wb.HexState.SelectEnd.Set(off + 1)
+		}
+	}
+	wb.HexState.Data.Set(next)
+	wb.recomputeHexDirty(next)
+	return true
+}
+
+// CopySelectedHexBytes copies the active selection range in HexView as uppercase hex bytes or printable ASCII.
+func (wb *Workbench) CopySelectedHexBytes(asASCII bool) {
+	if wb.HexState == nil {
+		return
+	}
+	raw := wb.HexState.Data.Peek()
+	if len(raw) == 0 {
+		return
+	}
+	lo, hi := wb.HexState.CursorOffset.Peek(), wb.HexState.SelectEnd.Peek()
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo < 0 || lo >= len(raw) {
+		lo, hi = 0, min(len(raw)-1, 4095)
+	}
+	if hi >= len(raw) {
+		hi = len(raw) - 1
+	}
+	slice := raw[lo : hi+1]
+	var sb strings.Builder
+	if asASCII {
+		sb.Grow(len(slice))
+		for _, b := range slice {
+			if b == '\n' || b == '\r' || b == '\t' || (b >= 0x20 && b <= 0x7e) {
+				sb.WriteByte(b)
+			} else {
+				sb.WriteByte('.')
+			}
+		}
+		wb.CopyTextToClipboard(fmt.Sprintf("%d ASCII byte(s)", len(slice)), sb.String())
+		return
+	}
+	sb.Grow(len(slice) * 3)
+	for i, b := range slice {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		fmt.Fprintf(&sb, "%02X", b)
+	}
+	wb.CopyTextToClipboard(fmt.Sprintf("%d hex byte(s)", len(slice)), sb.String())
+}
+
+// parseHexOrRawBytes parses space/comma/colon-separated hex byte strings (e.g. "4D 5A 90 00" or "deadbeef")
+// and falls back to literal UTF-8 bytes when the text is not valid hex byte pairs.
+func parseHexOrRawBytes(raw string) []byte {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	onlyHex := true
+	var hexDigits strings.Builder
+	for _, r := range trimmed {
+		switch {
+		case (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F'):
+			hexDigits.WriteRune(r)
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == ':':
+		default:
+			onlyHex = false
+		}
+	}
+	if onlyHex && hexDigits.Len() >= 2 && hexDigits.Len()%2 == 0 {
+		if decoded, err := hex.DecodeString(hexDigits.String()); err == nil && len(decoded) > 0 {
+			return decoded
+		}
+	}
+	return []byte(raw)
+}
+
+// PasteHexBytesFromClipboard overwrites bytes starting at HexState.CursorOffset from clipboard hex/text.
+// Automatically activates Hex Edit Mode when the active archive is writable in-place.
+func (wb *Workbench) PasteHexBytesFromClipboard() int {
+	if wb.HexState == nil {
+		return 0
+	}
+	writable, _, reason := wb.Session.CanMutateInPlace()
+	if !writable {
+		wb.ToastMgr.Push(wb.tPeek("toast.readonly.title"), reason, feedback.ToneWarning)
+		return 0
+	}
+	payload := parseHexOrRawBytes(wb.ReadClipboardText())
+	if len(payload) == 0 {
+		return 0
+	}
+	cur := wb.HexState.Data.Peek()
+	if len(cur) == 0 {
+		return 0
+	}
+	off := wb.HexState.CursorOffset.Peek()
+	if off < 0 || off >= len(cur) {
+		off = 0
+	}
+	if !wb.PreviewHexEditMode.Peek() {
+		if len(wb.previewHexOrig) == 0 {
+			wb.previewHexOrig = append([]byte(nil), cur...)
+		}
+		wb.PreviewHexEditMode.Set(true)
+	}
+	count := min(len(payload), len(cur)-off)
+	if count <= 0 {
+		return 0
+	}
+	wb.pushHexUndoSnapshot()
+	next := make([]byte, len(cur))
+	copy(next, cur)
+	copy(next[off:off+count], payload[:count])
+	wb.HexState.Data.Set(next)
+	wb.PreviewHexNibble.Set(0)
+	wb.HexState.CursorOffset.Set(off)
+	wb.HexState.SelectEnd.Set(off + count - 1)
+	wb.recomputeHexDirty(next)
+	wb.ToastMgr.Push(wb.tPeek("toast.pasted_hex.title"), wb.tPeek("toast.pasted_hex.msg", count, off), feedback.ToneSuccess)
+	return count
+}
+
+// RevertPreviewEdits discards unsaved edits in either Text Edit mode or Hex Edit mode.
+func (wb *Workbench) RevertPreviewEdits() {
+	switch wb.PreviewKind.Peek() {
+	case PreviewEdit:
+		wb.PreviewEditText.Set(wb.PreviewEditOrig.Peek())
+		wb.ToastMgr.Push("Reverted Changes", "Restored original file content", feedback.ToneNeutral)
+	case PreviewHex:
+		if len(wb.previewHexOrig) > 0 && wb.HexState != nil {
+			wb.pushHexUndoSnapshot()
+			cp := make([]byte, len(wb.previewHexOrig))
+			copy(cp, wb.previewHexOrig)
+			wb.HexState.SetData(cp)
+		}
+		wb.PreviewHexDirty.Set(map[int]bool{})
+		wb.PreviewHexNibble.Set(0)
+		wb.ToastMgr.Push("Reverted Bytes", "Restored original binary bytes", feedback.ToneNeutral)
+	}
+}
+
+// SavePreviewEditToArchive writes modified text or binary bytes from Preview Edit / Hex Edit mode
+// atomically back into the currently mounted writable archive and reloads the entry preview.
+func (wb *Workbench) SavePreviewEditToArchive() {
+	fid := wb.FocusedID.Peek()
+	if fid < 0 {
+		return
+	}
+	e, ok := wb.Session.EntryAt(vfs.EntryID(fid))
+	if !ok {
+		return
+	}
+	writable, _, reason := wb.Session.CanMutateInPlace()
+	if !writable {
+		wb.ToastMgr.Push("Read-Only Archive", reason, feedback.ToneWarning)
+		return
+	}
+
+	kind := wb.PreviewKind.Peek()
+	var payload []byte
+	switch kind {
+	case PreviewEdit:
+		payload = []byte(wb.PreviewEditText.Peek())
+	case PreviewHex:
+		if wb.HexState == nil {
+			return
+		}
+		raw := wb.HexState.Data.Peek()
+		payload = make([]byte, len(raw))
+		copy(payload, raw)
+	default:
+		return
+	}
+
+	entryPath := strings.Trim(e.Path, "/")
+	ctx, seq := wb.beginLoadOperation("Saving "+path.Base(entryPath), "Writing edited entry into archive...")
+	run := func() {
+		err := wb.Session.UpdateEntryBytesInActive(ctx, entryPath, payload, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
+			wb.updateLoadProgress(seq, p)
+		})
+		if !wb.finishLoadOperation(seq) {
+			return
+		}
+		wb.postUI(func() {
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					wb.ToastMgr.Push("Save Failed", err.Error(), feedback.ToneDanger)
+				}
+				return
+			}
+			curDir := wb.CurrentDir.Peek()
+			wb.afterLayerChangedKeepHistory(curDir)
+			if updated, found := wb.Session.FindEntryByPath(entryPath); found {
+				wb.FocusedID.Set(int(updated.ID))
+				wb.SelectedRow.Set(fmt.Sprintf("id:%d", updated.ID))
+				if kind == PreviewEdit {
+					wb.PreviewEditOrig.Set(string(payload))
+					wb.PreviewText.Set(capPreviewTextForInstantUI(payload))
+				} else if kind == PreviewHex {
+					wb.previewHexOrig = append([]byte(nil), payload...)
+					wb.clearHexHistory()
+					wb.PreviewHexDirty.Set(map[int]bool{})
+					wb.PreviewHexNibble.Set(0)
+					if wb.HexState != nil {
+						wb.HexState.Data.Set(append([]byte(nil), payload...))
+					}
+				}
+			}
+			wb.StatusText.Set(fmt.Sprintf("Saved %s (%s) into archive", entryPath, explorer.FormatSize(int64(len(payload)))))
+			wb.ToastMgr.Push("Saved to Archive", fmt.Sprintf("Updated %s (%s)", path.Base(entryPath), explorer.FormatSize(int64(len(payload)))), feedback.ToneSuccess)
+		})
+	}
+
+	if wb.MainWin == nil {
+		run()
+		return
+	}
+	go run()
+}
+
+// LoadPreviewASCIIAsync streams up to 64 KiB of entry id as readable ASCII/text (smart text/Markdown/JSON
+// for text files, or printable ASCII rendering for binary files) off the UI thread.
+func (wb *Workbench) LoadPreviewASCIIAsync(id vfs.EntryID) {
+	wb.PreviewHexEditMode.Set(false)
+	wb.loadPreview(id, previewModeForceASCII, wb.MainWin != nil)
 }
 
 // LoadPreviewForceAsync forces the asynchronous background worker + postUI delivery path (used by regression tests).
 func (wb *Workbench) LoadPreviewForceAsync(id vfs.EntryID, forceHex bool) <-chan struct{} {
-	return wb.loadPreview(id, forceHex, true)
+	mode := previewModeAuto
+	if forceHex {
+		mode = previewModeForceHex
+	}
+	return wb.loadPreview(id, mode, true)
 }
 
-func (wb *Workbench) loadPreview(id vfs.EntryID, forceHex bool, async bool) <-chan struct{} {
+func isPreviewImageExt(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg":
+		return true
+	default:
+		return false
+	}
+}
+
+func (wb *Workbench) loadPreview(id vfs.EntryID, mode previewLoadMode, async bool) <-chan struct{} {
 	wb.FocusedID.Set(int(id))
+	if wb.previewLastID != int(id) {
+		wb.previewLastID = int(id)
+		wb.PreviewSearchQuery.Set("")
+		wb.PreviewSearchMatchIdx.Set(0)
+		wb.PreviewJSONFilter.Set("")
+		wb.PreviewHexEditMode.Set(false)
+		wb.PreviewHexDirty.Set(map[int]bool{})
+		wb.PreviewHexNibble.Set(0)
+		wb.previewHexOrig = nil
+	}
 
 	wb.previewMu.Lock()
 	if wb.previewCancel != nil {
@@ -2153,9 +3395,38 @@ func (wb *Workbench) loadPreview(id vfs.EntryID, forceHex bool, async bool) <-ch
 	wb.previewCancel = cancel
 	wb.previewMu.Unlock()
 
+	readLimit := int64(maxTextPreviewRenderBytes)
+	wantImage := false
+	if mode == previewModeEditText || mode == previewModeEditHex {
+		readLimit = maxEditableEntryBytes
+	} else if e, ok := wb.Session.EntryAt(id); ok {
+		if mode == previewModeAuto && !e.IsDir() && !e.IsSymlink() && isPreviewImageExt(strings.ToLower(path.Ext(e.Path))) {
+			wantImage = true
+			readLimit = maxImagePreviewBytes
+		}
+	}
+
+	readAndDecode := func() (data []byte, entry vfs.Entry, isBin bool, imgSrc ui.ImageSource, imgInfo string, err error) {
+		data, entry, isBin, err = wb.Session.ReadEntryPreviewWithLimit(pCtx, id, readLimit)
+		if err != nil || !wantImage || len(data) == 0 {
+			return data, entry, isBin, nil, "", err
+		}
+		// Decode image off the UI thread so large bitmaps/SVGs never stall frame rendering.
+		decoded, decErr := ui.DecodeImage(data)
+		if decErr == nil && decoded != nil {
+			w, h := ui.ImageSize(decoded)
+			if w > 0 && h > 0 {
+				extLbl := strings.ToUpper(strings.TrimPrefix(path.Ext(entry.Path), "."))
+				imgInfo = fmt.Sprintf("%.0fx%.0f px · %s · %s", w, h, extLbl, explorer.FormatSize(int64(len(data))))
+				return data, entry, isBin, decoded, imgInfo, nil
+			}
+		}
+		return data, entry, isBin, nil, "", nil
+	}
+
 	doneCh := make(chan struct{})
 	if !async {
-		data, entry, isBin, err := wb.Session.ReadEntryPreview(pCtx, id)
+		data, entry, isBin, imgSrc, imgInfo, err := readAndDecode()
 		cancel()
 		wb.previewMu.Lock()
 		if wb.previewSeq == seq {
@@ -2163,7 +3434,7 @@ func (wb *Workbench) loadPreview(id vfs.EntryID, forceHex bool, async bool) <-ch
 		}
 		wb.previewMu.Unlock()
 		wb.PreviewLoading.Set(false)
-		wb.applyPreviewResult(id, data, entry, isBin, forceHex, err)
+		wb.applyPreviewResult(id, data, entry, isBin, mode, imgSrc, imgInfo, err)
 		close(doneCh)
 		return doneCh
 	}
@@ -2175,7 +3446,7 @@ func (wb *Workbench) loadPreview(id vfs.EntryID, forceHex bool, async bool) <-ch
 
 	go func() {
 		defer close(doneCh)
-		data, entry, isBin, err := wb.Session.ReadEntryPreview(pCtx, id)
+		data, entry, isBin, imgSrc, imgInfo, err := readAndDecode()
 		canceled := pCtx.Err() != nil
 		cancel()
 		if canceled {
@@ -2194,10 +3465,29 @@ func (wb *Workbench) loadPreview(id vfs.EntryID, forceHex bool, async bool) <-ch
 				return
 			}
 			wb.PreviewLoading.Set(false)
-			wb.applyPreviewResult(id, data, entry, isBin, forceHex, err)
+			wb.applyPreviewResult(id, data, entry, isBin, mode, imgSrc, imgInfo, err)
 		})
 	}()
 	return doneCh
+}
+
+func formatBinaryAsPrintableASCII(data []byte) string {
+	if len(data) > maxTextPreviewRenderBytes {
+		data = data[:maxTextPreviewRenderBytes]
+	}
+	var sb strings.Builder
+	sb.Grow(len(data))
+	for _, b := range data {
+		switch {
+		case b == '\n' || b == '\r' || b == '\t':
+			sb.WriteByte(b)
+		case b >= 0x20 && b <= 0x7e:
+			sb.WriteByte(b)
+		default:
+			sb.WriteByte('.')
+		}
+	}
+	return sb.String()
 }
 
 func capPreviewTextForInstantUI(data []byte) string {
@@ -2208,15 +3498,26 @@ func capPreviewTextForInstantUI(data []byte) string {
 	for cut > 0 && !utf8.RuneStart(data[cut]) {
 		cut--
 	}
-	return string(data[:cut]) + "\n\n--- [Preview truncated at 24 KB to keep UI & Float/Restore instant; switch to Hex or Extract for full file] ---"
+	return string(data[:cut]) + "\n\n--- [Preview truncated at 64 KB to keep UI & Float/Restore instant; switch to Hex or Extract for full file] ---"
 }
 
-func (wb *Workbench) applyPreviewResult(id vfs.EntryID, data []byte, entry vfs.Entry, isBin bool, forceHex bool, err error) {
+func (wb *Workbench) applyPreviewResult(
+	id vfs.EntryID,
+	data []byte,
+	entry vfs.Entry,
+	isBin bool,
+	mode previewLoadMode,
+	imgSrc ui.ImageSource,
+	imgInfo string,
+	err error,
+) {
 	wb.FocusedID.Set(int(id))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
+		wb.PreviewImageSrc.Set(nil)
+		wb.PreviewImageInfo.Set("")
 		wb.PreviewTitle.Set(entry.Path)
 		wb.PreviewKind.Set(PreviewCode)
 		wb.PreviewLang.Set("text")
@@ -2229,33 +3530,84 @@ func (wb *Workbench) applyPreviewResult(id vfs.EntryID, data []byte, entry vfs.E
 		entry.Method,
 	))
 
-	if forceHex {
-		wb.HexState.SetData(data)
+	if mode == previewModeEditText {
+		wb.PreviewImageSrc.Set(nil)
+		wb.PreviewImageInfo.Set("")
+		wb.PreviewHexEditMode.Set(false)
+		fullText := string(data)
+		wb.PreviewLang.Set(detectCodeLanguage(strings.ToLower(path.Ext(entry.Path))))
+		wb.PreviewText.Set(capPreviewTextForInstantUI(data))
+		wb.PreviewEditOrig.Set(fullText)
+		wb.PreviewEditText.Set(fullText)
+		wb.PreviewKind.Set(PreviewEdit)
+		return
+	}
+
+	if mode == previewModeEditHex {
+		wb.PreviewImageSrc.Set(nil)
+		wb.PreviewImageInfo.Set("")
+		cp := append([]byte(nil), data...)
+		wb.previewHexOrig = append([]byte(nil), data...)
+		wb.HexState.SetData(cp)
+		wb.PreviewHexDirty.Set(map[int]bool{})
+		wb.PreviewHexNibble.Set(0)
+		wb.PreviewHexEditMode.Set(true)
 		wb.PreviewKind.Set(PreviewHex)
 		return
 	}
 
+	if mode == previewModeForceHex {
+		wb.PreviewImageSrc.Set(nil)
+		wb.PreviewImageInfo.Set("")
+		wb.PreviewHexEditMode.Set(false)
+		wb.PreviewHexDirty.Set(map[int]bool{})
+		wb.PreviewHexNibble.Set(0)
+		hexBytes := data
+		if len(hexBytes) > maxTextPreviewRenderBytes {
+			hexBytes = hexBytes[:maxTextPreviewRenderBytes]
+		}
+		wb.HexState.SetData(hexBytes)
+		wb.PreviewKind.Set(PreviewHex)
+		return
+	}
+
+	if imgSrc != nil {
+		wb.PreviewImageSrc.Set(imgSrc)
+		wb.PreviewImageInfo.Set(imgInfo)
+		wb.PreviewKind.Set(PreviewImage)
+		return
+	}
+	wb.PreviewImageSrc.Set(nil)
+	wb.PreviewImageInfo.Set("")
+
 	ext := strings.ToLower(path.Ext(entry.Path))
+	looksBinary := isBin || ext == ".bin" || ext == ".so" || ext == ".exe" || ext == ".o" || ext == ".zst" || ext == ".gz"
 	switch {
 	case entry.IsSymlink():
 		wb.PreviewKind.Set(PreviewCode)
 		wb.PreviewLang.Set("sh")
 		wb.PreviewText.Set(fmt.Sprintf("# Symbolic Link\n%s -> %s", entry.Path, entry.LinkTarget))
-	case isBin || ext == ".bin" || ext == ".so" || ext == ".exe" || ext == ".o" || ext == ".zst" || ext == ".gz":
-		wb.HexState.SetData(data)
+	case looksBinary && (mode == previewModeForceASCII || mode == previewModeForceSource):
+		wb.PreviewLang.Set("ascii")
+		wb.PreviewText.Set(formatBinaryAsPrintableASCII(data))
+		wb.PreviewKind.Set(PreviewCode)
+	case looksBinary:
+		hexBytes := data
+		if len(hexBytes) > maxTextPreviewRenderBytes {
+			hexBytes = hexBytes[:maxTextPreviewRenderBytes]
+		}
+		wb.HexState.SetData(hexBytes)
 		wb.PreviewKind.Set(PreviewHex)
+	case mode == previewModeForceSource:
+		wb.PreviewLang.Set(detectCodeLanguage(ext))
+		wb.PreviewText.Set(capPreviewTextForInstantUI(data))
+		wb.PreviewKind.Set(PreviewCode)
 	case ext == ".md" || ext == ".markdown":
 		wb.PreviewText.Set(capPreviewTextForInstantUI(data))
 		wb.PreviewKind.Set(PreviewMarkdown)
 	case ext == ".json":
-		if len(data) > maxTextPreviewRenderBytes {
-			wb.PreviewLang.Set("js")
-			wb.PreviewText.Set(capPreviewTextForInstantUI(data))
-			wb.PreviewKind.Set(PreviewCode)
-		} else {
-			wb.PreviewText.Set(string(data))
-			wb.PreviewKind.Set(PreviewJSON)
-		}
+		wb.PreviewText.Set(capPreviewTextForInstantUI(data))
+		wb.PreviewKind.Set(PreviewJSON)
 	default:
 		wb.PreviewLang.Set(detectCodeLanguage(ext))
 		wb.PreviewText.Set(capPreviewTextForInstantUI(data))
@@ -2271,6 +3623,10 @@ func detectCodeLanguage(ext string) string {
 		return "toml"
 	case ".yaml", ".yml":
 		return "yaml"
+	case ".json":
+		return "json"
+	case ".md", ".markdown":
+		return "markdown"
 	case ".sh", ".bash":
 		return "shell"
 	case ".sql":

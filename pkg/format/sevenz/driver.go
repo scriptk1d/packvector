@@ -34,9 +34,14 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 6 && bytes.Equal(p.Header[:6], sevenzMagic) {
 		return 100
 	}
-	// Check for self-extracting (SFX) executables embedding a 7z header within the leading buffer.
+	// Check for self-extracting (SFX) executables embedding a 7z header within the leading buffer or up to 1 MiB.
 	if len(p.Header) > 6 && bytes.Contains(p.Header, sevenzMagic) {
 		return 88
+	}
+	if p.Source != nil && vfs.LooksLikeExecutableStub(p) {
+		if vfs.FindSignatureInPrefix(p.Source, p.Size, sevenzMagic, vfs.DefaultSFXScanLimit) > 0 {
+			return 88
+		}
 	}
 	lower := strings.ToLower(p.Name)
 	if strings.HasSuffix(lower, ".7z") || strings.HasSuffix(lower, ".7z.001") {
@@ -50,6 +55,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	totalSize := opts.Size
 	var multiCloser io.Closer
 	volCount := 1
+	isSFX := false
 
 	// Automatically stitch .7z.001, .7z.002, ... when a VolumeOpener is available.
 	if strings.HasSuffix(strings.ToLower(opts.Name), ".001") && opts.Volumes != nil {
@@ -69,6 +75,16 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 			totalSize = mv.TotalSize()
 			multiCloser = mv
 			volCount = mv.VolumeCount()
+		}
+	}
+
+	// Detect SFX stub prefix and slice directly to the embedded 7z signature.
+	var head [6]byte
+	if n, _ := src.ReadAt(head[:], 0); n == 6 && !bytes.Equal(head[:], sevenzMagic) {
+		if sfxOff := vfs.FindSignatureInPrefix(src, totalSize, sevenzMagic, vfs.DefaultSFXScanLimit); sfxOff > 0 {
+			src = io.NewSectionReader(src, sfxOff, totalSize-sfxOff)
+			totalSize -= sfxOff
+			isSFX = true
 		}
 	}
 
@@ -134,6 +150,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		sz:            szReader,
 		entries:       entries,
 		headerCrypted: headerCrypted,
+		isSFX:         isSFX,
 		volCount:      volCount,
 		multiCloser:   multiCloser,
 		archName:      opts.Name,
@@ -183,6 +200,7 @@ type archiveReader struct {
 	sz            *sevenzip.Reader
 	entries       []vfs.Entry
 	headerCrypted bool
+	isSFX         bool
 	volCount      int
 	multiCloser   io.Closer
 	archName      string
@@ -196,6 +214,7 @@ func (r *archiveReader) Caps() vfs.ReaderCaps {
 		Topology:        vfs.TopologySolidStream,
 		HeaderEncrypted: r.headerCrypted,
 		IsMultiVolume:   r.volCount > 1,
+		IsSFX:           r.isSFX,
 		VolumeCount:     r.volCount,
 		SupportsFastIdx: true,
 	}

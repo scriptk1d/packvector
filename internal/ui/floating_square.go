@@ -14,6 +14,8 @@ import (
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/layout"
 	"github.com/scriptk1d/nothing/window"
+
+	"github.com/scriptk1d/packvector/internal/appicon"
 )
 
 // Composable workspace panel identifiers.
@@ -27,7 +29,7 @@ const (
 	PaneSettings  = "settings"
 )
 
-// PaneMeta returns the display title and vector icon for a composable workspace panel.
+// PaneMeta returns the default English display title and vector icon for a composable workspace panel.
 func PaneMeta(paneID string) (title string, icon *ui.SVG) {
 	switch paneID {
 	case PaneDirTree:
@@ -35,23 +37,48 @@ func PaneMeta(paneID string) (title string, icon *ui.SVG) {
 	case PaneFiles:
 		return "Archive Files", icons.ArchiveZip
 	case PanePreview:
-		return "Inspector & Hex Preview", icons.Eye
+		return "File Preview", icons.Eye
 	case PaneStructure:
-		return "Space & Format Analytics", icons.Cpu
+		return "Storage Analysis", icons.Cpu
 	case PaneAudit:
-		return "YAML Malware & Security Audit", icons.Shield
+		return "Security Check", icons.Shield
 	case PaneTransfers:
-		return "Transfer Queue", icons.PanelBottom
+		return "Transfers", icons.PanelBottom
 	case PaneSettings:
-		return "Settings & Preferences", icons.Settings
+		return "Settings", icons.Settings
 	default:
 		return paneID, icons.Explorer
+	}
+}
+
+func (wb *Workbench) localizedPaneTitle(paneID string) string {
+	switch paneID {
+	case PaneDirTree:
+		return wb.tPeek("pane.dir_tree")
+	case PaneFiles:
+		return wb.tPeek("pane.files")
+	case PanePreview:
+		return wb.tPeek("pane.preview")
+	case PaneStructure:
+		return wb.tPeek("pane.structure")
+	case PaneAudit:
+		return wb.tPeek("pane.audit")
+	case PaneTransfers:
+		return wb.tPeek("pane.transfers")
+	case PaneSettings:
+		return wb.tPeek("pane.settings")
+	default:
+		title, _ := PaneMeta(paneID)
+		return title
 	}
 }
 
 // configureFloatingManager wires square-cornered native OS window pop-out and re-docking onto wb.FloatMgr.
 func (wb *Workbench) configureFloatingManager() {
 	wb.FloatMgr.WrapDetachedView = func(inner func()) {
+		if c := ui.Current(); c != nil {
+			c.SetMenuPresentation(ui.PopoverMenus)
+		}
 		nothing.BindThemeAndZoom(wb.ThemeMgr, wb.ZoomCtrl)
 		inner()
 	}
@@ -80,6 +107,9 @@ func (wb *Workbench) configureFloatingManager() {
 			Frameless:    true,
 			CornerRadius: 0,
 			Content: ui.View(func() {
+				if c := ui.Current(); c != nil {
+					c.SetMenuPresentation(ui.PopoverMenus)
+				}
 				nothing.BindThemeAndZoom(wb.ThemeMgr, wb.ZoomCtrl)
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -109,7 +139,7 @@ func (wb *Workbench) configureFloatingManager() {
 							s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true),
 						)
 						ui.Spacer()
-						renderSquareHeaderBtn("Dock Split", icons.DockIn, "Dock back into main split workspace", func() {
+						renderSquareHeaderBtn(wb.tPeek("float.dock_split"), icons.DockIn, wb.tPeek("float.dock_split.tip"), func() {
 							if osWin != nil {
 								osWin.Close()
 							}
@@ -142,6 +172,7 @@ func (wb *Workbench) configureFloatingManager() {
 					wb.HandleDroppedPaths(ev.Paths)
 				}
 			})
+			appicon.ApplyWindowIcon(osWin)
 			osWin.OnClosed(func() {
 				wb.FloatMgr.Close(sw.ID)
 			})
@@ -230,7 +261,8 @@ func (wb *Workbench) floatPanelInternal(paneID string, triggerPreviewLoad bool) 
 		wb.SplitTree.ActivePaneID.Set(PaneFiles)
 	}
 
-	title, ic := PaneMeta(paneID)
+	_, ic := PaneMeta(paneID)
+	title := wb.localizedPaneTitle(paneID)
 	w, h := float32(550), float32(540)
 	x, y := float32(770), float32(34)
 	switch paneID {
@@ -272,6 +304,26 @@ func (wb *Workbench) CollapsePanel(paneID string) {
 			wb.SplitTree.ActivePaneID.Set(PaneFiles)
 		}
 	}
+}
+
+// CloseDockedPane closes any docked or floating pane cleanly:
+// - When 2+ panes are split, closes only that pane.
+// - When the sole pane is Settings/Storage/Security/Transfers/Preview/DirTree, returns cleanly to Browser.
+// - When the sole pane is Archive Files, closes the currently open archive.
+func (wb *Workbench) CloseDockedPane(paneID string) {
+	if wb.IsPaneFloating(paneID) {
+		wb.FloatMgr.Close(paneID)
+		return
+	}
+	if wb.SplitTree.Count() > 1 {
+		wb.CollapsePanel(paneID)
+		return
+	}
+	if paneID == PaneFiles {
+		wb.CloseActiveArchive()
+		return
+	}
+	wb.ApplyWorkspacePreset(ViewBrowser)
 }
 
 // TogglePreviewInspector toggles the preview pane according to user preference (Docked Split vs Floating Window).
@@ -316,8 +368,16 @@ func (wb *Workbench) ensurePreviewVisibleWithoutLoad() {
 	}
 }
 
-// ApplyWorkspacePreset switches the primary workspace view cleanly while preserving floating windows.
+// ApplyWorkspacePreset switches the primary workspace view cleanly while preserving floating windows
+// and recording navigation history so Mouse Back/Forward and Alt+Left/Right step smoothly across views.
 func (wb *Workbench) ApplyWorkspacePreset(viewID string) {
+	wb.applyWorkspacePresetInternal(viewID, true)
+}
+
+func (wb *Workbench) applyWorkspacePresetInternal(viewID string, recordHistory bool) {
+	if viewID == "" {
+		viewID = ViewBrowser
+	}
 	wb.ActiveView.Set(viewID)
 	wb.SplitTree.ZoomedPaneID.Set("")
 	switch viewID {
@@ -341,6 +401,9 @@ func (wb *Workbench) ApplyWorkspacePreset(viewID string) {
 		}
 		wb.SplitTree.Root.Set(root)
 		wb.SplitTree.ActivePaneID.Set(PaneFiles)
+	}
+	if recordHistory {
+		wb.pushViewNavHistory(viewID, wb.activeStackDepth(), wb.CurrentDir.Peek())
 	}
 }
 
@@ -588,20 +651,20 @@ func (wb *Workbench) renderSingleSquareFloatingWindow(
 						s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true),
 					)
 					ui.Spacer()
-					renderSquareHeaderBtn("", icons.DockIn, "Dock into split workspace", func() {
+					renderSquareHeaderBtn("", icons.DockIn, wb.tPeek("float.dock.tip"), func() {
 						wb.DockPanel(sw.ID, layout.SplitRight)
 					})
 					if wb.MainWin != nil {
-						renderSquareHeaderBtn("", icons.Float, "Pop out to independent OS window", func() {
+						renderSquareHeaderBtn("", icons.Float, wb.tPeek("float.popout.tip"), func() {
 							mgr.Detach(sw.ID, func(_ *window.SubWindow) {
 								wb.renderComposablePaneContent(sw.ID, true)
 							})
 						})
 					}
-					renderSquareHeaderBtn("", icons.Maximize, "Maximize / Restore floating panel", func() {
+					renderSquareHeaderBtn("", icons.Maximize, wb.tPeek("float.max.tip"), func() {
 						mgr.ToggleMaximize(sw.ID)
 					})
-					renderSquareHeaderBtn("", icons.Close, "Collapse panel", func() {
+					renderSquareHeaderBtn("", icons.Close, wb.tPeek("float.collapse.tip"), func() {
 						wb.CollapsePanel(sw.ID)
 					})
 				})

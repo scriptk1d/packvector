@@ -6,12 +6,35 @@ package ui
 import (
 	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"io/fs"
 	"time"
 
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
+
+func buildSamplePNGLogo() []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := 0; y < 128; y++ {
+		for x := 0; x < 128; x++ {
+			c := color.RGBA{R: 15, G: 23, B: 42, A: 255}
+			if x < 4 || x >= 124 || y < 4 || y >= 124 {
+				c = color.RGBA{R: 59, G: 130, B: 246, A: 255}
+			} else if (x >= 24 && x < 56 && y >= 24 && y < 104) ||
+				(x >= 56 && x < 104 && y >= 24 && y < 56) ||
+				(x >= 72 && x < 104 && y >= 56 && y < 104 && ((x-72)+(y-56))%8 < 4) {
+				c = color.RGBA{R: 56, G: 189, B: 248, A: 255}
+			}
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
 
 // BuildSampleWorkspaceArchive generates an in-memory multi-layer .zip archive containing
 // source files, Markdown docs, JSON manifests, binary ELF headers, symlinks, and a nested .tar.zst bundle.
@@ -79,7 +102,7 @@ strip_setuid = true
 	if err != nil {
 		return nil, err
 	}
-	_ = outerW.SetComment("PackVector Archiver v0.1.0 Sample Multi-Layer Release Bundle")
+	_ = outerW.SetComment("PackVector Archiver v0.3.0 Sample Multi-Layer Release Bundle")
 
 	_ = writeMember(outerW, "README.md", 0o644, "", []byte(`# PackVector Release Bundle
 
@@ -94,9 +117,9 @@ strip_setuid = true
 
 	_ = writeMember(outerW, "manifest.json", 0o644, "", []byte(`{
   "product": "packvector",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "cgo_enabled": false,
-  "ui_framework": "github.com/scriptk1d/nothing@v0.4.1",
+  "ui_framework": "github.com/scriptk1d/nothing@v0.5.1",
   "codecs": ["zstd", "gzip/pgzip", "deflate", "xz", "lzma", "lz4", "bzip2", "brotli", "s2"],
   "containers": ["zip", "tar.*", "7z", "rar4/rar5", "deb", "rpm", "cpio", "ar"]
 }`))
@@ -118,6 +141,8 @@ func SelectStrategy(top vfs.TopologyKind) string {
 	}
 }
 `))
+	_ = writeMember(outerW, "assets/", fs.ModeDir|0o755, "", nil)
+	_ = writeMember(outerW, "assets/packvector-badge.png", 0o644, "", buildSamplePNGLogo())
 	_ = writeMember(outerW, "firmware/", fs.ModeDir|0o755, "", nil)
 	_ = writeMember(outerW, "firmware/bootloader.bin", 0o644, "", elfStub)
 	_ = writeMember(outerW, "bundles/", fs.ModeDir|0o755, "", nil)

@@ -189,19 +189,40 @@ func (d Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Trailer) >= 22 && bytes.Contains(p.Trailer, zipEmptyMagic) {
 		return 95
 	}
-	lower := strings.ToLower(p.Name)
-	for _, ext := range d.Extensions() {
-		if strings.HasSuffix(lower, ext) {
-			return 40
+	// Detect self-extracting (SFX) ZIP executables or ZIP archives with long comments (>1 KiB, up to 64 KiB).
+	if p.Source != nil && p.Size >= 22 && (vfs.LooksLikeExecutableStub(p) || hasZipExtension(p.Name, d.Extensions())) {
+		if vfs.FindSignatureInSuffix(p.Source, p.Size, zipEmptyMagic, 65535+22) >= 0 {
+			return 92
 		}
 	}
+	if hasZipExtension(p.Name, d.Extensions()) {
+		return 40
+	}
 	return 0
+}
+
+func hasZipExtension(name string, exts []string) bool {
+	lower := strings.ToLower(name)
+	for _, ext := range exts {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
 	zr, err := kpzip.NewReader(r, opts.Size)
 	if err != nil {
 		return nil, err
+	}
+
+	var lead [4]byte
+	isSFX := false
+	if n, _ := r.ReadAt(lead[:], 0); n == 4 {
+		if !bytes.Equal(lead[:], zipLocalMagic) && !bytes.Equal(lead[:], zipEmptyMagic) && !bytes.Equal(lead[:], zipSplitMagic) {
+			isSFX = true
+		}
 	}
 
 	n := len(zr.File)
@@ -277,6 +298,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		entries:  entries,
 		archName: opts.Name,
 		pwdProv:  opts.Password,
+		isSFX:    isSFX,
 	}, nil
 }
 
@@ -317,6 +339,7 @@ type archiveReader struct {
 	entries   []vfs.Entry
 	archName  string
 	pwdProv   vfs.PasswordProvider
+	isSFX     bool
 	pwdMu     sync.Mutex
 	cachedPwd []byte
 }
@@ -326,6 +349,7 @@ func (r *archiveReader) Caps() vfs.ReaderCaps {
 		FormatID:        "zip",
 		Topology:        vfs.TopologyRandomAccess,
 		HeaderEncrypted: false,
+		IsSFX:           r.isSFX,
 		VolumeCount:     1,
 		SupportsFastIdx: true,
 	}

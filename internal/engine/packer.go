@@ -46,6 +46,8 @@ type PackResult struct {
 
 type sourceFileItem struct {
 	diskPath string
+	hasMem   bool
+	memData  []byte
 	hdr      vfs.EntryHeader
 }
 

@@ -19,8 +19,34 @@ type ReaderCaps struct {
 	Topology        TopologyKind
 	HeaderEncrypted bool
 	IsMultiVolume   bool
+	IsSFX           bool
 	VolumeCount     int
 	SupportsFastIdx bool
+}
+
+// WithMultiVolumeCaps wraps r so its Caps() reports IsMultiVolume=true and the stitched VolumeCount.
+func WithMultiVolumeCaps(r ArchiveReader, volumeCount int) ArchiveReader {
+	if r == nil || volumeCount <= 1 {
+		return r
+	}
+	return &multiVolumeArchiveReader{
+		ArchiveReader: r,
+		volumeCount:   volumeCount,
+	}
+}
+
+type multiVolumeArchiveReader struct {
+	ArchiveReader
+	volumeCount int
+}
+
+func (m *multiVolumeArchiveReader) Caps() ReaderCaps {
+	c := m.ArchiveReader.Caps()
+	c.IsMultiVolume = true
+	if m.volumeCount > c.VolumeCount {
+		c.VolumeCount = m.volumeCount
+	}
+	return c
 }
 
 // ArchiveReader is the unified read-only and batch-extraction contract implemented by all format drivers.

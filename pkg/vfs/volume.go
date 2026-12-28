@@ -4,11 +4,14 @@
 package vfs
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -214,4 +217,354 @@ func (w *SplitVolumeWriter) Close() error {
 // CreatedVolumes returns all volume paths generated so far.
 func (w *SplitVolumeWriter) CreatedVolumes() []string {
 	return append([]string(nil), w.paths...)
+}
+
+// DefaultSFXScanLimit bounds leading stub scanning for self-extracting executables (1 MiB).
+const DefaultSFXScanLimit int64 = 1 << 20
+
+// LocalArchiveSource holds an opened single-file or automatically stitched split-volume source.
+type LocalArchiveSource struct {
+	Reader      io.ReaderAt
+	Closer      io.Closer
+	LogicalName string   // Filename with split suffix removed (e.g. "backup.tar.zst") for driver probing
+	DisplayName string   // Human-facing archive name (e.g. "backup.tar.zst.001")
+	TotalSize   int64    // Total byte length across all stitched volumes
+	VolumeCount int      // Number of stitched parts (1 for normal single-file archives)
+	VolumePaths []string // Ordered physical volume file paths on disk
+}
+
+// Close releases all open OS file descriptors associated with this source.
+func (s *LocalArchiveSource) Close() error {
+	if s == nil || s.Closer == nil {
+		return nil
+	}
+	return s.Closer.Close()
+}
+
+// OpenLocalArchiveSource opens filePath and automatically discovers and stitches multi-volume split sets:
+//   - Numeric split parts (.001, .002, ..., even when opening a non-first part like .002)
+//   - WinZip split parts (.z01, .z02, ..., .zip)
+//
+// If a split set has a missing volume (e.g. .001 and .003 exist without .002), ErrMissingVolume is returned.
+func OpenLocalArchiveSource(filePath string) (*LocalArchiveSource, error) {
+	dir := filepath.Dir(filePath)
+	baseName := filepath.Base(filePath)
+
+	// 1. Detect numeric split suffix (.<digits>, length >= 3, e.g. .001, .002, .0001).
+	if stem, digits, ok := splitNumericSuffix(baseName); ok {
+		return openNumericSplitVolumes(dir, stem, len(digits))
+	}
+
+	// 2. Detect WinZip split suffix (.z01, .z02, ...) or .zip with sibling .z01.
+	if stem, ok := splitWinZipSuffix(baseName); ok {
+		return openWinZipSplitVolumes(dir, stem, baseName)
+	}
+
+	// 3. Standard single-file archive.
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &LocalArchiveSource{
+		Reader:      f,
+		Closer:      f,
+		LogicalName: baseName,
+		DisplayName: baseName,
+		TotalSize:   st.Size(),
+		VolumeCount: 1,
+		VolumePaths: []string{filePath},
+	}, nil
+}
+
+func splitNumericSuffix(name string) (stem string, digits string, ok bool) {
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 || dot >= len(name)-1 {
+		return "", "", false
+	}
+	ext := name[dot+1:]
+	if len(ext) < 3 || len(ext) > 5 {
+		return "", "", false
+	}
+	for i := 0; i < len(ext); i++ {
+		if ext[i] < '0' || ext[i] > '9' {
+			return "", "", false
+		}
+	}
+	seq, err := strconv.Atoi(ext)
+	if err != nil || seq <= 0 {
+		return "", "", false
+	}
+	return name[:dot], ext, true
+}
+
+func openNumericSplitVolumes(dir, stem string, width int) (*LocalArchiveSource, error) {
+	fmtSpec := fmt.Sprintf("%%s.%%0%dd", width)
+	firstName := fmt.Sprintf(fmtSpec, stem, 1)
+	firstPath := filepath.Join(dir, firstName)
+	if _, err := os.Stat(firstPath); err != nil {
+		return nil, fmt.Errorf("%w: missing first volume %s", ErrMissingVolume, firstName)
+	}
+
+	// Scan directory to detect any missing gap (e.g. .001 + .003 without .002).
+	highestSeq := 1
+	if entries, err := os.ReadDir(dir); err == nil {
+		prefix := stem + "."
+		for _, de := range entries {
+			if de.IsDir() {
+				continue
+			}
+			en := de.Name()
+			if !strings.HasPrefix(en, prefix) {
+				continue
+			}
+			tail := en[len(prefix):]
+			if len(tail) != width {
+				continue
+			}
+			if seq, convErr := strconv.Atoi(tail); convErr == nil && seq > highestSeq {
+				highestSeq = seq
+			}
+		}
+	}
+
+	var (
+		parts     []VolumePart
+		paths     []string
+		openFiles []*os.File
+	)
+	closeOpened := func() {
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}
+
+	for seq := 1; seq <= highestSeq; seq++ {
+		partName := fmt.Sprintf(fmtSpec, stem, seq)
+		partPath := filepath.Join(dir, partName)
+		f, err := os.Open(partPath)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("%w: missing volume %s", ErrMissingVolume, partName)
+		}
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			closeOpened()
+			return nil, err
+		}
+		openFiles = append(openFiles, f)
+		paths = append(paths, partPath)
+		parts = append(parts, VolumePart{
+			Name:   partName,
+			Reader: f,
+			Closer: f,
+			Size:   st.Size(),
+		})
+	}
+
+	if len(parts) == 1 {
+		return &LocalArchiveSource{
+			Reader:      openFiles[0],
+			Closer:      openFiles[0],
+			LogicalName: stem,
+			DisplayName: firstName,
+			TotalSize:   parts[0].Size,
+			VolumeCount: 1,
+			VolumePaths: paths,
+		}, nil
+	}
+
+	mv := NewMultiVolumeReaderAt(parts)
+	return &LocalArchiveSource{
+		Reader:      mv,
+		Closer:      mv,
+		LogicalName: stem,
+		DisplayName: firstName,
+		TotalSize:   mv.TotalSize(),
+		VolumeCount: mv.VolumeCount(),
+		VolumePaths: paths,
+	}, nil
+}
+
+func splitWinZipSuffix(name string) (stem string, ok bool) {
+	lower := strings.ToLower(name)
+	dot := strings.LastIndexByte(lower, '.')
+	if dot <= 0 || dot >= len(lower)-2 {
+		return "", false
+	}
+	ext := lower[dot+1:]
+	if len(ext) < 3 || ext[0] != 'z' {
+		return "", false
+	}
+	for i := 1; i < len(ext); i++ {
+		if ext[i] < '0' || ext[i] > '9' {
+			return "", false
+		}
+	}
+	seq, err := strconv.Atoi(ext[1:])
+	if err != nil || seq <= 0 {
+		return "", false
+	}
+	return name[:dot], true
+}
+
+func openWinZipSplitVolumes(dir, stem, origName string) (*LocalArchiveSource, error) {
+	var (
+		parts     []VolumePart
+		paths     []string
+		openFiles []*os.File
+	)
+	closeOpened := func() {
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}
+
+	for seq := 1; seq < 1000; seq++ {
+		partName := fmt.Sprintf("%s.z%02d", stem, seq)
+		partPath := filepath.Join(dir, partName)
+		f, err := os.Open(partPath)
+		if err != nil {
+			if seq == 1 {
+				return nil, fmt.Errorf("%w: missing first split volume %s", ErrMissingVolume, partName)
+			}
+			break
+		}
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			closeOpened()
+			return nil, err
+		}
+		openFiles = append(openFiles, f)
+		paths = append(paths, partPath)
+		parts = append(parts, VolumePart{
+			Name:   partName,
+			Reader: f,
+			Closer: f,
+			Size:   st.Size(),
+		})
+	}
+
+	// Append terminating .zip central-directory volume if present.
+	zipName := stem + ".zip"
+	zipPath := filepath.Join(dir, zipName)
+	zf, err := os.Open(zipPath)
+	if err != nil {
+		closeOpened()
+		return nil, fmt.Errorf("%w: missing final volume %s", ErrMissingVolume, zipName)
+	}
+	zst, err := zf.Stat()
+	if err != nil {
+		_ = zf.Close()
+		closeOpened()
+		return nil, err
+	}
+	openFiles = append(openFiles, zf)
+	paths = append(paths, zipPath)
+	parts = append(parts, VolumePart{
+		Name:   zipName,
+		Reader: zf,
+		Closer: zf,
+		Size:   zst.Size(),
+	})
+
+	mv := NewMultiVolumeReaderAt(parts)
+	return &LocalArchiveSource{
+		Reader:      mv,
+		Closer:      mv,
+		LogicalName: zipName,
+		DisplayName: origName,
+		TotalSize:   mv.TotalSize(),
+		VolumeCount: mv.VolumeCount(),
+		VolumePaths: paths,
+	}, nil
+}
+
+// LooksLikeExecutableStub reports whether the probe context begins with a PE, ELF, Mach-O,
+// or shell-script self-extractor stub or uses an executable/SFX extension.
+func LooksLikeExecutableStub(p ProbeContext) bool {
+	h := p.Header
+	if len(h) >= 2 && h[0] == 'M' && h[1] == 'Z' {
+		return true
+	}
+	if len(h) >= 4 {
+		if h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F' {
+			return true
+		}
+		// Mach-O 32/64/Fat magic
+		if (h[0] == 0xfe && h[1] == 0xed && h[2] == 0xfa && (h[3] == 0xce || h[3] == 0xcf)) ||
+			((h[0] == 0xce || h[0] == 0xcf) && h[1] == 0xfa && h[2] == 0xed && h[3] == 0xfe) ||
+			(h[0] == 0xca && h[1] == 0xfe && h[2] == 0xba && h[3] == 0xbe) {
+			return true
+		}
+	}
+	if len(h) >= 2 && h[0] == '#' && h[1] == '!' {
+		return true
+	}
+	lower := strings.ToLower(p.Name)
+	return strings.HasSuffix(lower, ".exe") ||
+		strings.HasSuffix(lower, ".sfx") ||
+		strings.HasSuffix(lower, ".run") ||
+		strings.HasSuffix(lower, ".bin")
+}
+
+// FindSignatureInPrefix scans up to maxScan leading bytes of r for the first occurrence of sig.
+// Returns the exact byte offset or -1 if not found.
+func FindSignatureInPrefix(r io.ReaderAt, size int64, sig []byte, maxScan int64) int64 {
+	if r == nil || len(sig) == 0 || size < int64(len(sig)) {
+		return -1
+	}
+	limit := size
+	if maxScan > 0 && limit > maxScan {
+		limit = maxScan
+	}
+	const chunkSize = 64 << 10
+	overlap := len(sig) - 1
+	buf := make([]byte, chunkSize+overlap)
+	var off int64
+	for off < limit {
+		toRead := int(min(int64(len(buf)), limit-off))
+		n, err := r.ReadAt(buf[:toRead], off)
+		if n > 0 {
+			if idx := bytes.Index(buf[:n], sig); idx >= 0 {
+				return off + int64(idx)
+			}
+		}
+		if err != nil && err != io.EOF {
+			break
+		}
+		if n <= overlap {
+			break
+		}
+		off += int64(n - overlap)
+	}
+	return -1
+}
+
+// FindSignatureInSuffix scans up to maxScan trailing bytes of r for the last occurrence of sig.
+// Returns the exact byte offset or -1 if not found.
+func FindSignatureInSuffix(r io.ReaderAt, size int64, sig []byte, maxScan int64) int64 {
+	if r == nil || len(sig) == 0 || size < int64(len(sig)) {
+		return -1
+	}
+	start := int64(0)
+	if maxScan > 0 && size > maxScan {
+		start = size - maxScan
+	}
+	bufLen := int(size - start)
+	buf := make([]byte, bufLen)
+	n, _ := r.ReadAt(buf, start)
+	if n < len(sig) {
+		return -1
+	}
+	if idx := bytes.LastIndex(buf[:n], sig); idx >= 0 {
+		return start + int64(idx)
+	}
+	return -1
 }

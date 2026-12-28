@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/scriptk1d/packvector/internal/charset"
@@ -20,7 +21,7 @@ import (
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "ls", "list", "extract", "x", "pack", "c", "audit", "hash", "desktop-entry", "help":
+	case "ls", "list", "search", "find", "extract", "x", "pack", "c", "test", "t", "info", "convert", "diff", "audit", "hash", "integrate", "desktop-entry", "help":
 		return true
 	default:
 		return false
@@ -37,14 +38,26 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "ls", "list":
 		return runList(ctx, args[1:], stdout, stderr)
+	case "search", "find":
+		return runSearch(ctx, args[1:], stdout, stderr)
 	case "extract", "x":
 		return runExtract(ctx, args[1:], stdout, stderr)
 	case "pack", "c":
 		return runPack(ctx, args[1:], stdout, stderr)
+	case "test", "t":
+		return runTest(ctx, args[1:], stdout, stderr)
+	case "info":
+		return runInfo(ctx, args[1:], stdout, stderr)
+	case "convert":
+		return runConvert(ctx, args[1:], stdout, stderr)
+	case "diff":
+		return runDiff(ctx, args[1:], stdout, stderr)
 	case "audit":
 		return runAudit(ctx, args[1:], stdout, stderr)
 	case "hash":
 		return runHash(ctx, args[1:], stdout, stderr)
+	case "integrate":
+		return runIntegrate(args[1:], stdout, stderr)
 	case "desktop-entry":
 		execPath := "packvector"
 		if len(args) > 1 && args[1] != "" {
@@ -66,10 +79,16 @@ Usage:
   packvector [archive]                          Open interactive GPU Workbench
   packvector --hud <archive>                    Extract immediately with floating HUD capsule
   packvector ls [-p pass] [-charset enc] <file> List entries without extracting
+  packvector search [-regex] [-ext e] <q> <f>   Search archive entries recursively without extracting
   packvector extract [-o dir] [-p pass] <file>  Extract archive safely via os.OpenRoot + SmartRoot
   packvector pack -o <out> [-p pass] <inputs..> Create archive (.tar.zst, .zip, .tar.xz, .tar.gz, .cpio)
-  packvector audit [-p pass] <file>             Run static pre-flight ZipSlip/symlink/bomb scan
+  packvector test [-p pass] <file>              Stream-verify decompression and CRC-32 integrity
+  packvector info [-p pass] [-sha256] <file>    Display archive container metadata, ratio, and posture
+  packvector convert -o <out> [flags] <file>    Repack/encrypt/split any readable archive into target format
+  packvector diff [-p pass] <fileA> <fileB>     Compare two archives in memory (added/removed/modified)
+  packvector audit [-p pass] [-deep] <file>     Run static or deep YAML malware & sandbox security scan
   packvector hash [-p pass] <file>              Stream-verify CRC32 and compute SHA-256 in memory
+  packvector integrate [status|install|uninstall]  Install or remove OS file-manager right-click menus
   packvector desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
 }
 
@@ -252,5 +271,316 @@ func runHash(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", r.Status, r.ActualCRC, r.SHA256, r.Bytes, r.Path)
 	}
 	_ = tw.Flush()
+	return 0
+}
+
+func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pwd := fs.String("p", "", "archive password")
+	enc := fs.String("charset", charset.EncodingAuto, "filename encoding override")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector test [-p password] [-charset enc] <archive>")
+		return 2
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
+		fmt.Fprintf(stderr, "packvector test: %v\n", err)
+		return 1
+	}
+	if *enc != "" {
+		sess.SetCharset(*enc)
+	}
+
+	res, err := sess.TestActiveIntegrity(ctx, nil, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector test: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Tested %d files (%d bytes verified, %d CRC-32 checked) in %s\n",
+		res.TestedFiles, res.VerifiedBytes, res.CRCChecked, res.Elapsed.Round(1e5))
+	if len(res.FailedEntries) > 0 {
+		for _, fail := range res.FailedEntries {
+			fmt.Fprintf(stderr, "  FAIL: %s\n", fail)
+		}
+		return 1
+	}
+	fmt.Fprintln(stdout, "OK: all entries decompressed and verified cleanly")
+	return 0
+}
+
+func runInfo(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("info", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pwd := fs.String("p", "", "archive password")
+	computeSHA := fs.Bool("sha256", false, "compute physical container SHA-256 digest")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector info [-p password] [-sha256] <archive>")
+		return 2
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
+		fmt.Fprintf(stderr, "packvector info: %v\n", err)
+		return 1
+	}
+	info, ok := sess.InspectPhysicalInfo(*computeSHA)
+	if !ok {
+		fmt.Fprintln(stderr, "packvector info: unable to inspect archive metadata")
+		return 1
+	}
+	meta, _, _, _ := sess.ActiveLayerMeta()
+
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(tw, "Archive:\t%s\n", info.Name)
+	fmt.Fprintf(tw, "Format:\t%s\n", info.FormatID)
+	fmt.Fprintf(tw, "Topology:\t%s\n", info.Topology)
+	fmt.Fprintf(tw, "Charset:\t%s\n", info.Charset)
+	fmt.Fprintf(tw, "Entries:\t%d total (%d files, %d folders)\n", info.TotalEntries, info.RegularFiles, info.TotalDirs)
+	fmt.Fprintf(tw, "Raw Bytes:\t%d\n", info.TotalUncompressed)
+	fmt.Fprintf(tw, "Compressed:\t%d (saved %.1f%%)\n", info.TotalCompressed, info.SavedPercent)
+	if info.FileSize > 0 {
+		fmt.Fprintf(tw, "Disk Size:\t%d\n", info.FileSize)
+	}
+	fmt.Fprintf(tw, "Encrypted:\t%d entries (header_encrypted=%v)\n", info.EncryptedEntries, info.HeaderEncrypted)
+	if info.IsMultiVolume {
+		fmt.Fprintf(tw, "Multi-Volume:\ttrue (%d volumes)\n", info.VolumeCount)
+	} else {
+		fmt.Fprintf(tw, "Multi-Volume:\tfalse\n")
+	}
+	if info.IsSFX {
+		fmt.Fprintf(tw, "Self-Extracting:\ttrue (SFX stub detected)\n")
+	}
+	fmt.Fprintf(tw, "Writable:\t%v\n", info.WritableInPlace)
+	fmt.Fprintf(tw, "Security:\t%s (issues=%d)\n", meta.Audit.Level, len(meta.Audit.Issues))
+	if info.Comment != "" {
+		fmt.Fprintf(tw, "Comment:\t%s\n", info.Comment)
+	}
+	if info.ContainerSHA256 != "" {
+		fmt.Fprintf(tw, "SHA-256:\t%s\n", info.ContainerSHA256)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("convert", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("o", "", "output archive path")
+	srcPwd := fs.String("p", "", "source archive password")
+	outPwd := fs.String("out-p", "", "output AES-256 encryption password (for .zip)")
+	codecID := fs.String("codec", "", "output codec override (zstd, deflate, xz, gzip, lz4, bzip2, brotli)")
+	level := fs.Int("l", 5, "compression level (0..9)")
+	splitMB := fs.Int64("split-mb", 0, "split output into N MiB volume parts")
+	comment := fs.String("comment", "", "optional archive comment")
+	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector convert -o <output> [-p pass] [-out-p newpass] [-codec zstd] [-l 5] [-split-mb 0] <archive>")
+		return 2
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*srcPwd)); err != nil {
+		fmt.Fprintf(stderr, "packvector convert: open source: %v\n", err)
+		return 1
+	}
+
+	encMode := vfs.EncryptNone
+	var pwdBytes []byte
+	if *outPwd != "" {
+		encMode = vfs.EncryptAES256
+		pwdBytes = []byte(*outPwd)
+	}
+
+	res, err := sess.ConvertOrEncryptActive(ctx, engine.ConvertArchiveJob{
+		OutputPath: *outPath,
+		Comment:    *comment,
+		WriteOpts: vfs.WriteOptions{
+			CodecID:    *codecID,
+			Level:      *level,
+			Encryption: encMode,
+			Password:   pwdBytes,
+			SplitBytes: *splitMB << 20,
+		},
+	}, vfs.StaticPassword(*srcPwd), nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector convert: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Converted %d entries (%d raw bytes) -> %v\n",
+		res.EntriesCount, res.RawBytes, res.OutputFiles)
+	return 0
+}
+
+func runDiff(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pwd := fs.String("p", "", "shared archive password")
+	pwdA := fs.String("pa", "", "password for first archive")
+	pwdB := fs.String("pb", "", "password for second archive")
+	exitCode := fs.Bool("exit-code", false, "exit with status 1 if any differences are found")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 2 {
+		fmt.Fprintln(stderr, "usage: packvector diff [-p pass] [-pa passA] [-pb passB] [-exit-code] <archiveA> <archiveB>")
+		return 2
+	}
+
+	passA := *pwdA
+	if passA == "" {
+		passA = *pwd
+	}
+	passB := *pwdB
+	if passB == "" {
+		passB = *pwd
+	}
+
+	sessA := engine.NewSession()
+	defer sessA.Close()
+	if err := sessA.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(passA)); err != nil {
+		fmt.Fprintf(stderr, "packvector diff: open %s: %v\n", fs.Arg(0), err)
+		return 1
+	}
+
+	sessB := engine.NewSession()
+	defer sessB.Close()
+	if err := sessB.OpenRootFile(ctx, fs.Arg(1), vfs.StaticPassword(passB)); err != nil {
+		fmt.Fprintf(stderr, "packvector diff: open %s: %v\n", fs.Arg(1), err)
+		return 1
+	}
+
+	report, err := engine.DiffSessions(sessA, sessB)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector diff: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "Diff %s -> %s | Added: %d | Removed: %d | Modified: %d | Unchanged: %d | Net Delta: %+d B\n",
+		fs.Arg(0), fs.Arg(1), report.Added, report.Removed, report.Modified, report.Unchanged, report.NetSizeDelta)
+	if report.HasChanges() {
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		for _, ch := range report.Entries {
+			var op string
+			switch ch.Kind {
+			case engine.DiffAdded:
+				op = "+"
+			case engine.DiffRemoved:
+				op = "-"
+			case engine.DiffModified:
+				op = "~"
+			default:
+				continue
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", op, ch.Path, ch.Detail)
+		}
+		_ = tw.Flush()
+	}
+	if *exitCode && report.HasChanges() {
+		return 1
+	}
+	return 0
+}
+
+func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pwd := fs.String("p", "", "archive password")
+	useRegex := fs.Bool("regex", false, "interpret pattern as regular expression")
+	caseSensitive := fs.Bool("case", false, "case-sensitive match")
+	onlyEnc := fs.Bool("encrypted", false, "only match encrypted entries")
+	onlyNested := fs.Bool("nested", false, "only match nested archive entries")
+	extFilter := fs.String("ext", "", "comma-separated extension filter (e.g. .go,.yaml)")
+	scope := fs.String("type", "all", "entry filter: all, files, dirs")
+	if err := fs.Parse(args); err != nil || fs.NArg() < 2 {
+		fmt.Fprintln(stderr, "usage: packvector search [-p pass] [-regex] [-case] [-encrypted] [-nested] [-ext .go,.md] [-type all|files|dirs] <pattern> <archive>")
+		return 2
+	}
+
+	pattern := fs.Arg(0)
+	archivePath := fs.Arg(1)
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, archivePath, vfs.StaticPassword(*pwd)); err != nil {
+		fmt.Fprintf(stderr, "packvector search: %v\n", err)
+		return 1
+	}
+
+	res := sess.SearchActive(engine.SearchOptions{
+		Query:         pattern,
+		UseRegex:      *useRegex,
+		CaseSensitive: *caseSensitive,
+		Scope:         engine.SearchEntryScope(strings.ToLower(*scope)),
+		OnlyEncrypted: *onlyEnc,
+		OnlyNested:    *onlyNested,
+		ExtFilter:     *extFilter,
+	})
+	if res.QueryError != "" {
+		fmt.Fprintf(stderr, "packvector search: %s\n", res.QueryError)
+		return 2
+	}
+
+	fmt.Fprintf(stdout, "Matched %d entries (%d B) in %s\n", res.TotalMatched, res.TotalBytes, res.Elapsed.Round(1e3))
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	for _, m := range res.Matches {
+		kind := "FILE"
+		if m.Row.IsDir {
+			kind = "DIR"
+		}
+		fmt.Fprintf(tw, "%s\t%10d\t%s\t%s\n", kind, m.Row.RawSize, m.Row.Method, m.Row.FullPath)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func runIntegrate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("integrate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	execOverride := fs.String("exec", "", "override packvector binary path in generated context menus")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(stderr, "usage: packvector integrate [-exec /path/to/packvector] [status|install|uninstall]")
+		return 2
+	}
+
+	action := "status"
+	if fs.NArg() > 0 {
+		action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+
+	var (
+		rep platform.IntegrationReport
+		err error
+	)
+	switch action {
+	case "status":
+		rep = platform.ContextMenuStatus()
+	case "install":
+		rep, err = platform.InstallContextMenus(*execOverride)
+	case "uninstall", "remove":
+		rep, err = platform.UninstallContextMenus()
+	default:
+		fmt.Fprintf(stderr, "packvector integrate: unknown action %q (use status, install, or uninstall)\n", action)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector integrate %s: %v\n", action, err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "Platform: %s\nBinary:   %s\nInstalled: %d/%d\n",
+		rep.Platform, rep.ExecPath, rep.InstalledCount(), len(rep.Targets))
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	for _, t := range rep.Targets {
+		state := "NOT_INSTALLED"
+		if t.Installed {
+			state = "INSTALLED"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", state, t.Name, t.Path)
+	}
+	_ = tw.Flush()
+	for _, note := range rep.Notes {
+		fmt.Fprintf(stdout, "Note: %s\n", note)
+	}
 	return 0
 }

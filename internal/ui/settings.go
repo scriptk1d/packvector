@@ -6,7 +6,6 @@ package ui
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,17 +14,20 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/scriptk1d/nothing/badge"
 	"github.com/scriptk1d/nothing/feedback"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
 	"github.com/scriptk1d/nothing/theme"
 
 	"github.com/scriptk1d/packvector/internal/charset"
+	"github.com/scriptk1d/packvector/internal/i18n"
 	"github.com/scriptk1d/packvector/internal/security"
 )
 
 // UserSettings represents persistent user preferences stored as JSON in os.UserConfigDir()/packvector/settings.json.
 type UserSettings struct {
+	Language       string `json:"language"`
 	ThemeName      string `json:"theme_name"`
 	ZoomPercent    int    `json:"zoom_percent"`
 	DefaultPreview string `json:"default_preview"`
@@ -50,6 +52,7 @@ type UserSettings struct {
 // DefaultUserSettings returns clean out-of-the-box defaults for PackVector.
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
+		Language:       i18n.LangEN,
 		ThemeName:      "Catppuccin Mocha",
 		ZoomPercent:    100,
 		DefaultPreview: "collapsed",
@@ -89,6 +92,9 @@ func LoadSettingsFromFile(filePath string) UserSettings {
 		return cfg
 	}
 	_ = json.Unmarshal(raw, &cfg)
+	if cfg.Language == "" {
+		cfg.Language = i18n.LangEN
+	}
 	if cfg.ZoomPercent < 70 || cfg.ZoomPercent > 200 {
 		cfg.ZoomPercent = 100
 	}
@@ -144,6 +150,7 @@ func (wb *Workbench) SnapshotUserSettings() UserSettings {
 	}
 	auditLim, _ := strconv.Atoi(wb.SettingDeepAuditLimit.Peek())
 	return UserSettings{
+		Language:       wb.Language.Peek(),
 		ThemeName:      wb.ThemeMgr.Name.Peek(),
 		ZoomPercent:    wb.ZoomCtrl.Percent.Peek(),
 		DefaultPreview: wb.SettingDefaultPreview.Peek(),
@@ -165,6 +172,15 @@ func (wb *Workbench) SnapshotUserSettings() UserSettings {
 
 // ApplyLoadedSettings pushes a UserSettings snapshot into Workbench signals and engine runtime preferences.
 func (wb *Workbench) ApplyLoadedSettings(cfg UserSettings) {
+	if cfg.Language != "" {
+		wb.Language.Set(i18n.Normalize(cfg.Language))
+		if wb.Session == nil || !wb.Session.HasActive() {
+			wb.StatusText.Set(wb.tPeek("status.ready"))
+		}
+		if wb.PreviewKind != nil && wb.PreviewKind.Peek() == PreviewEmpty {
+			wb.PreviewTitle.Set(wb.tPeek("preview.no_selection"))
+		}
+	}
 	if cfg.ThemeName != "" {
 		wb.ThemeMgr.SetByName(cfg.ThemeName)
 	}
@@ -224,7 +240,7 @@ func (wb *Workbench) ApplyAndSaveSettings() {
 func (wb *Workbench) ResetSettingsToDefaults() {
 	wb.ApplyLoadedSettings(DefaultUserSettings())
 	wb.ApplyAndSaveSettings()
-	wb.ToastMgr.Push("Settings Reset", "Restored default PackVector configuration", feedback.ToneSuccess)
+	wb.ToastMgr.Push(wb.tPeek("toast.settings_reset.title"), wb.tPeek("toast.settings_reset.msg"), feedback.ToneSuccess)
 }
 
 func (wb *Workbench) buildConflictResolver() security.ConflictResolver {
@@ -282,20 +298,43 @@ func (wb *Workbench) renderSettingsView() {
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Icon(icons.Settings).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
-				ui.Text("PackVector Settings & Preferences").
+				ui.Text(func() string { return wb.t("settings.title") }).
 					Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-				renderSquareToolbarButton("Reset Defaults", "Restore factory defaults", icons.Refresh, false, func() {
-					wb.ResetSettingsToDefaults()
-				})
-				renderSquareToolbarButton("Back to Browser", "Return to Archive Browser (Ctrl+1)", icons.ArrowLeft, true, func() {
-					wb.ApplyWorkspacePreset(ViewBrowser)
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					renderSquareToolbarButton(wb.tPeek("settings.reset_defaults"), wb.tPeek("settings.reset_defaults"), icons.Refresh, false, func() {
+						wb.ResetSettingsToDefaults()
+					})
+					ui.ButtonBase().
+						Label("Close Settings").
+						Tooltip(wb.tPeek("settings.back_browser")+" (Esc)").
+						OnClick(func() { wb.CloseDockedPane(PaneSettings) }).
+						Style(
+							s.Height(28),
+							s.Padding(0, 9),
+							s.Gap(5),
+							s.Radius(0),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.BorderStrong),
+							s.TextColor(s.Palette.Text),
+							s.Hover(s.Background(s.Palette.Danger.Alpha(0.16)), s.BorderColor(s.Palette.Danger), s.TextColor(s.Palette.Danger)),
+							s.Cursor(s.CursorPointer),
+							s.Shrink(0),
+						).
+						Children(func() {
+							ui.Icon(icons.Close).Style(s.Width(12), s.Height(12), s.Shrink(0))
+							ui.Text(wb.tPeek("settings.back_browser")).Style(s.FontSize(11), s.FontWeight(s.Medium), s.SingleLine(true))
+						})
 				})
 			})
 		})
 
-		// Bounded Scrollable Settings Cards (fixed finite card count: < 50 nodes total, zero data loops!)
+		// Bounded Scrollable Settings Cards (fixed finite card count: < 60 nodes total, zero data loops!)
 		ui.ScrollView().Style(
 			s.Width(s.Fill),
 			s.Height(0),
@@ -303,223 +342,292 @@ func (wb *Workbench) renderSettingsView() {
 			s.MinHeight(0),
 			s.Padding(12, 14),
 		).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-				// 1. Appearance & Workspace Behavior
-				renderSquareSectionCard(
-					"1. Interface, Theme & Navigation",
-					"Customize color theme, DPI scaling, parent row navigation, and inspector docking",
-					icons.Display,
-					nil,
-					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							renderSettingControlRow("Color Theme", "Active GPU palette across all docked and floating panels", func() {
-								var themeOpts []input.SelectOption
-								for _, name := range theme.Featured() {
-									themeOpts = append(themeOpts, input.SelectOption{Key: name, Label: name})
-								}
-								themeSig := ui.NewSignal(wb.ThemeMgr.Name.Peek())
-								input.Select(themeOpts, themeSig, input.SelectOptions{
-									Width:  190,
-									Height: 26,
-									OnChange: func(chosen string) {
-										wb.ThemeMgr.SetByName(chosen)
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+					// 1. Appearance, Language & Workspace Behavior
+					renderSquareSectionCard(
+						wb.tPeek("settings.sec1.title"),
+						wb.tPeek("settings.sec1.desc"),
+						icons.Display,
+						nil,
+						func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								renderSettingControlRow(wb.tPeek("settings.lang.title"), wb.tPeek("settings.lang.desc"), func() {
+									opts := []input.SegmentOption{
+										{Key: i18n.LangAuto, Label: wb.tPeek("menu.lang.auto")},
+									}
+									for _, lang := range i18n.SupportedLanguages() {
+										opts = append(opts, input.SegmentOption{Key: lang.Code, Label: lang.NativeName})
+									}
+									renderSquareSegmented(opts, wb.Language, func(chosen string) {
+										wb.SetLanguage(chosen)
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.theme.title"), wb.tPeek("settings.theme.desc"), func() {
+									var themeOpts []input.SelectOption
+									for _, name := range theme.Featured() {
+										themeOpts = append(themeOpts, input.SelectOption{Key: name, Label: name})
+									}
+									themeSig := ui.NewSignal(wb.ThemeMgr.Name.Peek())
+									input.Select(themeOpts, themeSig, input.SelectOptions{
+										Width:  190,
+										Height: 26,
+										OnChange: func(chosen string) {
+											wb.ThemeMgr.SetByName(chosen)
+											wb.ApplyAndSaveSettings()
+										},
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.zoom.title"), wb.tPeek("settings.zoom.desc"), func() {
+									zoomSig := ui.NewSignal(strconv.Itoa(wb.ZoomCtrl.Percent.Peek()))
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "85", Label: "85%"},
+										{Key: "100", Label: "100%"},
+										{Key: "115", Label: "115%"},
+										{Key: "125", Label: "125%"},
+										{Key: "150", Label: "150%"},
+									}, zoomSig, func(v string) {
+										if pct, err := strconv.Atoi(v); err == nil {
+											wb.ZoomCtrl.Set(pct)
+											wb.ApplyAndSaveSettings()
+										}
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.preview.title"), wb.tPeek("settings.preview.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "collapsed", Label: wb.tPeek("settings.preview.collapsed")},
+										{Key: "dock_right", Label: wb.tPeek("settings.preview.dock_right")},
+										{Key: "float", Label: wb.tPeek("settings.preview.float")},
+									}, wb.SettingDefaultPreview, func(_ string) {
 										wb.ApplyAndSaveSettings()
-									},
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.parent.title"), wb.tPeek("settings.parent.desc"), func() {
+									renderSquareSwitch(wb.SettingShowParentRow, wb.tPeek("settings.enabled"), func(_ bool) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.confirm_del.title"), wb.tPeek("settings.confirm_del.desc"), func() {
+									renderSquareSwitch(wb.SettingConfirmDelete, wb.tPeek("settings.confirm"), func(_ bool) {
+										wb.ApplyAndSaveSettings()
+									})
 								})
 							})
+						},
+						s.Width(s.Fill),
+					)
 
-							renderSettingControlRow("Interface Scale (Zoom)", "Adjust text and control density (Ctrl++ / Ctrl+- / Ctrl+0)", func() {
-								zoomSig := ui.NewSignal(strconv.Itoa(wb.ZoomCtrl.Percent.Peek()))
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "85", Label: "85%"},
-									{Key: "100", Label: "100%"},
-									{Key: "115", Label: "115%"},
-									{Key: "125", Label: "125%"},
-									{Key: "150", Label: "150%"},
-								}, zoomSig, func(v string) {
-									if pct, err := strconv.Atoi(v); err == nil {
-										wb.ZoomCtrl.Set(pct)
+					// 2. Extraction & Performance
+					renderSquareSectionCard(
+						wb.tPeek("settings.sec2.title"),
+						wb.tPeek("settings.sec2.desc"),
+						icons.Cpu,
+						nil,
+						func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								renderSettingControlRow(wb.tPeek("settings.smartroot.title"), wb.tPeek("settings.smartroot.desc"), func() {
+									renderSquareSwitch(wb.ExtractSmartRoot, wb.tPeek("settings.smartroot.on"), func(_ bool) {
 										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.conflict.title"), wb.tPeek("settings.conflict.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "overwrite", Label: wb.tPeek("settings.conflict.overwrite")},
+										{Key: "skip", Label: wb.tPeek("settings.conflict.skip")},
+										{Key: "autorename", Label: wb.tPeek("settings.conflict.autorename")},
+									}, wb.SettingConflictPolicy, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.threads.title"), wb.tPeek("settings.threads.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "0", Label: wb.tPeek("settings.threads.auto")},
+										{Key: "2", Label: "2"},
+										{Key: "4", Label: "4"},
+										{Key: "8", Label: "8"},
+										{Key: "16", Label: "16"},
+									}, wb.SettingWorkerThreads, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.bomb.title"), wb.tPeek("settings.bomb.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "100", Label: "100x"},
+										{Key: "200", Label: "200x"},
+										{Key: "500", Label: "500x"},
+										{Key: "1000", Label: "1000x"},
+									}, wb.SettingBombRatio, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+							})
+						},
+						s.Width(s.Fill),
+					)
+
+					// 3. Archive Creation Defaults
+					renderSquareSectionCard(
+						wb.tPeek("settings.sec3.title"),
+						wb.tPeek("settings.sec3.desc"),
+						icons.ArchiveZip,
+						nil,
+						func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								renderSettingControlRow(wb.tPeek("settings.format.title"), wb.tPeek("settings.format.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "tar.zst", Label: ".tar.zst"},
+										{Key: "zip", Label: ".zip"},
+										{Key: "zip.zst", Label: ".zip (Zstd)"},
+										{Key: "tar.xz", Label: ".tar.xz"},
+										{Key: "tar.gz", Label: ".tar.gz"},
+									}, wb.SettingDefaultFormat, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.speed.title"), wb.tPeek("settings.speed.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "fast", Label: wb.tPeek("settings.speed.fast")},
+										{Key: "balanced", Label: wb.tPeek("settings.speed.balanced")},
+										{Key: "ultra", Label: wb.tPeek("settings.speed.ultra")},
+									}, wb.SettingDefaultSpeed, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.split.title"), wb.tPeek("settings.split.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "0", Label: wb.tPeek("settings.split.single")},
+										{Key: "100M", Label: "100 MB"},
+										{Key: "700M", Label: "700 MB"},
+										{Key: "2G", Label: "2 GB"},
+										{Key: "4G", Label: "4 GB"},
+									}, wb.SettingDefaultSplit, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+							})
+						},
+						s.Width(s.Fill),
+					)
+
+					// 4. Security Check & Filename Encoding
+					renderSquareSectionCard(
+						wb.tPeek("settings.sec4.title"),
+						wb.tPeek("settings.sec4.desc"),
+						icons.Shield,
+						nil,
+						func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								renderSettingControlRow(wb.tPeek("settings.charset.title"), wb.tPeek("settings.charset.desc"), func() {
+									var encOpts []input.SelectOption
+									for _, name := range charset.SupportedEncodings() {
+										encOpts = append(encOpts, input.SelectOption{Key: name, Label: name})
+									}
+									input.Select(encOpts, wb.SettingDefaultCharset, input.SelectOptions{
+										Width:  160,
+										Height: 26,
+										OnChange: func(_ string) {
+											wb.ApplyAndSaveSettings()
+										},
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.autoscan.title"), wb.tPeek("settings.autoscan.desc"), func() {
+									renderSquareSwitch(wb.SettingAutoScanYAML, wb.tPeek("settings.enabled"), func(_ bool) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.strict.title"), wb.tPeek("settings.strict.desc"), func() {
+									renderSquareSwitch(wb.SettingStrictThreats, wb.tPeek("settings.enabled"), func(_ bool) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								renderSettingControlRow(wb.tPeek("settings.auditcap.title"), wb.tPeek("settings.auditcap.desc"), func() {
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "500", Label: "500"},
+										{Key: "2000", Label: "2,000"},
+										{Key: "10000", Label: "10,000"},
+										{Key: "0", Label: wb.tPeek("settings.auditcap.unlimited")},
+									}, wb.SettingDeepAuditLimit, func(_ string) {
+										wb.ApplyAndSaveSettings()
+									})
+								})
+
+								if wb.SettingsPath != "" {
+									ui.Text(filepath.Base(wb.SettingsPath)).
+										Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+								}
+							})
+						},
+						s.Width(s.Fill),
+					)
+
+					// 5. Cross-Platform File Manager Context Menu Integration
+					renderSquareSectionCard(
+						wb.tPeek("settings.sec5.title"),
+						wb.tPeek("settings.sec5.desc"),
+						icons.Explorer,
+						func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+								renderSquareHeaderBtn(wb.tPeek("settings.sec5.refresh"), icons.Refresh, wb.tPeek("settings.sec5.refresh.tip"), func() {
+									wb.RefreshIntegrationStatus()
+								})
+								renderSquareToolbarButton(wb.tPeek("settings.sec5.uninstall"), wb.tPeek("settings.sec5.uninstall.tip"), icons.Trash, false, func() {
+									wb.UninstallSystemIntegration()
+								})
+								renderSquareToolbarButton(wb.tPeek("settings.sec5.install"), wb.tPeek("settings.sec5.install.tip"), icons.Check, true, func() {
+									wb.InstallSystemIntegration()
+								})
+							})
+						},
+						func() {
+							ui.Dynamic(func() {
+								_ = wb.Language.Get()
+								rep := wb.IntegrationStatus.Get()
+								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+									ui.Text(wb.tPeek("settings.sec5.platform_info", rep.Platform, rep.ExecPath)).
+										Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+									for _, tgt := range rep.Targets {
+										tCopy := tgt
+										ui.Row().Style(
+											s.Width(s.Fill),
+											s.Padding(6, 8),
+											s.Gap(10),
+											s.Align(s.Center),
+											s.Justify(s.SpaceBetween),
+											s.Background(s.Palette.Background),
+											s.BorderWidth(1),
+											s.BorderColor(s.Palette.Border),
+										).Children(func() {
+											ui.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(0)).Children(func() {
+												ui.Text(tCopy.Name).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+												ui.Text(tCopy.Detail).Style(s.FontSize(9.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+											})
+											if tCopy.Installed {
+												badge.Pill(wb.tPeek("settings.sec5.installed"), badge.ToneSuccess)
+											} else {
+												badge.Pill(wb.tPeek("settings.sec5.not_installed"), badge.ToneNeutral)
+											}
+										})
 									}
 								})
 							})
-
-							renderSettingControlRow("Default Preview Inspector", "Preferred layout when opening the file preview inspector", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "collapsed", Label: "Collapsed"},
-									{Key: "dock_right", Label: "Dock Right"},
-									{Key: "float", Label: "Floating Window"},
-								}, wb.SettingDefaultPreview, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Show '..' Parent Folder Row", "Display double-clickable '..' row at top of subfolders and nested archives", func() {
-								renderSquareSwitch(wb.SettingShowParentRow, "Enabled", func(_ bool) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Confirm Archive Deletions", "Prompt for confirmation before deleting entries from an archive", func() {
-								renderSquareSwitch(wb.SettingConfirmDelete, "Confirm", func(_ bool) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-						})
-					},
-					s.Width(s.Fill),
-				)
-
-				// 2. Extraction, Concurrency & Bomb Protection
-				renderSquareSectionCard(
-					"2. Extraction & Multi-Core Performance",
-					"Configure SmartRoot anti-scatter, conflict resolution, CPU concurrency, and decompression-bomb limits",
-					icons.Cpu,
-					nil,
-					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							renderSettingControlRow("SmartRoot Anti-Scatter Guard", "Automatically wrap multi-root archives in a clean subfolder on Extract Here", func() {
-								renderSquareSwitch(wb.ExtractSmartRoot, "SmartRoot ON", func(_ bool) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Existing File Conflict Policy", "How extraction handles files that already exist in destination folder", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "overwrite", Label: "Overwrite"},
-									{Key: "skip", Label: "Skip Existing"},
-									{Key: "autorename", Label: "Auto-Rename"},
-								}, wb.SettingConflictPolicy, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Parallel Worker Threads", "CPU threads used for parallel extraction, compression, and stream auditing", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "0", Label: "Auto (All Cores)"},
-									{Key: "2", Label: "2"},
-									{Key: "4", Label: "4"},
-									{Key: "8", Label: "8"},
-									{Key: "16", Label: "16"},
-								}, wb.SettingWorkerThreads, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Decompression Bomb Threshold", "Flag or block entries whose expansion ratio exceeds this multiplier", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "100", Label: "100x"},
-									{Key: "200", Label: "200x"},
-									{Key: "500", Label: "500x"},
-									{Key: "1000", Label: "1000x"},
-								}, wb.SettingBombRatio, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-						})
-					},
-					s.Width(s.Fill),
-				)
-
-				// 3. Packing, Conversion & Split Volumes
-				renderSquareSectionCard(
-					"3. Compression & Encryption Defaults",
-					"Default container format, codec speed, and split-volume size for new or converted archives",
-					icons.ArchiveZip,
-					nil,
-					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							renderSettingControlRow("Default Archive Format", "Pre-selected format when opening Create Archive or Convert dialog", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "tar.zst", Label: ".tar.zst"},
-									{Key: "zip", Label: ".zip"},
-									{Key: "zip.zst", Label: ".zip (Zstd)"},
-									{Key: "tar.xz", Label: ".tar.xz"},
-									{Key: "tar.gz", Label: ".tar.gz"},
-								}, wb.SettingDefaultFormat, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Default Compression Speed", "Tradeoff between multi-core throughput and compression ratio", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "fast", Label: "Fast"},
-									{Key: "balanced", Label: "Balanced"},
-									{Key: "ultra", Label: "Max Ratio"},
-								}, wb.SettingDefaultSpeed, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Default Split Volume Size", "Split large created archives into numbered multi-volume parts (.001, .002...)", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "0", Label: "Single File"},
-									{Key: "100M", Label: "100 MB"},
-									{Key: "700M", Label: "700 MB"},
-									{Key: "2G", Label: "2 GB"},
-									{Key: "4G", Label: "4 GB"},
-								}, wb.SettingDefaultSplit, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-						})
-					},
-					s.Width(s.Fill),
-				)
-
-				// 4. Security Audit & Legacy Charset Defaults
-				renderSquareSectionCard(
-					"4. YAML Security Audit & Filename Charset",
-					"Configure pre-flight YAML rule scanning, strict threat confinement, and legacy filename encoding",
-					icons.Shield,
-					nil,
-					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							renderSettingControlRow("Default Filename Encoding", "Automatic charset detector or forced legacy codepage when opening archives", func() {
-								var encOpts []input.SelectOption
-								for _, name := range charset.SupportedEncodings() {
-									encOpts = append(encOpts, input.SelectOption{Key: name, Label: name})
-								}
-								input.Select(encOpts, wb.SettingDefaultCharset, input.SelectOptions{
-									Width:  160,
-									Height: 26,
-									OnChange: func(_ string) {
-										wb.ApplyAndSaveSettings()
-									},
-								})
-							})
-
-							renderSettingControlRow("Auto-Scan YAML Metadata Rules", "Evaluate static pre-flight and YAML path/extension rules immediately on open", func() {
-								renderSquareSwitch(wb.SettingAutoScanYAML, "Auto-Scan", func(_ bool) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Strict Threat Extraction Gate", "Skip or block flagged high-risk entries automatically during extraction", func() {
-								renderSquareSwitch(wb.SettingStrictThreats, "Strict Gate", func(_ bool) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							renderSettingControlRow("Deep Stream Audit File Cap", "Maximum regular files scanned per deep stream audit pass", func() {
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "500", Label: "500"},
-									{Key: "2000", Label: "2,000"},
-									{Key: "10000", Label: "10,000"},
-									{Key: "0", Label: "Unlimited"},
-								}, wb.SettingDeepAuditLimit, func(_ string) {
-									wb.ApplyAndSaveSettings()
-								})
-							})
-
-							if wb.SettingsPath != "" {
-								ui.Text(fmt.Sprintf("Configuration persisted automatically to: %s", filepath.Base(wb.SettingsPath))).
-									Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
-							}
-						})
-					},
-					s.Width(s.Fill),
-				)
+						},
+						s.Width(s.Fill),
+					)
+				})
 			})
 		})
 	})

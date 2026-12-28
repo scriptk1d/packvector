@@ -16,6 +16,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing/layout"
 
+	"github.com/scriptk1d/packvector/internal/engine"
+	"github.com/scriptk1d/packvector/internal/i18n"
 	pvui "github.com/scriptk1d/packvector/internal/ui"
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/brotli"
@@ -86,7 +88,7 @@ func TestCleanStartupComposablePanelsAndNestedDrill(t *testing.T) {
 			checkWB.Session.Close()
 			t.Fatalf("width=%.0f: missing Welcome Drop Card bounds", winW)
 		}
-		labels := []string{"Open Archive...", "Create Archive...", "Security Rules (YAML)", "Settings"}
+		labels := []string{"Open Archive...", "Create Archive...", "Security Rules", "Settings"}
 		rects := make([]ui.Rect, 0, len(labels))
 		for _, lbl := range labels {
 			r, found := checkTester.Find(lbl)
@@ -158,8 +160,11 @@ func TestCleanStartupComposablePanelsAndNestedDrill(t *testing.T) {
 		t.Fatal("expected Preview Inspector to collapse cleanly")
 	}
 
-	// 4. Switch to Structure Analytics (verify NO topology DAG, and Largest Files ranking is present).
-	pointerClickText(t, tester, "Structure")
+	// 4. Switch to Storage Analysis via bottom-right status bar icon button (verify Largest Files ranking is present).
+	if err := tester.Click("Storage Analysis Button"); err != nil {
+		t.Fatalf("click bottom-right Storage Analysis icon button: %v", err)
+	}
+	tester.Frame()
 	if wb.ActiveView.Peek() != pvui.ViewStructure {
 		t.Fatalf("expected ActiveView=structure, got %q", wb.ActiveView.Peek())
 	}
@@ -167,8 +172,9 @@ func TestCleanStartupComposablePanelsAndNestedDrill(t *testing.T) {
 		t.Fatal("expected Largest Files analytics table in Structure view")
 	}
 
-	// 5. Switch to YAML Malware & Security Audit and run multi-core stream scan.
-	pointerClickText(t, tester, "Audit")
+	// 5. Switch to Security Check and run multi-core stream scan.
+	wb.ApplyWorkspacePreset(pvui.ViewAudit)
+	tester.Frame()
 	if wb.ActiveView.Peek() != pvui.ViewAudit {
 		t.Fatalf("expected ActiveView=audit, got %q", wb.ActiveView.Peek())
 	}
@@ -178,7 +184,7 @@ func TestCleanStartupComposablePanelsAndNestedDrill(t *testing.T) {
 	}
 
 	// 6. Switch back to Browser, click 'tree-dir:bundles' in virtualized tree, and double-click 'rootfs.tar.zst'.
-	pointerClickText(t, tester, "Browser")
+	wb.ApplyWorkspacePreset(pvui.ViewBrowser)
 	tester.Frame()
 	if err := tester.Click("tree-dir:bundles"); err != nil {
 		t.Fatalf("click tree-dir:bundles in virtualized tree: %v", err)
@@ -270,11 +276,11 @@ func TestToolbarBreadcrumbNoOcclusionAtStandardAndNarrowWidths(t *testing.T) {
 			wb.RenderRootView()
 		}, width, 640)
 
-		packRect, ok := tester.Find("Pack")
+		moreRect, ok := tester.Find("Archive Tools")
 		if !ok {
 			tester.Close()
 			wb.Session.Close()
-			t.Fatalf("width=%.0f: missing Pack button", width)
+			t.Fatalf("width=%.0f: missing Archive Tools button", width)
 		}
 		upRect, ok := tester.Find("Up")
 		if !ok {
@@ -288,16 +294,16 @@ func TestToolbarBreadcrumbNoOcclusionAtStandardAndNarrowWidths(t *testing.T) {
 			wb.Session.Close()
 			t.Fatalf("width=%.0f: missing UTF-8 charset pill in breadcrumb bar", width)
 		}
-		filterRect, ok := tester.Find("Filter *.ext or path...")
+		filterRect, ok := tester.Find("Filter current folder...")
 		if !ok {
 			tester.Close()
 			wb.Session.Close()
 			t.Fatalf("width=%.0f: missing Filter search input", width)
 		}
 
-		if upRect.X <= packRect.X+packRect.W {
-			t.Errorf("width=%.0f: breadcrumb Up button (x=%.1f) overlaps Pack button (right=%.1f)",
-				width, upRect.X, packRect.X+packRect.W)
+		if upRect.X <= moreRect.X+moreRect.W {
+			t.Errorf("width=%.0f: breadcrumb Up button (x=%.1f) overlaps Archive Tools button (right=%.1f)",
+				width, upRect.X, moreRect.X+moreRect.W)
 		}
 		if utf8Rect.X+utf8Rect.W+8 > filterRect.X {
 			t.Errorf("width=%.0f: UTF-8 badge (right=%.1f) is clipped or too close to Filter box (x=%.1f)",
@@ -405,7 +411,7 @@ func TestNavigationBackUpMouseSideButtonsParentRowAndContextMenus(t *testing.T) 
 	if err := tester.RightClick("tree-dir:bundles"); err != nil {
 		t.Fatalf("RightClick tree-dir:bundles: %v", err)
 	}
-	pointerClickText(t, tester, "Audit Only This Folder (YAML Scan)")
+	pointerClickText(t, tester, "Security Check This Folder")
 	tester.Frame()
 	if wb.ActiveView.Peek() != pvui.ViewAudit || wb.AuditScope.Peek() != "bundles" {
 		t.Fatalf("expected right-click scoped audit to switch to Audit scoped to 'bundles', got view=%q scope=%q",
@@ -458,9 +464,10 @@ func TestZeroFreeze10000FindingsAuditAndFloatDockRestore(t *testing.T) {
 	}, 1360, 840)
 	defer tester.Close()
 
-	// 1. Click Audit on 10,000+ findings — MUST stay virtualized and complete in well under 250ms!
+	// 1. Open Audit on 10,000+ findings — MUST stay virtualized and complete in well under 250ms!
 	t0 := time.Now()
-	pointerClickText(t, tester, "Audit")
+	wb.ApplyWorkspacePreset(pvui.ViewAudit)
+	tester.Frame()
 	auditMountDur := time.Since(t0)
 	if auditMountDur > 300*time.Millisecond {
 		t.Fatalf("Audit view took %s on 10,000 findings (expected virtualized < 300ms)", auditMountDur)
@@ -508,8 +515,8 @@ func TestZeroFreeze10000FindingsAuditAndFloatDockRestore(t *testing.T) {
 	wb.EnableDiskSettingsPersistence(cfgPath)
 	wb.ApplyWorkspacePreset(pvui.ViewSettings)
 	tester.Frame()
-	if _, ok := tester.Find("PackVector Settings & Preferences"); !ok {
-		t.Fatal("expected Settings panel header to render")
+	if _, ok := tester.Find("Close Settings"); !ok {
+		t.Fatal("expected Settings panel header with Close button to render")
 	}
 
 	// Verify square toggle switches slide horizontally between left (OFF) and right (ON), never stuck centered.
@@ -647,5 +654,650 @@ func TestAsyncPreviewCompletesAfterWorkerContextRelease(t *testing.T) {
 
 	if bad := tester.OwnedWrites(); len(bad) > 0 {
 		t.Fatalf("unexpected off-thread signal writes during async preview: %v", bad)
+	}
+}
+
+func TestToolsMenuStorageIconAndVisualTransferProgressSpeedHUD(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	if err := wb.MountSampleArchive(); err != nil {
+		t.Fatalf("mount sample archive: %v", err)
+	}
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Verify TitleBar has 'Tools' menu and NO 'Themes' menu.
+	if _, ok := tester.Find("Tools"); !ok {
+		t.Fatal("expected 'Tools' menu in top TitleBar")
+	}
+	if _, ok := tester.Find("Themes"); ok {
+		t.Fatal("expected 'Themes' menu removed from top TitleBar (moved into Settings)")
+	}
+
+	// 2. Verify bottom-right status bar has Storage Analysis icon button right beside Zoom (100%) and NO idle Transfers button.
+	if _, ok := tester.Find("Transfers"); ok {
+		t.Fatal("expected redundant idle 'Transfers' button removed from bottom status bar")
+	}
+	storageRect, ok := tester.Find("Storage Analysis Button")
+	if !ok {
+		t.Fatal("expected Storage Analysis icon button in bottom-right status bar")
+	}
+	zoomRect, ok := tester.Find("100%")
+	if !ok {
+		t.Fatal("expected bottom-right zoom indicator '100%'")
+	}
+	if storageRect.X >= zoomRect.X || zoomRect.X-(storageRect.X+storageRect.W) > 24 {
+		t.Fatalf("expected Storage Analysis icon directly next to Zoom indicator: storage=%+v zoom=%+v", storageRect, zoomRect)
+	}
+	if err := tester.Click("Storage Analysis Button"); err != nil {
+		t.Fatalf("click Storage Analysis Button: %v", err)
+	}
+	tester.Frame()
+	if wb.ActiveView.Peek() != pvui.ViewStructure {
+		t.Fatalf("expected ActiveView=structure after clicking bottom-right icon, got %q", wb.ActiveView.Peek())
+	}
+	if err := tester.Click("Storage Analysis Button"); err != nil {
+		t.Fatalf("toggle Storage Analysis Button back: %v", err)
+	}
+	tester.Frame()
+	if wb.ActiveView.Peek() != pvui.ViewBrowser {
+		t.Fatalf("expected ActiveView=browser after toggling bottom-right icon again, got %q", wb.ActiveView.Peek())
+	}
+
+	// 3. Verify live Visual Extract/Compress Progress Bar & Speed HUD + Status Bar Pill + Minimize/Restore + Cancel.
+	ctx, seq := wb.BeginTransfer("extract", "release-bundle.tar.zst", "-> /tmp/out", 200<<20, 420)
+	tester.Frame()
+	wb.UpdateTransferProgress(seq, engine.TelemetrySnapshot{
+		BytesDone:     90 << 20,
+		BytesTotal:    200 << 20,
+		FilesDone:     185,
+		FilesTotal:    420,
+		ProgressRatio: 0.45,
+		MBPerSec:      248.6,
+		ETASeconds:    3,
+	})
+	tester.Frame()
+	tester.Frame()
+
+	if _, ok := tester.Find("Visual Transfer Progress Card"); !ok {
+		t.Fatal("expected Visual Transfer Progress Card to render during active extraction")
+	}
+	if _, ok := tester.Find("Status Transfer Pill"); !ok {
+		t.Fatal("expected live Status Transfer Pill in bottom status bar")
+	}
+	if _, ok := tester.Find("45.0%"); !ok {
+		t.Fatal("expected live percentage '45.0%' on Visual Transfer Progress Card")
+	}
+	if _, ok := tester.Find("248.6 MB/s"); !ok {
+		t.Fatal("expected live speed '248.6 MB/s' on Visual Transfer Progress Card")
+	}
+
+	if err := tester.Click("Minimize Transfer Card"); err != nil {
+		t.Fatalf("click Minimize Transfer Card: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("Visual Transfer Progress Card"); ok {
+		t.Fatal("expected Visual Transfer Progress Card hidden when minimized")
+	}
+	if _, ok := tester.Find("Status Transfer Pill"); !ok {
+		t.Fatal("expected Status Transfer Pill to remain visible when minimized")
+	}
+	if err := tester.Click("Status Transfer Pill"); err != nil {
+		t.Fatalf("click Status Transfer Pill to restore: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("Visual Transfer Progress Card"); !ok {
+		t.Fatal("expected Visual Transfer Progress Card restored after clicking Status Transfer Pill")
+	}
+
+	if err := tester.Click("Cancel Transfer"); err != nil {
+		t.Fatalf("click Cancel Transfer: %v", err)
+	}
+	tester.Frame()
+	if ctx.Err() == nil {
+		t.Fatal("expected Cancel Transfer button to cancel active transfer context")
+	}
+	if wb.TransferActive.Peek() {
+		t.Fatal("expected TransferActive=false after canceling transfer")
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
+
+func TestFullChineseLocalizationAndCleanStatusBar(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	zh := func(key string, args ...any) string {
+		return i18n.T(i18n.LangZHCN, key, args...)
+	}
+
+	wb.SetLanguage(i18n.LangZHCN)
+	if err := wb.MountSampleArchive(); err != nil {
+		t.Fatalf("mount sample archive: %v", err)
+	}
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Verify idle redundant Transfers button is gone from bottom status bar.
+	if _, ok := tester.Find(zh("status.transfers")); ok {
+		t.Fatal("expected redundant idle localized transfers button removed from bottom status bar")
+	}
+	if _, ok := tester.Find("Transfers"); ok {
+		t.Fatal("expected redundant idle 'Transfers' button removed from bottom status bar")
+	}
+	if strings.HasPrefix(wb.StatusText.Peek(), "Mounted ") {
+		t.Fatalf("expected localized zh-CN mounted status bar text, got %q", wb.StatusText.Peek())
+	}
+
+	// 2. Storage Analysis view is fully localized in zh-CN (no English metric/table headings).
+	wb.ApplyWorkspacePreset(pvui.ViewStructure)
+	tester.Frame()
+	for _, key := range []string{"storage.uncompressed", "storage.dir_title", "storage.ext_title", "storage.largest_title"} {
+		want := zh(key)
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Storage view missing zh-CN label %q (key %s)", want, key)
+		}
+	}
+	for _, forbidden := range []string{"UNCOMPRESSED PAYLOAD", "Directory Footprint", "File Type Distribution", "LARGEST FILES & CODEC EFFICIENCY RANKING"} {
+		if _, ok := tester.Find(forbidden); ok {
+			t.Errorf("Storage view leaked untranslated English label %q in zh-CN mode", forbidden)
+		}
+	}
+
+	// 3. Security Audit view + all tabs localized in zh-CN.
+	wb.ApplyWorkspacePreset(pvui.ViewAudit)
+	tester.Frame()
+	for _, key := range []string{"audit.run_scan", "audit.btn.new_rule", "audit.btn.import_yaml", "audit.btn.export_yaml", "audit.filter.all"} {
+		want := zh(key)
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Security Audit view missing zh-CN label %q (key %s)", want, key)
+		}
+	}
+	for _, forbidden := range []string{"Run Stream Malware & Hash Audit", "All Findings", "DETECTION DETAIL", "New Rule"} {
+		if _, ok := tester.Find(forbidden); ok {
+			t.Errorf("Security Audit view leaked untranslated English label %q in zh-CN mode", forbidden)
+		}
+	}
+
+	wb.AuditTab.Set("rules")
+	tester.Frame()
+	if _, ok := tester.Find(zh("audit.rules.reset")); !ok {
+		t.Error("YAML Rules tab missing zh-CN reset label")
+	}
+	if _, ok := tester.Find("Reset Built-in"); ok {
+		t.Error("YAML Rules tab leaked English 'Reset Built-in'")
+	}
+
+	wb.AuditTab.Set("charset")
+	tester.Frame()
+	if _, ok := tester.Find(zh("audit.charset.apply")); !ok {
+		t.Error("Charset Healer tab missing zh-CN apply label")
+	}
+
+	// 4. Create Archive modal localized in zh-CN.
+	wb.ApplyWorkspacePreset(pvui.ViewBrowser)
+	wb.PackModal.Set(true)
+	tester.Frame()
+	for _, key := range []string{"pack.title", "pack.step1", "pack.step2", "pack.save_archive"} {
+		want := zh(key)
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Pack modal missing zh-CN label %q (key %s)", want, key)
+		}
+	}
+	for _, forbidden := range []string{"Create New Archive", "1. ITEMS TO PACK", "2. ARCHIVE FORMAT", "Save Archive..."} {
+		if _, ok := tester.Find(forbidden); ok {
+			t.Errorf("Pack modal leaked untranslated English label %q in zh-CN mode", forbidden)
+		}
+	}
+	wb.PackModal.Set(false)
+
+	// 5. Global Search modal localized in zh-CN.
+	wb.OpenGlobalSearchModal()
+	tester.Frame()
+	for _, key := range []string{"search.title", "search.scope.files", "search.scope.dirs", "search.extract_matches"} {
+		want := zh(key)
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Search modal missing zh-CN label %q (key %s)", want, key)
+		}
+	}
+	if _, ok := tester.Find("No matching entries found across archive"); ok {
+		t.Error("Search modal leaked English empty message")
+	}
+	wb.SearchModal.Set(false)
+
+	// 6. Archive Properties modal localized in zh-CN.
+	wb.OpenArchiveInfoModal()
+	tester.Frame()
+	for _, key := range []string{"info.title", "info.group_title", "info.comment"} {
+		want := zh(key)
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Properties modal missing zh-CN label %q (key %s)", want, key)
+		}
+	}
+	wb.InfoModal.Set(false)
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
+
+func TestUpstreamNothingHexViewAndCodeEditorIntegration(t *testing.T) {
+	sampleZip, err := pvui.BuildSampleWorkspaceArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "editable.zip")
+	if err := os.WriteFile(zipPath, sampleZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	if err := wb.Session.OpenRootFile(t.Context(), zipPath, nil); err != nil {
+		t.Fatalf("open writable zip: %v", err)
+	}
+	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+
+	mdEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md in sample archive")
+	}
+
+	// 1. Verify upstream nothing/code GPU TextEditor in PreviewEdit mode + atomic save back to ZIP.
+	wb.DockPanel(pvui.PanePreview, layout.SplitRight)
+	wb.FocusedID.Set(int(mdEntry.ID))
+	wb.LoadPreviewEditAsync(mdEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	edRect, ok := tester.Find("nothing-code-editor")
+	if !ok {
+		t.Fatal("expected upstream nothing-code-editor to render in PreviewEdit mode")
+	}
+	if edRect.H < 400 {
+		t.Fatalf("expected full-height nothing-code-editor (>=400px), got %.1fpx", edRect.H)
+	}
+
+	updatedText := "# Updated via nothing/code TextEditor\n"
+	wb.PreviewEditText.Set(updatedText)
+	tester.Frame()
+	if err := tester.Click("Preview Save To Archive"); err != nil {
+		t.Fatalf("click Preview Save To Archive: %v", err)
+	}
+	tester.Frame()
+
+	reloadedEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md after save")
+	}
+	rawAfter, _, _, err := wb.Session.ReadEntryPreviewWithLimit(t.Context(), reloadedEntry.ID, 4096)
+	if err != nil {
+		t.Fatalf("read saved README.md: %v", err)
+	}
+	if string(rawAfter) != updatedText {
+		t.Fatalf("expected saved archive text %q, got %q", updatedText, string(rawAfter))
+	}
+
+	// 2. Verify upstream nothing/hexview in PreviewHex mode + byte patching + atomic save back to ZIP.
+	wb.FocusedID.Set(int(reloadedEntry.ID))
+	wb.LoadPreviewHexAsync(reloadedEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	hexRoot, ok := tester.Find("hexview-root")
+	if !ok {
+		t.Fatal("expected upstream nothing/hexview 'hexview-root' to render in PreviewHex mode")
+	}
+	if hexRoot.H < 400 {
+		t.Fatalf("expected full-height upstream hexview (>=400px), got %.1fpx", hexRoot.H)
+	}
+	if _, ok := tester.Find("hexview-grid"); !ok {
+		t.Fatal("expected upstream nothing/hexview 'hexview-grid' to render")
+	}
+
+	wb.ToggleHexEditMode()
+	tester.Frame()
+	wb.HexState.CursorOffset.Set(0)
+	wb.HexState.SelectEnd.Set(0)
+	wb.PreviewHexNibble.Set(0)
+	wb.ApplyHexEditNibble(0x4)
+	wb.ApplyHexEditNibble(0x1)
+	tester.Frame()
+
+	if err := tester.Click("Hex Save To Archive"); err != nil {
+		t.Fatalf("click Hex Save To Archive: %v", err)
+	}
+	tester.Frame()
+
+	patchedEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md after hex patch")
+	}
+	patchedRaw, _, _, err := wb.Session.ReadEntryPreviewWithLimit(t.Context(), patchedEntry.ID, 64)
+	if err != nil {
+		t.Fatalf("read hex-patched README.md: %v", err)
+	}
+	if len(patchedRaw) == 0 || patchedRaw[0] != 'A' {
+		t.Fatalf("expected first byte patched to 0x41 ('A'), got %q", string(patchedRaw))
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
+
+func TestPreviewContextMenusUseInWindowPopoverAndHexPaste(t *testing.T) {
+	sampleZip, err := pvui.BuildSampleWorkspaceArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "ctx-preview.zip")
+	if err := os.WriteFile(zipPath, sampleZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	if err := wb.Session.OpenRootFile(t.Context(), zipPath, nil); err != nil {
+		t.Fatalf("open writable zip: %v", err)
+	}
+	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+
+	mdEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md in sample archive")
+	}
+
+	wb.DockPanel(pvui.PanePreview, layout.SplitRight)
+	wb.FocusedID.Set(int(mdEntry.ID))
+
+	// 1. Hexdump right-click menu: in-window popover (NOT OS system menu), Copy Hex + Paste Hex at Cursor.
+	wb.LoadPreviewHexAsync(mdEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	origData := append([]byte(nil), wb.HexState.Data.Peek()...)
+	if len(origData) < 4 {
+		t.Fatalf("expected README.md hex payload >= 4 bytes, got %d", len(origData))
+	}
+	wb.HexState.CursorOffset.Set(0)
+	wb.HexState.SelectEnd.Set(1)
+	tester.Frame()
+
+	if err := tester.RightClick("hex-byte:0"); err != nil {
+		t.Fatalf("right-click hex-byte:0: %v", err)
+	}
+	tester.Frame()
+	if sysMenu := tester.Menu(); len(sysMenu) != 0 {
+		t.Fatalf("expected Hexdump to use in-window PopoverMenu, not OS system menu: %v", sysMenu)
+	}
+	for _, want := range []string{"Copy Hex (Ctrl+C)", "Paste Hex / Bytes at Cursor (Ctrl+V)", "Edit Bytes (In-Place)"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Hexdump context menu missing item %q", want)
+		}
+	}
+	pointerClickText(t, tester, "Copy Hex (Ctrl+C)")
+	tester.Frame()
+
+	// Move cursor to offset 2, open right-click menu, and paste the 2 copied hex bytes!
+	wb.HexState.CursorOffset.Set(2)
+	wb.HexState.SelectEnd.Set(2)
+	tester.Frame()
+	if err := tester.RightClick("hex-byte:2"); err != nil {
+		t.Fatalf("right-click hex-byte:2: %v", err)
+	}
+	tester.Frame()
+	pointerClickText(t, tester, "Paste Hex / Bytes at Cursor (Ctrl+V)")
+	tester.Frame()
+
+	afterPaste := wb.HexState.Data.Peek()
+	if afterPaste[2] != origData[0] || afterPaste[3] != origData[1] {
+		t.Fatalf("expected hex paste at offset 2 to write %02X %02X, got %02X %02X",
+			origData[0], origData[1], afterPaste[2], afterPaste[3])
+	}
+
+	// 2. Code Editor right-click menu: in-window popover (NOT OS system menu) with Cut/Copy/Paste + Save/Hex.
+	wb.LoadPreviewEditAsync(mdEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	if err := tester.RightClick("code-editor"); err != nil {
+		t.Fatalf("right-click code-editor: %v", err)
+	}
+	tester.Frame()
+	if sysMenu := tester.Menu(); len(sysMenu) != 0 {
+		t.Fatalf("expected Code Editor to use in-window PopoverMenu, not OS system menu: %v", sysMenu)
+	}
+	for _, want := range []string{"Select All", "Save to Archive (Ctrl+S)", "Inspect Raw Bytes (Hex)"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Code Editor context menu missing item %q", want)
+		}
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+
+	// 3. Markdown Preview right-click menu: in-window popover (NOT OS system menu) with Edit File + Copy Full Text.
+	wb.LoadPreviewAsync(mdEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	if err := tester.RightClick("Preview Markdown Body"); err != nil {
+		t.Fatalf("right-click Preview Markdown Body: %v", err)
+	}
+	tester.Frame()
+	if sysMenu := tester.Menu(); len(sysMenu) != 0 {
+		t.Fatalf("expected Markdown preview to use in-window PopoverMenu, not OS system menu: %v", sysMenu)
+	}
+	if _, ok := tester.Find("Copy Full Text"); !ok {
+		t.Error("Markdown preview context menu missing 'Copy Full Text'")
+	}
+	if _, ok := tester.Find("Edit File"); !ok {
+		t.Error("Markdown preview context menu missing 'Edit File'")
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
+
+func TestGlobalShortcutsMouseBackForwardSaveUndoRedoSelectAllZoom(t *testing.T) {
+	sampleZip, err := pvui.BuildSampleWorkspaceArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "shortcuts.zip")
+	if err := os.WriteFile(zipPath, sampleZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	if err := wb.Session.OpenRootFile(t.Context(), zipPath, nil); err != nil {
+		t.Fatalf("open writable zip: %v", err)
+	}
+	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Folder + View Back/Forward via Mouse Side Buttons (KeyBack / KeyForward) & Ctrl+,.
+	wb.NavigateToDir("src")
+	tester.Frame()
+	wb.NavigateToDir("src/core")
+	tester.Frame()
+
+	tester.Key(ui.Cmd, ui.KeyComma)
+	tester.Frame()
+	if wb.ActiveView.Peek() != pvui.ViewSettings {
+		t.Fatalf("expected Cmd+, to open Settings, got %q", wb.ActiveView.Peek())
+	}
+
+	tester.Key(0, ui.KeyBack)
+	tester.Frame()
+	if wb.ActiveView.Peek() != pvui.ViewBrowser || wb.CurrentDir.Peek() != "src/core" {
+		t.Fatalf("expected Mouse Back from Settings -> Browser(src/core), got view=%q dir=%q", wb.ActiveView.Peek(), wb.CurrentDir.Peek())
+	}
+
+	tester.Key(0, ui.KeyBack)
+	tester.Frame()
+	if wb.CurrentDir.Peek() != "src" {
+		t.Fatalf("expected second Mouse Back -> src, got %q", wb.CurrentDir.Peek())
+	}
+
+	tester.Key(0, ui.KeyForward)
+	tester.Frame()
+	if wb.CurrentDir.Peek() != "src/core" {
+		t.Fatalf("expected Mouse Forward -> src/core, got %q", wb.CurrentDir.Peek())
+	}
+
+	tester.Key(0, ui.KeyForward)
+	tester.Frame()
+	if wb.ActiveView.Peek() != pvui.ViewSettings {
+		t.Fatalf("expected second Mouse Forward -> Settings, got %q", wb.ActiveView.Peek())
+	}
+
+	// Return to root Browser via Cmd+1, test Cmd+A (Select All) & Cmd+C (Copy Path).
+	tester.Key(ui.Cmd, ui.Key1)
+	tester.Frame()
+	wb.NavigateToDir("")
+	tester.Frame()
+
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Frame()
+	if len(wb.SelectedRows.Peek()) == 0 {
+		t.Fatal("expected Cmd+A in Browser to select all entries in current folder")
+	}
+	tester.Key(ui.Cmd, ui.KeyC)
+	tester.Frame()
+	if strings.TrimSpace(tester.Clipboard()) == "" {
+		t.Fatal("expected Cmd+C in Browser to copy selected entry paths to clipboard")
+	}
+
+	// 2. Test Zoom shortcuts (Cmd+=, Cmd+-, Cmd+0) and Global Search (Cmd+F).
+	baseZoom := wb.ZoomCtrl.Percent.Peek()
+	tester.Key(ui.Cmd, ui.KeyEqual)
+	tester.Frame()
+	if wb.ZoomCtrl.Percent.Peek() <= baseZoom {
+		t.Fatalf("expected Cmd+= to zoom in above %d%%, got %d%%", baseZoom, wb.ZoomCtrl.Percent.Peek())
+	}
+	tester.Key(ui.Cmd, ui.Key0)
+	tester.Frame()
+	if wb.ZoomCtrl.Percent.Peek() != 100 {
+		t.Fatalf("expected Cmd+0 to reset zoom to 100%%, got %d%%", wb.ZoomCtrl.Percent.Peek())
+	}
+
+	tester.Key(ui.Cmd, ui.KeyF)
+	tester.Frame()
+	if !wb.SearchModal.Peek() {
+		t.Fatal("expected Cmd+F to open Global Search modal")
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if wb.SearchModal.Peek() {
+		t.Fatal("expected Escape to close Global Search modal")
+	}
+
+	// 3. Test Hex Editor Undo (Cmd+Z), Redo (Cmd+Shift+Z & Ctrl+Y), and Global Save (Cmd+S).
+	mdEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md")
+	}
+	wb.DockPanel(pvui.PanePreview, layout.SplitRight)
+	wb.FocusedID.Set(int(mdEntry.ID))
+	wb.LoadPreviewHexAsync(mdEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	origByte := wb.HexState.Data.Peek()[0]
+	wb.ToggleHexEditMode()
+	tester.Frame()
+	wb.HexState.CursorOffset.Set(0)
+	wb.HexState.SelectEnd.Set(0)
+	wb.PreviewHexNibble.Set(0)
+	wb.ApplyHexEditNibble(0x5)
+	wb.ApplyHexEditNibble(0xA) // 0x5A = 'Z'
+	tester.Frame()
+	if got := wb.HexState.Data.Peek()[0]; got != 0x5A {
+		t.Fatalf("expected patched byte 0x5A, got 0x%02X", got)
+	}
+
+	tester.Key(ui.Cmd, ui.KeyZ)
+	tester.Frame()
+	if got := wb.HexState.Data.Peek()[0]; got != origByte {
+		t.Fatalf("expected Cmd+Z to undo hex byte back to 0x%02X, got 0x%02X", origByte, got)
+	}
+
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyZ)
+	tester.Frame()
+	if got := wb.HexState.Data.Peek()[0]; got != 0x5A {
+		t.Fatalf("expected Cmd+Shift+Z to redo hex byte to 0x5A, got 0x%02X", got)
+	}
+
+	tester.Key(ui.Cmd, ui.KeyZ)
+	tester.Frame()
+	tester.Key(ui.Ctrl, ui.KeyY)
+	tester.Frame()
+	if got := wb.HexState.Data.Peek()[0]; got != 0x5A {
+		t.Fatalf("expected Ctrl+Y to redo hex byte to 0x5A, got 0x%02X", got)
+	}
+
+	tester.Key(ui.Cmd, ui.KeyS)
+	tester.Frame()
+
+	savedEntry, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md after Cmd+S hex save")
+	}
+	savedRaw, _, _, err := wb.Session.ReadEntryPreviewWithLimit(t.Context(), savedEntry.ID, 64)
+	if err != nil || len(savedRaw) == 0 || savedRaw[0] != 0x5A {
+		t.Fatalf("expected Cmd+S to persist patched hex byte 0x5A, got %v (err=%v)", savedRaw, err)
+	}
+
+	// 4. Test Text Editor Global Save (Cmd+S).
+	wb.FocusedID.Set(int(savedEntry.ID))
+	wb.LoadPreviewEditAsync(savedEntry.ID)
+	tester.Frame()
+	tester.Frame()
+
+	newText := "# Saved via global Cmd+S shortcut\n"
+	wb.PreviewEditText.Set(newText)
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyS)
+	tester.Frame()
+
+	savedEntry2, ok := wb.Session.FindEntryByPath("README.md")
+	if !ok {
+		t.Fatal("expected README.md after Cmd+S text save")
+	}
+	savedRaw2, _, _, err := wb.Session.ReadEntryPreviewWithLimit(t.Context(), savedEntry2.ID, 256)
+	if err != nil || string(savedRaw2) != newText {
+		t.Fatalf("expected Cmd+S to persist edited text %q, got %q (err=%v)", newText, string(savedRaw2), err)
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
 	}
 }

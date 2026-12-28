@@ -490,10 +490,10 @@ func buildSingleBlockXZReader(r io.ReaderAt, span xzBlockSpan, bufferWhole bool)
 }
 
 type decodedXZBlock struct {
-	data      []byte
-	budget    int64
-	streamRC  io.Reader // non-nil for oversized blocks (> maxParallelXZBlockOut) streamed lazily
-	err       error
+	data     []byte
+	budget   int64
+	streamRC io.Reader // non-nil for oversized blocks (> maxParallelXZBlockOut) streamed lazily
+	err      error
 }
 
 type parallelXZReader struct {

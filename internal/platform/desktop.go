@@ -33,9 +33,10 @@ var supportedMIMETypes = []string{
 // FreedesktopEntry generates an XDG-compliant .desktop specification providing both
 // main workbench launch and right-click Quick-Extract HUD desktop actions on Linux.
 func FreedesktopEntry(execPath string) string {
-	if execPath == "" {
+	if strings.TrimSpace(execPath) == "" {
 		execPath = "packvector"
 	}
+	quoted := quotePosixExec(execPath)
 	mimes := strings.Join(supportedMIMETypes, ";") + ";"
 	return fmt.Sprintf(`[Desktop Entry]
 Type=Application
@@ -44,19 +45,24 @@ Name=PackVector Archiver
 GenericName=Archive Manager
 Comment=Zero-wrapper GPU archive inspector and high-speed extractor
 Exec=%s %%F
-Icon=package-x-generic
+Icon=packvector
 Terminal=false
 Categories=Utility;Archiving;Compression;FileTools;
 MimeType=%s
-Actions=ExtractHere;InspectAudit;
+Actions=ExtractHere;ExtractTo;InspectAudit;
 StartupNotify=true
+StartupWMClass=packvector
 
 [Desktop Action ExtractHere]
 Name=Extract Here (PackVector HUD)
 Exec=%s --hud %%f
 
+[Desktop Action ExtractTo]
+Name=Extract To Folder (PackVector)
+Exec=%s --extract-to %%f
+
 [Desktop Action InspectAudit]
 Name=Inspect Security & Hashes
 Exec=%s --view=audit %%f
-`, execPath, mimes, execPath, execPath)
+`, quoted, mimes, quoted, quoted, quoted)
 }

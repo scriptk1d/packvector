@@ -406,3 +406,70 @@ func TestParallelAES256ZipAndZeroRecompressionRawCopy(t *testing.T) {
 		t.Fatalf("integrity check on mutated encrypted zip failed: %+v err=%v", res, err)
 	}
 }
+
+func TestUpdateEntryBytesInActiveZipAndTarZst(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	srcDir := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "config.toml"), []byte("version = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.bin"), []byte{0xde, 0xad, 0xbe, 0xef}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ext := range []string{".zip", ".tar.zst"} {
+		t.Run("edit"+ext, func(t *testing.T) {
+			arcPath := filepath.Join(tmp, "editable"+ext)
+			if _, err := engine.ExecutePack(ctx, engine.PackJob{
+				OutputPath: arcPath,
+				Inputs:     []string{srcDir},
+				WriteOpts:  vfs.WriteOptions{Level: 3},
+			}); err != nil {
+				t.Fatalf("pack %s: %v", ext, err)
+			}
+
+			sess := engine.NewSession()
+			defer sess.Close()
+			if err := sess.OpenRootFile(ctx, arcPath, nil); err != nil {
+				t.Fatalf("open %s: %v", ext, err)
+			}
+
+			updatedText := []byte("version = 2\nedited_in_place = true\n")
+			if err := sess.UpdateEntryBytesInActive(ctx, "proj/config.toml", updatedText, nil, nil); err != nil {
+				t.Fatalf("UpdateEntryBytesInActive text %s: %v", ext, err)
+			}
+			updatedBin := []byte{0xca, 0xfe, 0xba, 0xbe}
+			if err := sess.UpdateEntryBytesInActive(ctx, "proj/keep.bin", updatedBin, nil, nil); err != nil {
+				t.Fatalf("UpdateEntryBytesInActive binary %s: %v", ext, err)
+			}
+
+			// Re-open fresh session from disk to guarantee atomic persistence!
+			verify := engine.NewSession()
+			defer verify.Close()
+			if err := verify.OpenRootFile(ctx, arcPath, nil); err != nil {
+				t.Fatalf("reopen %s: %v", ext, err)
+			}
+			eTxt, ok := verify.FindEntryByPath("proj/config.toml")
+			if !ok {
+				t.Fatal("missing proj/config.toml after update")
+			}
+			gotTxt, _, _, err := verify.ReadEntryPreviewWithLimit(ctx, eTxt.ID, 4096)
+			if err != nil || !bytes.Equal(gotTxt, updatedText) {
+				t.Fatalf("updated text mismatch (%s): err=%v got=%q", ext, err, string(gotTxt))
+			}
+			eBin, ok := verify.FindEntryByPath("proj/keep.bin")
+			if !ok {
+				t.Fatal("missing proj/keep.bin after update")
+			}
+			gotBin, _, _, err := verify.ReadEntryPreviewWithLimit(ctx, eBin.ID, 4096)
+			if err != nil || !bytes.Equal(gotBin, updatedBin) {
+				t.Fatalf("updated binary mismatch (%s): err=%v got=%x", ext, err, gotBin)
+			}
+		})
+	}
+}

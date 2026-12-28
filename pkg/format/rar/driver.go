@@ -38,18 +38,49 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 7 && bytes.Equal(p.Header[:7], rar4Magic) {
 		return 100
 	}
+	if len(p.Header) > 8 && (bytes.Contains(p.Header, rar5Magic) || bytes.Contains(p.Header, rar4Magic)) {
+		return 88
+	}
+	if p.Source != nil && vfs.LooksLikeExecutableStub(p) {
+		if findRarSFXOffset(p.Source, p.Size) > 0 {
+			return 88
+		}
+	}
 	if strings.HasSuffix(strings.ToLower(p.Name), ".rar") {
 		return 45
 	}
 	return 0
 }
 
+func findRarSFXOffset(r io.ReaderAt, size int64) int64 {
+	if off := vfs.FindSignatureInPrefix(r, size, rar5Magic, vfs.DefaultSFXScanLimit); off >= 0 {
+		return off
+	}
+	return vfs.FindSignatureInPrefix(r, size, rar4Magic, vfs.DefaultSFXScanLimit)
+}
+
 func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
+	src := r
+	totalSize := opts.Size
+	isSFX := false
+
+	var head [8]byte
+	if n, _ := r.ReadAt(head[:], 0); n >= 7 {
+		if !(n >= 8 && bytes.Equal(head[:8], rar5Magic)) && !bytes.Equal(head[:7], rar4Magic) {
+			if sfxOff := findRarSFXOffset(r, opts.Size); sfxOff > 0 {
+				src = io.NewSectionReader(r, sfxOff, opts.Size-sfxOff)
+				totalSize = opts.Size - sfxOff
+				isSFX = true
+			}
+		}
+	}
+
 	ar := &archiveReader{
-		src:      r,
-		size:     opts.Size,
+		src:      src,
+		size:     totalSize,
 		archName: opts.Name,
 		pwdProv:  opts.Password,
+		isSFX:    isSFX,
 	}
 	if err := ar.indexEntries(ctx, opts.OnEntryIndexed); err != nil {
 		return nil, err
@@ -65,6 +96,7 @@ type archiveReader struct {
 	activePwd     string
 	headerCrypted bool
 	hasSolid      bool
+	isSFX         bool
 	entries       []vfs.Entry
 }
 
@@ -221,6 +253,7 @@ func (r *archiveReader) Caps() vfs.ReaderCaps {
 		FormatID:        "rar",
 		Topology:        vfs.TopologySequential,
 		HeaderEncrypted: r.headerCrypted,
+		IsSFX:           r.isSFX,
 		VolumeCount:     1,
 		SupportsFastIdx: false,
 	}

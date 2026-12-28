@@ -18,6 +18,7 @@ import (
 
 	"github.com/scriptk1d/nothing/zoom"
 
+	"github.com/scriptk1d/packvector/internal/appicon"
 	"github.com/scriptk1d/packvector/internal/cli"
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/security"
@@ -31,6 +32,8 @@ func main() {
 	}
 
 	hudMode := flag.Bool("hud", false, "extract archive with frameless Quick-Extract HUD capsule")
+	packDialog := flag.Bool("pack-dialog", false, "open Create Archive dialog pre-populated with file arguments")
+	extractTo := flag.Bool("extract-to", false, "open archive and immediately prompt for extraction destination folder")
 	initialView := flag.String("view", pvui.ViewBrowser, "initial workspace view (browser, structure, audit, settings)")
 	shotsDir := flag.String("screenshots", "", "render UI verification screenshots into directory and exit")
 	flag.Parse()
@@ -44,20 +47,26 @@ func main() {
 	}
 
 	var archiveArg string
-	if flag.NArg() > 0 {
+	if flag.NArg() > 0 && !*packDialog && !*extractTo {
 		archiveArg = flag.Arg(0)
 	}
 
-	if *hudMode && archiveArg != "" {
-		runQuickExtractHUDWindow(archiveArg)
+	if *hudMode && flag.NArg() > 0 {
+		runQuickExtractHUDWindow(flag.Arg(0))
 		return
 	}
 
 	wb := pvui.NewWorkbench(archiveArg, *initialView)
+	if *packDialog && flag.NArg() > 0 {
+		wb.QueueInitialPackPaths(flag.Args())
+	} else if *extractTo && flag.NArg() > 0 {
+		wb.QueueInitialExtractTo(flag.Arg(0))
+	}
 	wb.EnableDiskSettingsPersistence("")
-	defer wb.Session.Close()
+	defer wb.Close()
 
 	mygo.App.OnReady(func() {
+		appicon.BootstrapAppIcon()
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:        "PackVector Archiver",
 			Width:        1360,
@@ -70,6 +79,7 @@ func main() {
 			Content:      ui.View(wb.RenderRootView),
 		})
 		wb.MainWin = win
+		appicon.ApplyWindowIcon(win)
 		win.OnMaximize(func() { wb.WinMaximized.Set(true) })
 		win.OnUnmaximize(func() { wb.WinMaximized.Set(false) })
 		win.OnFileDrop(func(ev *mygo.FileDropEvent) {
@@ -95,6 +105,7 @@ func runQuickExtractHUDWindow(archivePath string) {
 	pwdCh := make(chan string, 1)
 
 	mygo.App.OnReady(func() {
+		appicon.BootstrapAppIcon()
 		var win *mygo.Window
 		hud.OnCancel = func() {
 			cancel()
@@ -124,6 +135,7 @@ func runQuickExtractHUDWindow(archivePath string) {
 				go executeHUDJob(ctx, c, win, hud, pwdCh)
 			}),
 		})
+		appicon.ApplyWindowIcon(win)
 	})
 
 	mygo.App.OnWindowAllClosed(func() {

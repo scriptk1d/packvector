@@ -469,40 +469,40 @@ type DirectExtractJob struct {
 }
 
 // ExecuteDirectFileExtract extracts filePath directly to disk with full os.OpenRoot sandboxing and SmartRoot support.
+// Split multi-volume sets (.001/.002/..., .z01/.zip) and SFX executables are resolved transparently.
 func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectExtractJob) (ExtractResult, error) {
-	f, err := os.Open(filePath)
+	src, err := vfs.OpenLocalArchiveSource(filePath)
 	if err != nil {
 		return ExtractResult{}, err
 	}
-	defer f.Close()
+	defer src.Close()
 
-	st, err := f.Stat()
-	if err != nil {
-		return ExtractResult{}, err
-	}
-
-	baseName := filepath.Base(filePath)
-	totalSize := st.Size()
+	baseName := src.LogicalName
+	totalSize := src.TotalSize
 	workers := job.Concurrency
 	if workers <= 0 {
 		workers = max(runtime.GOMAXPROCS(0), 1)
 	}
 
+	var volOpener vfs.VolumeOpener
+	if src.VolumeCount <= 1 {
+		volOpener = vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)}
+	}
 	openOpts := vfs.OpenOptions{
 		Name:        baseName,
 		Size:        totalSize,
 		Password:    job.Password,
-		Volumes:     vfs.OSVolumeOpener{Dir: filepath.Dir(filePath)},
+		Volumes:     volOpener,
 		Concurrency: workers,
 	}
 
-	if dd, ok := vfs.DefaultRegistry.ResolveDirectExtract(ctx, f, openOpts); ok {
-		return executeSinglePassDirect(ctx, f, totalSize, baseName, dd, openOpts, job, workers)
+	if dd, ok := vfs.DefaultRegistry.ResolveDirectExtract(ctx, src.Reader, openOpts); ok {
+		return executeSinglePassDirect(ctx, src.Reader, totalSize, baseName, dd, openOpts, job, workers)
 	}
 
 	// Fast-index or non-direct container (.zip, uncompressed .tar, .7z, .rar, .deb, .rpm):
 	// open directly without allocating unused GUI directory-tree structures.
-	ar, err := vfs.DefaultRegistry.Open(ctx, f, openOpts)
+	ar, err := vfs.DefaultRegistry.Open(ctx, src.Reader, openOpts)
 	if err != nil {
 		return ExtractResult{}, err
 	}
