@@ -78,6 +78,6 @@ func TestSalvageModalScanAndRecoveryModalPAR2Flow(t *testing.T) {
 	wb.TriggerRepairWithRecoveryRecord()
 	repaired, err := os.ReadFile(cleanZip)
 	if err != nil || !bytes.Equal(repaired, raw) {
-		t.Fatalf("PAR2 repair through UI Workbench did not restore byte-for-byte archive: err=%v", err)
+		t.Fatalf("PAR2 repair through UI Workbench did not restore byte-for-byte archive: err=%v status=%q summary=%q", err, wb.RecoveryStatus.Peek(), wb.RecoverySummary.Peek())
 	}
 }

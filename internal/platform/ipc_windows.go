@@ -91,7 +91,7 @@ func StartIPCServer(stateDir string, onMsg func(IPCMessage)) (io.Closer, error) 
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
-	if TrySendIPC(stateDir, IPCMessage{Action: "focus"}) {
+	if TrySendIPC(stateDir, IPCMessage{Action: "ping"}) {
 		return nil, errors.New("ipc: another active instance already holds the lock")
 	}
 
@@ -137,7 +137,7 @@ func StartIPCServer(stateDir string, onMsg func(IPCMessage)) (io.Closer, error) 
 					return
 				}
 				_, _ = c.Write([]byte("ok\n"))
-				if onMsg != nil {
+				if onMsg != nil && env.Message.Action != "ping" {
 					onMsg(env.Message)
 				}
 			}(conn)

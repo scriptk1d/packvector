@@ -105,7 +105,7 @@ func StartIPCServer(stateDir string, onMsg func(IPCMessage)) (io.Closer, error) 
 					return
 				}
 				_, _ = c.Write([]byte("ok\n"))
-				if onMsg != nil {
+				if onMsg != nil && msg.Action != "ping" {
 					onMsg(msg)
 				}
 			}(conn)

@@ -389,6 +389,10 @@ func (wb *Workbench) TriggerRepairWithRecoveryRecord() {
 	wb.RecoveryBusy.Set(true)
 	wb.RecoverySummary.Set(wb.tPeek("modal.recovery.repairing"))
 	ctx := wb.beginRecoveryCtx()
+	// Release any open archive file descriptor so atomic replace/rename succeeds on Windows.
+	if wb.Session != nil {
+		_ = wb.Session.Close()
+	}
 
 	if wb.RecoveryUsePAR2 != nil && wb.RecoveryUsePAR2.Peek() {
 		par2Path := diskPath + ".par2"
