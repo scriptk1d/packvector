@@ -160,3 +160,83 @@ func TestZeroSiblingCouplingAndHeadlessEngineIsolation(t *testing.T) {
 		}
 	}
 }
+
+// TestStrictLayeringAndModularityContract enforces the strict downward internal dependency DAG,
+// zero direct concrete format/codec imports from production internal packages, and a 1,000-line
+// cohesion ceiling across engine, CLI, and desktop UI production source files.
+func TestStrictLayeringAndModularityContract(t *testing.T) {
+	const modPrefix = "github.com/scriptk1d/packvector/"
+	layerForbidden := []struct {
+		dir       string
+		forbidden []string
+	}{
+		{dir: "pkg", forbidden: []string{"internal/", "cmd/"}},
+		{dir: filepath.Join("internal", "i18n"), forbidden: []string{"internal/security", "internal/engine", "internal/cli", "internal/ui", "cmd/"}},
+		{dir: filepath.Join("internal", "platform"), forbidden: []string{"internal/security", "internal/engine", "internal/cli", "internal/ui", "cmd/"}},
+		{dir: filepath.Join("internal", "charset"), forbidden: []string{"internal/security", "internal/engine", "internal/cli", "internal/ui", "cmd/"}},
+		{dir: filepath.Join("internal", "security"), forbidden: []string{"internal/engine", "internal/cli", "internal/ui", "cmd/"}},
+		{dir: filepath.Join("internal", "engine"), forbidden: []string{"internal/cli", "internal/ui", "cmd/"}},
+		{dir: filepath.Join("internal", "cli"), forbidden: []string{"internal/ui", "cmd/"}},
+		{dir: filepath.Join("internal", "ui"), forbidden: []string{"internal/cli", "cmd/"}},
+	}
+
+	fset := token.NewFileSet()
+	for _, rule := range layerForbidden {
+		err := filepath.WalkDir(rule.dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") {
+				return nil
+			}
+			f, parseErr := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
+			if parseErr != nil {
+				t.Fatalf("parse imports %s: %v", p, parseErr)
+			}
+			isTest := strings.HasSuffix(d.Name(), "_test.go")
+			for _, imp := range f.Imports {
+				impPath := strings.Trim(imp.Path.Value, "\"")
+				if !strings.HasPrefix(impPath, modPrefix) {
+					continue
+				}
+				relImp := strings.TrimPrefix(impPath, modPrefix)
+				for _, ban := range rule.forbidden {
+					if relImp == ban || strings.HasPrefix(relImp, strings.TrimSuffix(ban, "/")+"/") {
+						t.Errorf("layering violation in %s: imports %q (forbidden under %s)", p, impPath, rule.dir)
+					}
+				}
+				if !isTest && strings.HasPrefix(rule.dir, "internal") {
+					if strings.HasPrefix(relImp, "pkg/format/") || strings.HasPrefix(relImp, "pkg/codec/") {
+						t.Errorf("driver-agnostic violation in %s: production internal code must not import concrete driver %q directly", p, impPath)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", rule.dir, err)
+		}
+	}
+
+	const maxLines = 1000
+	for _, modDir := range []string{filepath.Join("internal", "engine"), filepath.Join("internal", "cli"), filepath.Join("internal", "ui")} {
+		entries, err := os.ReadDir(modDir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", modDir, err)
+		}
+		for _, de := range entries {
+			if de.IsDir() || !strings.HasSuffix(de.Name(), ".go") || strings.HasSuffix(de.Name(), "_test.go") {
+				continue
+			}
+			fp := filepath.Join(modDir, de.Name())
+			raw, readErr := os.ReadFile(fp)
+			if readErr != nil {
+				t.Fatalf("read %s: %v", fp, readErr)
+			}
+			lineCount := strings.Count(string(raw), "\n")
+			if lineCount > maxLines {
+				t.Errorf("modularity ceiling exceeded: %s has %d lines (max %d)", fp, lineCount, maxLines)
+			}
+		}
+	}
+}
