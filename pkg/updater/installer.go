@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -280,10 +281,7 @@ func ApplyUpdate(dl DownloadedUpdate, targetExecutable string) (ApplyResult, err
 		}
 	}
 
-	wantBin := "packvector"
-	if runtime.GOOS == "windows" || strings.HasSuffix(strings.ToLower(exePath), ".exe") {
-		wantBin = "packvector.exe"
-	}
+	wantBin := expectedUpdateBinaryName(runtime.GOOS, targetExecutable, exePath)
 
 	dir := filepath.Dir(exePath)
 	stagedNew := filepath.Join(dir, filepath.Base(exePath)+".new")
@@ -370,6 +368,16 @@ func OpenBrowserURL(rawURL string) error {
 	return nil
 }
 
+func expectedUpdateBinaryName(goos, targetExecutable, resolvedExePath string) string {
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(resolvedExePath)), ".exe") {
+		return "packvector.exe"
+	}
+	if strings.TrimSpace(targetExecutable) == "" && goos == "windows" {
+		return "packvector.exe"
+	}
+	return "packvector"
+}
+
 func extractBinaryFromArchive(archivePath, wantBase, dstPath string) error {
 	lowerPkg := strings.ToLower(strings.TrimSpace(archivePath))
 	switch {
@@ -395,7 +403,7 @@ func extractBinaryFromZip(zipPath, wantBase, dstPath string) error {
 		if f.FileInfo().IsDir() {
 			continue
 		}
-		if !strings.EqualFold(filepath.Base(f.Name), wantBase) {
+		if !strings.EqualFold(path.Base(strings.ReplaceAll(f.Name, "\\", "/")), wantBase) {
 			continue
 		}
 		rc, err := f.Open()
@@ -454,7 +462,7 @@ func extractBinaryFromTarStream(r io.Reader, archivePath, wantBase, dstPath stri
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}
-		if !strings.EqualFold(filepath.Base(hdr.Name), wantBase) {
+		if !strings.EqualFold(path.Base(strings.ReplaceAll(hdr.Name, "\\", "/")), wantBase) {
 			continue
 		}
 		return writeLimitedFile(dstPath, tr, 0o755)

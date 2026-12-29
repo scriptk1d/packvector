@@ -351,3 +351,25 @@ func TestExtractAndApplyTarZstUpdate(t *testing.T) {
 		t.Fatalf("ApplyUpdate(.tar.zst) binary mismatch: err=%v got=%q", err, string(gotUpdated))
 	}
 }
+
+func TestExpectedUpdateBinaryName(t *testing.T) {
+	cases := []struct {
+		goos   string
+		target string
+		exe    string
+		want   string
+	}{
+		{"windows", "", `C:\Program Files\PackVector\packvector.exe`, "packvector.exe"},
+		{"windows", "", `C:\Program Files\PackVector\packvector`, "packvector.exe"},
+		{"windows", `C:\tmp\packvector`, `C:\tmp\packvector`, "packvector"},
+		{"windows", `C:\tmp\packvector.exe`, `C:\tmp\packvector.exe`, "packvector.exe"},
+		{"linux", "", `/usr/local/bin/packvector`, "packvector"},
+		{"linux", `/tmp/packvector.exe`, `/tmp/packvector.exe`, "packvector.exe"},
+		{"darwin", "", `/Applications/PackVector.app/Contents/MacOS/packvector`, "packvector"},
+	}
+	for _, tc := range cases {
+		if got := expectedUpdateBinaryName(tc.goos, tc.target, tc.exe); got != tc.want {
+			t.Fatalf("expectedUpdateBinaryName(%q, %q, %q) = %q, want %q", tc.goos, tc.target, tc.exe, got, tc.want)
+		}
+	}
+}
