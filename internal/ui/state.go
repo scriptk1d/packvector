@@ -835,6 +835,7 @@ func (wb *Workbench) AnyModalOpen() bool {
 		wb.RecoveryModal.Peek() ||
 		wb.BenchModal.Peek() ||
 		wb.AboutModal.Peek() ||
+		wb.Updater.PackagePickerOpen.Peek() ||
 		wb.Updater.RestartModalOpen.Peek() ||
 		wb.LoadingActive.Peek()
 }

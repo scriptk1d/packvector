@@ -28,18 +28,23 @@ import (
 )
 
 // UpdaterUIState holds reactive signals for non-blocking GitHub Release update checks,
-// SHA-256-verified streaming downloads, and atomic 1-click self-update & restart.
+// SHA-256-verified streaming downloads, package variant picking, elevation prompts, and atomic relaunch.
 type UpdaterUIState struct {
-	Checking         *ui.Signal[bool]
-	Result           *ui.Signal[updater.Result]
-	Downloading      *ui.Signal[bool]
-	DownloadProgress *ui.Signal[updater.DownloadProgress]
-	DownloadError    *ui.Signal[string]
-	Downloaded       *ui.Signal[*updater.DownloadedUpdate]
+	Checking          *ui.Signal[bool]
+	Result            *ui.Signal[updater.Result]
+	SelectedCand      *ui.Signal[updater.CandidateAsset]
+	ChoiceConfirmed   *ui.Signal[bool]
+	PackagePickerOpen *ui.Signal[bool]
+	Downloading       *ui.Signal[bool]
+	DownloadProgress  *ui.Signal[updater.DownloadProgress]
+	DownloadError     *ui.Signal[string]
+	Downloaded        *ui.Signal[*updater.DownloadedUpdate]
 
 	RestartModalOpen *ui.Signal[bool]
 	Applying         *ui.Signal[bool]
 	ApplyError       *ui.Signal[string]
+	SudoPassword     *ui.Signal[string]
+	TargetInstallDir *ui.Signal[string]
 
 	checkMu     sync.Mutex
 	checkCancel context.CancelFunc
@@ -48,22 +53,29 @@ type UpdaterUIState struct {
 	dlCancel    context.CancelFunc
 
 	// Optional test overrides (nil in production).
-	CheckConfigOverride *updater.Config
-	ApplyUpdateOverride func(dl updater.DownloadedUpdate) (updater.ApplyResult, error)
-	RelaunchOverride    func(binPath string, args []string) error
+	CheckConfigOverride      *updater.Config
+	ApplyUpdateOverride      func(dl updater.DownloadedUpdate) (updater.ApplyResult, error)
+	ApplyOptionsOverride     func(dl updater.DownloadedUpdate, opts updater.ApplyOptions) (updater.ApplyResult, error)
+	PrivilegedRunnerOverride func(ctx context.Context, script string, sudoPassword string) (string, error)
+	RelaunchOverride         func(binPath string, args []string) error
 }
 
 func newUpdaterUIState() *UpdaterUIState {
 	return &UpdaterUIState{
-		Checking:         ui.NewSignal(false),
-		Result:           ui.NewSignalFunc(updater.Result{Status: updater.StatusIdle, CurrentVersion: updater.AppVersion}, nil),
-		Downloading:      ui.NewSignal(false),
-		DownloadProgress: ui.NewSignalFunc(updater.DownloadProgress{}, nil),
-		DownloadError:    ui.NewSignal(""),
-		Downloaded:       ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
-		RestartModalOpen: ui.NewSignal(false),
-		Applying:         ui.NewSignal(false),
-		ApplyError:       ui.NewSignal(""),
+		Checking:          ui.NewSignal(false),
+		Result:            ui.NewSignalFunc(updater.Result{Status: updater.StatusIdle, CurrentVersion: updater.AppVersion}, nil),
+		SelectedCand:      ui.NewSignalFunc(updater.CandidateAsset{}, nil),
+		ChoiceConfirmed:   ui.NewSignal(false),
+		PackagePickerOpen: ui.NewSignal(false),
+		Downloading:       ui.NewSignal(false),
+		DownloadProgress:  ui.NewSignalFunc(updater.DownloadProgress{}, nil),
+		DownloadError:     ui.NewSignal(""),
+		Downloaded:        ui.NewSignalFunc[*updater.DownloadedUpdate](nil, nil),
+		RestartModalOpen:  ui.NewSignal(false),
+		Applying:          ui.NewSignal(false),
+		ApplyError:        ui.NewSignal(""),
+		SudoPassword:      ui.NewSignal(""),
+		TargetInstallDir:  ui.NewSignal(""),
 	}
 }
 
@@ -93,12 +105,36 @@ func (wb *Workbench) SetUpdateChannel(ch updater.Channel, triggerCheck bool) {
 	if wb.Updater.Downloading.Peek() {
 		wb.CancelUpdateDownload()
 	}
+	wb.Updater.SelectedCand.Set(updater.CandidateAsset{})
+	wb.Updater.ChoiceConfirmed.Set(false)
+	wb.Updater.PackagePickerOpen.Set(false)
 	wb.Updater.Downloaded.Set(nil)
 	wb.Updater.DownloadError.Set("")
 	wb.Updater.ApplyError.Set("")
+	wb.Updater.SudoPassword.Set("")
 	if triggerCheck {
 		wb.CheckForUpdatesAsync(false)
 	}
+}
+
+func defaultCandidateFromResult(res updater.Result) (updater.CandidateAsset, bool) {
+	if len(res.Candidates) > 0 {
+		return res.Candidates[0], !res.NeedsAssetChoice
+	}
+	if strings.TrimSpace(res.AssetName) != "" && strings.TrimSpace(res.DownloadURL) != "" {
+		_, fmtKind, _, isUni := updater.ClassifyAssetFormat(res.AssetName)
+		return updater.CandidateAsset{
+			Asset: updater.ReleaseAsset{
+				Name:        res.AssetName,
+				DownloadURL: res.DownloadURL,
+				Size:        res.AssetSize,
+			},
+			Format:      fmtKind,
+			IsUniversal: isUni,
+			Recommended: true,
+		}, true
+	}
+	return updater.CandidateAsset{}, false
 }
 
 // CheckForUpdatesAsync checks GitHub Releases for the latest PackVector version without blocking UI.
@@ -133,7 +169,11 @@ func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
 		u.Checking.Set(true)
 		u.DownloadError.Set("")
 		u.ApplyError.Set("")
+		u.SudoPassword.Set("")
 		u.Downloaded.Set(nil)
+		u.SelectedCand.Set(updater.CandidateAsset{})
+		u.ChoiceConfirmed.Set(false)
+		u.PackagePickerOpen.Set(false)
 		u.Result.Set(updater.Result{
 			Status:         updater.StatusChecking,
 			Channel:        ch,
@@ -153,6 +193,14 @@ func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
 			}
 			u.Checking.Set(false)
 			u.Result.Set(res)
+			cand, confirmed := defaultCandidateFromResult(res)
+			u.SelectedCand.Set(cand)
+			u.ChoiceConfirmed.Set(confirmed)
+			if res.Env.GOOS == "windows" {
+				u.TargetInstallDir.Set(res.Env.TargetDir)
+			} else {
+				u.TargetInstallDir.Set("")
+			}
 			switch res.Status {
 			case updater.StatusUpdateAvailable:
 				if res.IsChannelRollback {
@@ -179,20 +227,54 @@ func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
 	}
 }
 
-// StartUpdateDownload downloads the matched platform package in-app and verifies SHA-256 against SHA256SUMS.txt.
+// StartUpdateDownload starts downloading the selected update candidate, or prompts package choice if ambiguous.
 func (wb *Workbench) StartUpdateDownload() {
 	u := wb.Updater
 	res := u.Result.Peek()
 	if res.Status != updater.StatusUpdateAvailable {
 		return
 	}
-	if dl := u.Downloaded.Peek(); dl != nil && dl.AssetName == res.AssetName {
-		u.ApplyError.Set("")
-		u.RestartModalOpen.Set(true)
+	if res.Env.Method == updater.InstallFlatpak {
+		wb.ToastMgr.Push(wb.tPeek("upd.env_flatpak"), wb.tPeek("upd.flatpak_managed_msg"), feedback.ToneWarning)
+		if res.HTMLURL != "" {
+			wb.OpenExternalURL(res.HTMLURL)
+		}
 		return
 	}
-	if strings.TrimSpace(res.DownloadURL) == "" || strings.TrimSpace(res.AssetName) == "" {
+	if !u.ChoiceConfirmed.Peek() && len(res.Candidates) > 1 {
+		u.PackagePickerOpen.Set(true)
+		return
+	}
+	cand := u.SelectedCand.Peek()
+	if strings.TrimSpace(cand.Asset.DownloadURL) == "" {
+		cand, _ = defaultCandidateFromResult(res)
+	}
+	wb.StartUpdateCandidateDownload(cand)
+}
+
+// StartUpdateCandidateDownload downloads a specific candidate package and verifies SHA-256 against SHA256SUMS.txt.
+func (wb *Workbench) StartUpdateCandidateDownload(cand updater.CandidateAsset) {
+	u := wb.Updater
+	res := u.Result.Peek()
+	if res.Status != updater.StatusUpdateAvailable {
+		return
+	}
+	if res.Env.Method == updater.InstallFlatpak {
+		wb.ToastMgr.Push(wb.tPeek("upd.env_flatpak"), wb.tPeek("upd.flatpak_managed_msg"), feedback.ToneWarning)
+		return
+	}
+	if strings.TrimSpace(cand.Asset.DownloadURL) == "" || strings.TrimSpace(cand.Asset.Name) == "" {
 		wb.OpenExternalURL(res.HTMLURL)
+		return
+	}
+
+	u.SelectedCand.Set(cand)
+	u.ChoiceConfirmed.Set(true)
+	u.PackagePickerOpen.Set(false)
+
+	if dl := u.Downloaded.Peek(); dl != nil && dl.Asset.Name == cand.Asset.Name {
+		u.ApplyError.Set("")
+		u.RestartModalOpen.Set(true)
 		return
 	}
 	if u.Downloading.Peek() {
@@ -202,7 +284,7 @@ func (wb *Workbench) StartUpdateDownload() {
 	u.Downloaded.Set(nil)
 	u.DownloadError.Set("")
 	u.ApplyError.Set("")
-	u.DownloadProgress.Set(updater.DownloadProgress{Total: res.AssetSize})
+	u.DownloadProgress.Set(updater.DownloadProgress{Total: cand.Asset.Size})
 	u.Downloading.Set(true)
 
 	var hc *http.Client
@@ -216,14 +298,12 @@ func (wb *Workbench) StartUpdateDownload() {
 	u.dlMu.Unlock()
 
 	run := func() {
-		dl, err := updater.DownloadAndVerifyAsset(
+		dl, err := updater.DownloadAndVerifyCandidate(
 			ctx,
+			res,
+			cand,
 			hc,
-			res.LatestVersion,
-			res.AssetName,
-			res.DownloadURL,
-			res.AssetSize,
-			res.ChecksumsURL,
+			"",
 			func(p updater.DownloadProgress) {
 				wb.postUI(func() {
 					u.DownloadProgress.Set(p)
@@ -245,8 +325,11 @@ func (wb *Workbench) StartUpdateDownload() {
 			dlCopy := dl
 			u.Downloaded.Set(&dlCopy)
 			u.ApplyError.Set("")
+			if dl.Env.GOOS == "windows" && strings.TrimSpace(u.TargetInstallDir.Peek()) == "" {
+				u.TargetInstallDir.Set(dl.Env.TargetDir)
+			}
 			u.RestartModalOpen.Set(true)
-			wb.ToastMgr.Push(wb.tPeek("upd.dl_ready_badge"), dl.AssetName, feedback.ToneSuccess)
+			wb.ToastMgr.Push(wb.tPeek("upd.dl_ready_badge"), dl.Asset.Name, feedback.ToneSuccess)
 		})
 	}
 
@@ -269,8 +352,13 @@ func (wb *Workbench) CancelUpdateDownload() {
 	u.Downloading.Set(false)
 }
 
-// ConfirmApplyAndRestartUpdate atomically swaps the running PackVector binary with the verified download and relaunches.
+// ConfirmApplyAndRestartUpdate installs the verified update package and relaunches PackVector.
 func (wb *Workbench) ConfirmApplyAndRestartUpdate() {
+	wb.ConfirmApplyWithMode(false)
+}
+
+// ConfirmApplyWithMode installs the verified update with optional interactive setup wizard mode.
+func (wb *Workbench) ConfirmApplyWithMode(interactiveSetup bool) {
 	u := wb.Updater
 	if u.Applying.Peek() {
 		return
@@ -279,19 +367,31 @@ func (wb *Workbench) ConfirmApplyAndRestartUpdate() {
 	if dl == nil {
 		return
 	}
+	res := u.Result.Peek()
 	u.Applying.Set(true)
 	u.ApplyError.Set("")
 
 	dlVal := *dl
+	opts := updater.ApplyOptions{
+		BinaryName:       updater.DefaultRepo,
+		SudoPassword:     u.SudoPassword.Peek(),
+		TargetInstallDir: strings.TrimSpace(u.TargetInstallDir.Peek()),
+		InteractiveSetup: interactiveSetup,
+		AllowDowngrade:   res.IsChannelRollback,
+		PrivilegedRunner: u.PrivilegedRunnerOverride,
+	}
+
 	run := func() {
 		var (
 			ar  updater.ApplyResult
 			err error
 		)
-		if u.ApplyUpdateOverride != nil {
+		if u.ApplyOptionsOverride != nil {
+			ar, err = u.ApplyOptionsOverride(dlVal, opts)
+		} else if u.ApplyUpdateOverride != nil {
 			ar, err = u.ApplyUpdateOverride(dlVal)
 		} else {
-			ar, err = updater.ApplyUpdate(dlVal, "")
+			ar, err = updater.ApplyUpdateWithOptions(context.Background(), dlVal, opts)
 		}
 		if err != nil {
 			wb.postUI(func() {
@@ -301,20 +401,25 @@ func (wb *Workbench) ConfirmApplyAndRestartUpdate() {
 			return
 		}
 
-		relaunch := updater.RelaunchDetached
-		if u.RelaunchOverride != nil {
-			relaunch = u.RelaunchOverride
-		}
-		if rErr := relaunch(ar.RelaunchBin, nil); rErr != nil {
-			wb.postUI(func() {
-				u.Applying.Set(false)
-				u.ApplyError.Set(rErr.Error())
-			})
-			return
+		if !ar.ExternalAsync && strings.TrimSpace(ar.RelaunchBin) != "" {
+			var rErr error
+			if u.RelaunchOverride != nil {
+				rErr = u.RelaunchOverride(ar.RelaunchBin, ar.RelaunchArgs)
+			} else {
+				rErr = updater.SpawnDetachedRelaunchAfterPIDExit(os.Getpid(), ar.RelaunchBin, ar.RelaunchArgs)
+			}
+			if rErr != nil {
+				wb.postUI(func() {
+					u.Applying.Set(false)
+					u.ApplyError.Set(rErr.Error())
+				})
+				return
+			}
 		}
 
 		wb.postUI(func() {
 			u.Applying.Set(false)
+			u.SudoPassword.Set("")
 			u.RestartModalOpen.Set(false)
 			wb.AboutModal.Set(false)
 			if wb.MainWin != nil {
@@ -323,11 +428,31 @@ func (wb *Workbench) ConfirmApplyAndRestartUpdate() {
 		})
 	}
 
-	if wb.MainWin == nil && u.ApplyUpdateOverride != nil {
+	if wb.MainWin == nil && (u.CheckConfigOverride != nil || u.ApplyUpdateOverride != nil || u.ApplyOptionsOverride != nil || u.PrivilegedRunnerOverride != nil) {
 		run()
 	} else {
 		go run()
 	}
+}
+
+func (wb *Workbench) pickUpdaterInstallDir() {
+	pick := wb.PickExtractDir
+	curDir := strings.TrimSpace(wb.Updater.TargetInstallDir.Peek())
+	if curDir == "" {
+		curDir = wb.Updater.Result.Peek().Env.TargetDir
+	}
+	go func() {
+		if pick == nil {
+			return
+		}
+		chosen, err := pick(curDir)
+		if err != nil || strings.TrimSpace(chosen) == "" {
+			return
+		}
+		wb.postUI(func() {
+			wb.Updater.TargetInstallDir.Set(updater.NormalizeWindowsInstallDir(chosen))
+		})
+	}()
 }
 
 // OpenExternalURL safely opens an http(s) URL in the OS default browser.
@@ -445,7 +570,58 @@ func (wb *Workbench) renderAboutModal() {
 			})
 	})
 
+	wb.renderPackagePickerModal()
 	wb.renderUpdateRestartConfirmModal()
+}
+
+func updaterMethodBadge(wb *Workbench, m updater.InstallMethod) (string, badge.Tone) {
+	switch m {
+	case updater.InstallDEB:
+		return wb.tPeek("upd.env_deb"), badge.ToneAccent
+	case updater.InstallRPM:
+		return wb.tPeek("upd.env_rpm"), badge.ToneAccent
+	case updater.InstallAppImage:
+		return wb.tPeek("upd.env_appimage"), badge.ToneAccent
+	case updater.InstallFlatpak:
+		return wb.tPeek("upd.env_flatpak"), badge.ToneWarning
+	case updater.InstallWinSetup:
+		return wb.tPeek("upd.env_win_setup"), badge.ToneAccent
+	case updater.InstallMacApp:
+		return wb.tPeek("upd.env_mac_app"), badge.ToneAccent
+	case updater.InstallPortable:
+		return wb.tPeek("upd.env_portable"), badge.ToneNeutral
+	default:
+		return "", badge.ToneNeutral
+	}
+}
+
+func updaterFormatBadge(f updater.PackageFormat) string {
+	switch f {
+	case updater.FormatRPM:
+		return "RPM"
+	case updater.FormatDEB:
+		return "DEB"
+	case updater.FormatAppImage:
+		return "AppImage"
+	case updater.FormatTarZst:
+		return "TAR.ZST"
+	case updater.FormatPortableTar, updater.FormatStandaloneTar:
+		return "TAR.GZ"
+	case updater.FormatWinSetup:
+		return "Setup EXE"
+	case updater.FormatWinMSI:
+		return "MSI"
+	case updater.FormatPortableZip:
+		return "Portable ZIP"
+	case updater.FormatDMG:
+		return "DMG"
+	case updater.FormatMacAppZip:
+		return "macOS ZIP"
+	case updater.FormatWinExe:
+		return "EXE"
+	default:
+		return strings.ToUpper(string(f))
+	}
 }
 
 func (wb *Workbench) renderAboutModalBody() {
@@ -466,9 +642,20 @@ func (wb *Workbench) renderAboutModalBody() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
 					ui.Icon(svgPackVectorTitleGlyph).Style(s.Width(30), s.Height(30), s.TextColor(s.Palette.Accent))
 					ui.Column().Style(s.Gap(2)).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 							ui.Text(updater.AppName).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 							badge.Pill("v"+updater.AppVersion, badge.ToneAccent)
+							ui.Dynamic(func() {
+								_ = wb.Language.Get()
+								res := u.Result.Get()
+								if lbl, tone := updaterMethodBadge(wb, res.Env.Method); lbl != "" {
+									badge.Pill(lbl, tone)
+								}
+								if res.Env.GOOS == "linux" && res.Env.TargetDir != "" && !res.Env.DirWritable &&
+									res.Env.Method != updater.InstallDEB && res.Env.Method != updater.InstallRPM && res.Env.Method != updater.InstallFlatpak {
+									badge.Pill(wb.tPeek("upd.env_readonly_dir"), badge.ToneWarning)
+								}
+							})
 						})
 						ui.Text(fmt.Sprintf("%s/%s · %s · %s", runtime.GOOS, runtime.GOARCH, runtime.Version(), caps.PrimarySIMD)).
 							Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
@@ -508,10 +695,18 @@ func (wb *Workbench) renderAboutModalBody() {
 				if res.Status == "" || res.Status == updater.StatusIdle {
 					return
 				}
+				selCand := u.SelectedCand.Get()
 				isDL := u.Downloading.Get()
 				dlProg := u.DownloadProgress.Get()
 				dlErr := u.DownloadError.Get()
 				readyDL := u.Downloaded.Get()
+
+				activeName := selCand.Asset.Name
+				activeSize := selCand.Asset.Size
+				if activeName == "" {
+					activeName = res.AssetName
+					activeSize = res.AssetSize
+				}
 
 				statusCol := s.Palette.TextMuted
 				msg := wb.tPeek("upd.checking")
@@ -533,8 +728,11 @@ func (wb *Workbench) renderAboutModalBody() {
 					} else {
 						msg = wb.tPeek("upd.available_fmt", res.LatestVersion, res.CurrentVersion)
 					}
-					if res.PublishedAt != "" {
-						msg += " · " + res.PublishedAt
+					if pub := strings.TrimSpace(res.PublishedAt); pub != "" {
+						if len(pub) >= 10 && pub[4] == '-' && pub[7] == '-' {
+							pub = pub[:10]
+						}
+						msg += " · " + pub
 					}
 				case updater.StatusNoReleaseYet:
 					statusCol = s.Palette.TextMuted
@@ -562,11 +760,13 @@ func (wb *Workbench) renderAboutModalBody() {
 						})
 						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(0)).Children(func() {
 							if res.Status == updater.StatusUpdateAvailable {
-								if isDL {
+								if res.Env.Method == updater.InstallFlatpak {
+									badge.Pill(wb.tPeek("upd.env_flatpak"), badge.ToneWarning)
+								} else if isDL {
 									renderSquareToolbarButton(wb.tPeek("upd.btn_cancel_dl"), wb.tPeek("upd.btn_cancel_dl"), icons.Close, false, func() {
 										wb.CancelUpdateDownload()
 									})
-								} else if readyDL != nil && readyDL.AssetName == res.AssetName {
+								} else if readyDL != nil && readyDL.Asset.Name == activeName && activeName != "" {
 									renderSquareToolbarButton(wb.tPeek("upd.btn_restart_now"), wb.tPeek("upd.btn_restart_now"), icons.Refresh, true, func() {
 										u.ApplyError.Set("")
 										u.RestartModalOpen.Set(true)
@@ -578,7 +778,7 @@ func (wb *Workbench) renderAboutModalBody() {
 									} else if res.Prerelease {
 										dlLbl = wb.tPeek("upd.btn_install_prerelease")
 									}
-									renderSquareToolbarButton(dlLbl, res.AssetName, icons.Check, true, func() {
+									renderSquareToolbarButton(dlLbl, activeName, icons.Check, true, func() {
 										wb.StartUpdateDownload()
 									})
 								}
@@ -592,6 +792,11 @@ func (wb *Workbench) renderAboutModalBody() {
 							})
 						})
 					})
+
+					if res.Status == updater.StatusUpdateAvailable && res.Env.Method == updater.InstallFlatpak {
+						ui.Text(wb.tPeek("upd.flatpak_managed_msg")).
+							Style(s.FontSize(10.5), s.TextColor(s.Palette.Warning), s.Width(s.Fill))
+					}
 
 					// Row 1b: Proactive Pre-release hint when on Stable channel and a newer Beta exists
 					if res.Channel == updater.ChannelStable && res.AltPrereleaseVersion != "" && !isDL {
@@ -616,13 +821,33 @@ func (wb *Workbench) renderAboutModalBody() {
 						})
 					}
 
-					// Row 2: Matched Package Metadata
-					if res.Status == updater.StatusUpdateAvailable && res.AssetName != "" {
-						pkgText := fmt.Sprintf("%s/%s · %s", res.GOOS, res.GOARCH, res.AssetName)
-						if res.AssetSize > 0 {
-							pkgText += " (" + explorer.FormatSize(res.AssetSize) + ")"
+					// Row 2: Matched Package Metadata & Candidate Switcher
+					if res.Status == updater.StatusUpdateAvailable && activeName != "" {
+						goosDisp := res.Env.GOOS
+						if goosDisp == "" {
+							goosDisp = runtime.GOOS
 						}
-						ui.Text(pkgText).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+						goarchDisp := res.Env.GOARCH
+						if goarchDisp == "" {
+							goarchDisp = runtime.GOARCH
+						}
+						pkgText := fmt.Sprintf("%s/%s · %s", goosDisp, goarchDisp, activeName)
+						if activeSize > 0 {
+							pkgText += " (" + explorer.FormatSize(activeSize) + ")"
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.Wrap(true)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Grow(1), s.MinWidth(140)).Children(func() {
+								if fmtLbl := updaterFormatBadge(selCand.Format); fmtLbl != "" {
+									badge.Pill(fmtLbl, badge.ToneNeutral)
+								}
+								ui.Text(pkgText).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+							})
+							if len(res.Candidates) > 1 && !isDL {
+								renderSquareHeaderBtn(wb.tPeek("upd.btn_switch_pkg"), icons.Refresh, activeName, func() {
+									u.PackagePickerOpen.Set(true)
+								})
+							}
+						})
 					}
 
 					// Row 3: Live Download Progress Bar / Ready Badge / Error
@@ -643,7 +868,7 @@ func (wb *Workbench) renderAboutModalBody() {
 						})
 					} else if dlErr != "" {
 						ui.Text(dlErr).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.Danger), s.Width(s.Fill))
-					} else if readyDL != nil && readyDL.AssetName == res.AssetName {
+					} else if readyDL != nil && readyDL.Asset.Name == activeName && activeName != "" {
 						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 							badge.Pill(wb.tPeek("upd.dl_ready_badge"), badge.ToneSuccess)
 							if readyDL.SHA256Verified {
@@ -789,6 +1014,150 @@ func (wb *Workbench) renderAboutLinkRow(label, displayValue, tip string, onOpen,
 	})
 }
 
+func updaterConfirmDescription(wb *Workbench, dl updater.DownloadedUpdate, targetDir string) string {
+	switch dl.Format {
+	case updater.FormatDEB:
+		return wb.tPeek("upd.restart_desc_deb", dl.Version)
+	case updater.FormatRPM:
+		return wb.tPeek("upd.restart_desc_rpm", dl.Version)
+	case updater.FormatWinSetup, updater.FormatWinMSI:
+		return wb.tPeek("upd.restart_desc_win_setup", dl.Version)
+	case updater.FormatDMG, updater.FormatMacAppZip:
+		return wb.tPeek("upd.restart_desc_mac", dl.Version)
+	default:
+		if updater.RequiresElevation(dl, updater.ApplyOptions{TargetInstallDir: targetDir}) {
+			return wb.tPeek("upd.restart_desc_opt", dl.Version)
+		}
+		return wb.tPeek("upd.restart_desc", dl.Version)
+	}
+}
+
+func looksLikeElevationError(errMsg string) bool {
+	if errMsg == "" {
+		return false
+	}
+	low := strings.ToLower(errMsg)
+	return strings.Contains(low, "privilege") ||
+		strings.Contains(low, "password") ||
+		strings.Contains(low, "sudo") ||
+		strings.Contains(low, "permission denied")
+}
+
+func (wb *Workbench) renderPackagePickerModal() {
+	ui.Show(wb.Updater.PackagePickerOpen.Get, func() {
+		ui.Box().
+			OnClick(func() {
+				wb.Updater.PackagePickerOpen.Set(false)
+			}).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.RGBA(0, 0, 0, 0.62)),
+			).
+			Children(func() {
+				ui.Column().
+					OnClick(func() {}).
+					Style(
+						s.Width(520),
+						s.MaxWidth(s.Percent(92)),
+						s.MaxHeight(s.Percent(84)),
+						s.Radius(0),
+						s.Background(s.Palette.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.BorderStrong),
+						s.Shadow(s.BoxShadow{Y: 12, Blur: 32, Color: s.RGBA(0, 0, 0, 0.55)}),
+					).
+					Children(func() {
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(12, 16),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(0, 0, 1, 0),
+							s.BorderColor(s.Palette.Border),
+						).Children(func() {
+							ui.Text(wb.t("upd.pkg_picker_title")).
+								Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+							renderSquareHeaderBtn("", icons.Close, wb.tPeek("common.close"), func() {
+								wb.Updater.PackagePickerOpen.Set(false)
+							})
+						})
+
+						ui.Dynamic(func() {
+							_ = wb.Language.Get()
+							res := wb.Updater.Result.Get()
+							sel := wb.Updater.SelectedCand.Get()
+
+							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
+								ui.Text(wb.tPeek("upd.pkg_picker_desc")).
+									Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+
+								ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+										for _, cand := range res.Candidates {
+											c := cand
+											active := sel.Asset.Name == c.Asset.Name
+											borderCol := s.Palette.Border
+											bgCol := s.Palette.Background
+											if active {
+												borderCol = s.Palette.Accent
+												bgCol = s.Palette.Accent.Alpha(0.08)
+											}
+											ui.Row().
+												OnClick(func() {
+													wb.StartUpdateCandidateDownload(c)
+												}).
+												Style(
+													s.Width(s.Fill),
+													s.Padding(8, 10),
+													s.Align(s.Center),
+													s.Justify(s.SpaceBetween),
+													s.Gap(8),
+													s.Background(bgCol),
+													s.BorderWidth(1),
+													s.BorderColor(borderCol),
+													s.Cursor(s.CursorPointer),
+												).
+												Children(func() {
+													ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+														ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+															if fmtLbl := updaterFormatBadge(c.Format); fmtLbl != "" {
+																badge.Pill(fmtLbl, badge.ToneAccent)
+															}
+															if c.Recommended {
+																badge.Pill(wb.tPeek("upd.pkg_recommended"), badge.ToneSuccess)
+															}
+															if c.Asset.Size > 0 {
+																ui.Text(explorer.FormatSize(c.Asset.Size)).
+																	Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+															}
+														})
+														ui.Text(c.Asset.Name).
+															Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+													})
+													renderSquareToolbarButton(wb.tPeek("upd.btn_download"), c.Asset.Name, icons.Check, active, func() {
+														wb.StartUpdateCandidateDownload(c)
+													})
+												})
+										}
+									})
+								})
+
+								ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+									renderSquareToolbarButton(wb.tPeek("common.close"), wb.tPeek("common.close"), nil, false, func() {
+										wb.Updater.PackagePickerOpen.Set(false)
+									})
+								})
+							})
+						})
+					})
+			})
+	})
+}
+
 func (wb *Workbench) renderUpdateRestartConfirmModal() {
 	ui.Show(wb.Updater.RestartModalOpen.Get, func() {
 		ui.Box().
@@ -808,7 +1177,7 @@ func (wb *Workbench) renderUpdateRestartConfirmModal() {
 				ui.Column().
 					OnClick(func() {}).
 					Style(
-						s.Width(480),
+						s.Width(520),
 						s.MaxWidth(s.Percent(92)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
@@ -840,30 +1209,128 @@ func (wb *Workbench) renderUpdateRestartConfirmModal() {
 							dl := wb.Updater.Downloaded.Get()
 							applying := wb.Updater.Applying.Get()
 							applyErr := wb.Updater.ApplyError.Get()
-							verStr := ""
+							curTargetDir := strings.TrimSpace(wb.Updater.TargetInstallDir.Get())
 							assetStr := ""
+							desc := wb.tPeek("upd.restart_desc", updater.AppVersion)
+							effectiveDir := ""
+							needSudo := false
+							isSysPkg := false
+							isWinSetup := false
+							showWinDir := false
 							if dl != nil {
-								verStr = dl.Version
-								assetStr = dl.AssetName
+								assetStr = dl.Asset.Name
+								desc = updaterConfirmDescription(wb, *dl, curTargetDir)
+								optsPreview := updater.ApplyOptions{TargetInstallDir: curTargetDir}
+								effectiveDir = updater.ResolveEffectiveInstallDir(*dl, optsPreview)
+								needSudo = updater.RequiresElevation(*dl, optsPreview)
+								isSysPkg = dl.Format == updater.FormatDEB || dl.Format == updater.FormatRPM
+								isWinSetup = dl.Format == updater.FormatWinSetup || dl.Format == updater.FormatWinMSI
+								showWinDir = dl.Env.GOOS == "windows" || isWinSetup
 							}
+							if looksLikeElevationError(applyErr) {
+								needSudo = true
+							}
+
 							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
-								ui.Text(wb.tPeek("upd.restart_desc", verStr)).
+								ui.Text(desc).
 									Style(s.FontSize(11.5), s.TextColor(s.Palette.Text), s.Width(s.Fill))
+
 								if assetStr != "" {
 									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-										badge.Pill(wb.tPeek("upd.sha256_verified"), badge.ToneSuccess)
+										if dl != nil && dl.SHA256Verified {
+											badge.Pill(wb.tPeek("upd.sha256_verified"), badge.ToneSuccess)
+										}
+										if dl != nil {
+											if fmtLbl := updaterFormatBadge(dl.Format); fmtLbl != "" {
+												badge.Pill(fmtLbl, badge.ToneAccent)
+											}
+										}
 										ui.Text(assetStr).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 									})
 								}
+
+								if effectiveDir != "" {
+									ui.Row().Style(s.Width(s.Fill), s.Padding(6, 8), s.Align(s.Center), s.Gap(6), s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+										ui.Text(wb.tPeek("upd.target_dir_label")+":").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+										ui.Text(effectiveDir).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+									})
+								}
+
+								if showWinDir && dl != nil {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+										input.Text(wb.Updater.TargetInstallDir, input.TextOptions{
+											Label:       wb.tPeek("upd.win_dir_label"),
+											Placeholder: dl.Env.TargetDir,
+											Height:      30,
+											Clearable:   true,
+											Disabled:    applying,
+										})
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(6)).Children(func() {
+											if wb.PickExtractDir != nil {
+												renderSquareHeaderBtn(wb.tPeek("common.browse"), icons.FolderOpen, wb.tPeek("upd.win_dir_label"), func() {
+													if !applying {
+														wb.pickUpdaterInstallDir()
+													}
+												})
+											}
+											if dl.Env.TargetDir != "" {
+												renderSquareHeaderBtn(wb.tPeek("upd.btn_reset_dir"), icons.Refresh, dl.Env.TargetDir, func() {
+													if !applying {
+														wb.Updater.TargetInstallDir.Set(dl.Env.TargetDir)
+													}
+												})
+											}
+										})
+									})
+								}
+
+								if needSudo {
+									sudoHint := wb.tPeek("upd.sudo_opt_hint")
+									if isSysPkg {
+										sudoHint = wb.tPeek("upd.sudo_pkg_hint")
+									}
+									ui.Column().Style(
+										s.Width(s.Fill),
+										s.Padding(8, 10),
+										s.Gap(8),
+										s.Background(s.Palette.Warning.Alpha(0.08)),
+										s.BorderWidth(1),
+										s.BorderColor(s.Palette.Warning.Alpha(0.35)),
+									).Children(func() {
+										ui.Text(sudoHint).
+											Style(s.FontSize(10.5), s.TextColor(s.Palette.Warning), s.Width(s.Fill))
+										input.Password(wb.Updater.SudoPassword, input.PasswordOptions{
+											Label:       wb.tPeek("upd.sudo_label"),
+											Placeholder: wb.tPeek("upd.sudo_placeholder"),
+											Height:      32,
+											AutoFocus:   true,
+											Disabled:    applying,
+											OnSubmit: func() {
+												if !applying {
+													wb.ConfirmApplyAndRestartUpdate()
+												}
+											},
+										})
+									})
+								}
+
 								if applyErr != "" {
 									ui.Text(applyErr).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.Danger), s.Width(s.Fill))
 								}
-								ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+
+								ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.Wrap(true)).Children(func() {
 									renderSquareToolbarButton(wb.tPeek("upd.btn_later"), wb.tPeek("upd.btn_later"), nil, false, func() {
 										if !applying {
 											wb.Updater.RestartModalOpen.Set(false)
 										}
 									})
+									if isWinSetup {
+										renderSquareToolbarButton(wb.tPeek("upd.btn_setup_wizard"), wb.tPeek("upd.btn_setup_wizard"), icons.Float, false, func() {
+											if !applying {
+												wb.ConfirmApplyWithMode(true)
+											}
+										})
+									}
 									lbl := wb.tPeek("upd.btn_restart_now")
 									if applying {
 										lbl = wb.tPeek("upd.applying")

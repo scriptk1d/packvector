@@ -1,27 +1,23 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-// Package updater implements a pure-Go, zero-CGO GitHub Releases update checker,
-// concise visual changelog parser, SHA-256-verified in-app streaming downloader,
-// and cross-platform atomic binary self-updater for PackVector.
+// Package updater reuses github.com/scriptk1d/nothing/updater for online GitHub Releases checks,
+// OS/package-manager environment detection (RPM, DEB, AppImage, Flatpak, /opt portable, macOS, Windows),
+// SHA-256 verification, and atomic upgrade/relaunch flows for PackVector.
 package updater
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"regexp"
+	"os/exec"
 	"runtime"
-	"strconv"
+	"sort"
 	"strings"
-	"time"
+
+	nupdater "github.com/scriptk1d/nothing/updater"
 )
 
 // AppVersion is the current PackVector semantic version (overridable at build time via -ldflags -X).
-var AppVersion = "0.6.1"
+var AppVersion = "0.6.2"
 
 const (
 	AppName           = "PackVector"
@@ -34,6 +30,7 @@ const (
 	AppXURL           = "https://x.com/scriptk1d"
 	AppCopyright      = "Copyright (c) 2026 scriptk1d. All rights reserved."
 	AppLicenseName    = "MIT & MITNC-1.0"
+	AppFlatpakID      = "io.github.scriptk1d.packvector"
 
 	DefaultOwner       = "scriptk1d"
 	DefaultRepo        = "packvector"
@@ -42,808 +39,363 @@ const (
 	DefaultAPILatest   = "https://api.github.com/repos/scriptk1d/packvector/releases/latest"
 	DefaultAPIReleases = "https://api.github.com/repos/scriptk1d/packvector/releases?per_page=15"
 	DefaultHTMLLatest  = "https://github.com/scriptk1d/packvector/releases/latest"
-	DefaultTimeout     = 10 * time.Second
+	DefaultTimeout     = nupdater.DefaultTimeout
 )
 
-// Channel selects whether update checks target formal Stable releases or include Pre-release (Beta) builds.
-type Channel string
+// FormatTarZst identifies portable .tar.zst/.tzst PackVector release bundles alongside nothing/updater formats.
+const FormatTarZst PackageFormat = "tar.zst"
+
+// Re-export core types & errors directly from github.com/scriptk1d/nothing/updater.
+type (
+	Channel          = nupdater.Channel
+	Status           = nupdater.Status
+	ReleaseAsset     = nupdater.ReleaseAsset
+	Result           = nupdater.Result
+	Config           = nupdater.Config
+	RuntimeEnv       = nupdater.RuntimeEnv
+	EnvProbe         = nupdater.EnvProbe
+	InstallMethod    = nupdater.InstallMethod
+	PackageFormat    = nupdater.PackageFormat
+	CandidateAsset   = nupdater.CandidateAsset
+	DownloadProgress = nupdater.DownloadProgress
+	DownloadedUpdate = nupdater.DownloadedUpdate
+	ApplyOptions     = nupdater.ApplyOptions
+	ApplyResult      = nupdater.ApplyResult
+	ParsedChangelog  = nupdater.ParsedChangelog
+	ChangelogItem    = nupdater.ChangelogItem
+)
 
 const (
-	ChannelStable     Channel = "stable"
-	ChannelPrerelease Channel = "prerelease"
+	ChannelStable     Channel = nupdater.ChannelStable
+	ChannelPrerelease Channel = nupdater.ChannelPrerelease
+
+	StatusIdle            Status = nupdater.StatusIdle
+	StatusChecking        Status = nupdater.StatusChecking
+	StatusUpToDate        Status = nupdater.StatusUpToDate
+	StatusUpdateAvailable Status = nupdater.StatusUpdateAvailable
+	StatusNoReleaseYet    Status = nupdater.StatusNoReleaseYet
+	StatusError           Status = nupdater.StatusError
+
+	InstallUnknown  InstallMethod = nupdater.InstallUnknown
+	InstallRPM      InstallMethod = nupdater.InstallRPM
+	InstallDEB      InstallMethod = nupdater.InstallDEB
+	InstallAppImage InstallMethod = nupdater.InstallAppImage
+	InstallFlatpak  InstallMethod = nupdater.InstallFlatpak
+	InstallPortable InstallMethod = nupdater.InstallPortable
+	InstallWinSetup InstallMethod = nupdater.InstallWinSetup
+	InstallMacApp   InstallMethod = nupdater.InstallMacApp
+
+	FormatUnknown       PackageFormat = nupdater.FormatUnknown
+	FormatRPM           PackageFormat = nupdater.FormatRPM
+	FormatDEB           PackageFormat = nupdater.FormatDEB
+	FormatAppImage      PackageFormat = nupdater.FormatAppImage
+	FormatPortableTar   PackageFormat = nupdater.FormatPortableTar
+	FormatStandaloneTar PackageFormat = nupdater.FormatStandaloneTar
+	FormatWinSetup      PackageFormat = nupdater.FormatWinSetup
+	FormatWinMSI        PackageFormat = nupdater.FormatWinMSI
+	FormatPortableZip   PackageFormat = nupdater.FormatPortableZip
+	FormatDMG           PackageFormat = nupdater.FormatDMG
+	FormatMacAppZip     PackageFormat = nupdater.FormatMacAppZip
+	FormatWinExe        PackageFormat = nupdater.FormatWinExe
 )
 
-// NormalizeChannel normalizes config or user strings into ChannelStable or ChannelPrerelease.
-func NormalizeChannel(raw string) Channel {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "prerelease", "pre-release", "beta", "test", "testing", "preview", "rc", "nightly":
-		return ChannelPrerelease
-	default:
-		return ChannelStable
-	}
-}
-
-// IsPrereleaseVersion reports whether v carries a SemVer pre-release suffix (e.g. "0.6.0-beta.1").
-func IsPrereleaseVersion(v string) bool {
-	return parseSemver(v).pre != ""
-}
-
-// Status classifies the outcome of an online update check.
-type Status string
-
-const (
-	StatusIdle            Status = "idle"
-	StatusChecking        Status = "checking"
-	StatusUpToDate        Status = "up_to_date"
-	StatusUpdateAvailable Status = "update_available"
-	StatusNoReleaseYet    Status = "no_release_yet"
-	StatusError           Status = "error"
+var (
+	ErrElevationRequired    = nupdater.ErrElevationRequired
+	ErrFlatpakManagedUpdate = nupdater.ErrFlatpakManagedUpdate
 )
 
-// ReleaseAsset describes a downloadable artifact attached to a GitHub release.
-type ReleaseAsset struct {
-	Name        string `json:"name"`
-	DownloadURL string `json:"browser_download_url"`
-	Size        int64  `json:"size"`
-	ContentType string `json:"content_type"`
+func NormalizeChannel(raw string) Channel { return nupdater.NormalizeChannel(raw) }
+func IsPrereleaseVersion(v string) bool   { return nupdater.IsPrereleaseVersion(v) }
+func NormalizeVersion(v string) string    { return nupdater.NormalizeVersion(v) }
+func CompareVersions(a, b string) int     { return nupdater.CompareVersions(a, b) }
+func CleanupStaleUpdateArtifacts()        { nupdater.CleanupStaleUpdateArtifacts() }
+func CleanExecutablePath(p string) string { return nupdater.CleanExecutablePath(p) }
+func FormatByteSize(n int64) string       { return nupdater.FormatByteSize(n) }
+func ParseConciseChangelog(raw, ver string) ParsedChangelog {
+	return nupdater.ParseConciseChangelog(raw, ver, AppName)
+}
+func SpawnDetachedRelaunchAfterPIDExit(pid int, binPath string, args []string) error {
+	return nupdater.SpawnDetachedRelaunchAfterPIDExit(pid, binPath, args)
+}
+func VerifyManifestEd25519(manifestBytes, sigPayload []byte, pubKeyHex string) error {
+	return nupdater.VerifyManifestEd25519(manifestBytes, sigPayload, pubKeyHex)
 }
 
-// Result holds the structured, UI-ready result of checking for the latest PackVector release.
-type Result struct {
-	Status               Status
-	Channel              Channel
-	CurrentVersion       string
-	LatestVersion        string
-	Prerelease           bool
-	IsChannelRollback    bool
-	AltPrereleaseVersion string
-	AltPrereleaseHTMLURL string
-	ReleaseTitle         string
-	ReleaseNotes         string
-	Changelog            ParsedChangelog
-	PublishedAt          string
-	HTMLURL              string
-	DownloadURL          string
-	AssetName            string
-	AssetSize            int64
-	ChecksumsURL         string
-	GOOS                 string
-	GOARCH               string
-	CheckedAt            string
-	ErrorMessage         string
+// DetectRuntimeEnvironment detects whether PackVector was installed via DEB, RPM, AppImage, Flatpak,
+// macOS .app, Windows Setup, or portable archive (including read-only paths like /opt).
+func DetectRuntimeEnvironment() RuntimeEnv {
+	return nupdater.DetectRuntimeEnvironment(AppName, DefaultRepo, AppFlatpakID)
 }
 
-// Config configures endpoints, channel, target platform, and HTTP client (overridable in unit tests).
-type Config struct {
-	APILatestURL   string
-	APIReleasesURL string
-	HTMLLatestURL  string
-	ReleasesURL    string
-	Channel        Channel
-	GOOS           string
-	GOARCH         string
-	Client         *http.Client
+// DetectRuntimeEnvironmentWithProbe classifies the installation environment from probe signals.
+func DetectRuntimeEnvironmentWithProbe(p EnvProbe) RuntimeEnv {
+	return nupdater.DetectRuntimeEnvironmentWithProbe(p)
 }
 
-type githubReleasePayload struct {
-	TagName     string         `json:"tag_name"`
-	Name        string         `json:"name"`
-	Body        string         `json:"body"`
-	HTMLURL     string         `json:"html_url"`
-	PublishedAt string         `json:"published_at"`
-	Draft       bool           `json:"draft"`
-	Prerelease  bool           `json:"prerelease"`
-	Assets      []ReleaseAsset `json:"assets"`
-}
-
-var htmlReleaseTagRe = regexp.MustCompile(`/releases/tag/(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?)`)
-
-// CheckLatest queries GitHub Releases for the latest published Stable release.
-func CheckLatest(ctx context.Context, currentVersion string) Result {
-	return CheckLatestWithConfig(ctx, currentVersion, Config{})
-}
-
-// CheckLatestWithConfig queries the configured release endpoints on the requested update channel
-// and compares against currentVersion using SemVer 2.0.0 rules.
-func CheckLatestWithConfig(ctx context.Context, currentVersion string, cfg Config) Result {
-	ch := NormalizeChannel(string(cfg.Channel))
-	releasesURL := strings.TrimSpace(cfg.ReleasesURL)
-	if releasesURL == "" {
-		releasesURL = DefaultReleasesURL
-	}
-	htmlURL := strings.TrimSpace(cfg.HTMLLatestURL)
-	if htmlURL == "" {
-		htmlURL = DefaultHTMLLatest
-	}
-
-	apiURL := strings.TrimSpace(cfg.APIReleasesURL)
-	if apiURL == "" {
-		if strings.TrimSpace(cfg.APILatestURL) != "" {
-			apiURL = strings.TrimSpace(cfg.APILatestURL)
-		} else {
-			apiURL = DefaultAPIReleases
+// ClassifyAssetFormat parses release asset filenames (extending nothing/updater with .tar.zst/.tzst support).
+func ClassifyAssetFormat(name string) (goos string, format PackageFormat, arch string, isUniversal bool) {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasSuffix(low, ".tar.zst") || strings.HasSuffix(low, ".tzst") {
+		switch {
+		case strings.Contains(low, "universal"):
+			isUniversal = true
+			arch = "universal"
+		case strings.Contains(low, "arm64") || strings.Contains(low, "aarch64"):
+			arch = "arm64"
+		case strings.Contains(low, "amd64") || strings.Contains(low, "x86_64") || strings.Contains(low, "x64"):
+			arch = "amd64"
+		case strings.Contains(low, "riscv64"):
+			arch = "riscv64"
+		case strings.Contains(low, "loong64"):
+			arch = "loong64"
+		case strings.Contains(low, "386") || strings.Contains(low, "i686"):
+			arch = "386"
+		}
+		switch {
+		case strings.Contains(low, "darwin") || strings.Contains(low, "macos") || strings.Contains(low, "osx"):
+			return "darwin", FormatTarZst, arch, isUniversal
+		case strings.Contains(low, "windows") || strings.Contains(low, "win"):
+			return "windows", FormatTarZst, arch, isUniversal
+		case strings.Contains(low, "linux"):
+			return "linux", FormatTarZst, arch, isUniversal
+		default:
+			return "", FormatTarZst, arch, isUniversal
 		}
 	}
+	return nupdater.ClassifyAssetFormat(name)
+}
 
-	goos := strings.TrimSpace(cfg.GOOS)
+// RankCandidateAssets ranks compatible release artifacts for env using nothing/updater
+// plus PackVector .tar.zst portable priority when running standalone.
+func RankCandidateAssets(assets []ReleaseAsset, env RuntimeEnv) (candidates []CandidateAsset, needsChoice bool) {
+	cands, needsChoice := nupdater.RankCandidateAssets(assets, env)
+
+	goos := strings.ToLower(strings.TrimSpace(env.GOOS))
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	goarch := strings.TrimSpace(cfg.GOARCH)
+	goarch := strings.ToLower(strings.TrimSpace(env.GOARCH))
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
 
-	curNorm := NormalizeVersion(currentVersion)
-	if curNorm == "" {
-		curNorm = NormalizeVersion(AppVersion)
-	}
-	nowText := time.Now().Format("15:04:05")
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
-		defer cancel()
+	seen := make(map[string]bool, len(cands))
+	for _, c := range cands {
+		seen[c.Asset.Name] = true
 	}
 
-	httpClient := cfg.Client
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: DefaultTimeout}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ch,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   err.Error(),
-		}
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "packvector-updater/"+curNorm)
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ch,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   err.Error(),
-		}
-	}
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	_ = resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		if readErr != nil {
-			return Result{
-				Status:         StatusError,
-				Channel:        ch,
-				CurrentVersion: curNorm,
-				HTMLURL:        releasesURL,
-				GOOS:           goos,
-				GOARCH:         goarch,
-				CheckedAt:      nowText,
-				ErrorMessage:   readErr.Error(),
-			}
-		}
-		releases, parseErr := decodeReleasePayloads(bodyBytes)
-		if parseErr != nil {
-			return Result{
-				Status:         StatusError,
-				Channel:        ch,
-				CurrentVersion: curNorm,
-				HTMLURL:        releasesURL,
-				GOOS:           goos,
-				GOARCH:         goarch,
-				CheckedAt:      nowText,
-				ErrorMessage:   fmt.Sprintf("invalid release json: %v", parseErr),
-			}
-		}
-		chosen, altPreVer, altPreURL, ok := selectReleaseForChannel(releases, ch, curNorm)
-		if !ok {
-			return Result{
-				Status:               StatusNoReleaseYet,
-				Channel:              ch,
-				CurrentVersion:       curNorm,
-				AltPrereleaseVersion: altPreVer,
-				AltPrereleaseHTMLURL: altPreURL,
-				HTMLURL:              releasesURL,
-				GOOS:                 goos,
-				GOARCH:               goarch,
-				CheckedAt:            nowText,
-			}
-		}
-		tag := NormalizeVersion(chosen.TagName)
-		res := buildComparisonResult(curNorm, tag, chosen, ch, releasesURL, goos, goarch, nowText)
-		res.AltPrereleaseVersion = altPreVer
-		res.AltPrereleaseHTMLURL = altPreURL
-		return res
-
-	case http.StatusNotFound:
-		return Result{
-			Status:         StatusNoReleaseYet,
-			Channel:        ch,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-		}
-
-	case http.StatusForbidden, http.StatusTooManyRequests:
-		if ch == ChannelPrerelease {
-			return checkPrereleaseViaHTMLPage(ctx, httpClient, curNorm, releasesURL, goos, goarch, nowText)
-		}
-		return checkViaHTMLRedirect(ctx, httpClient, curNorm, ch, htmlURL, releasesURL, goos, goarch, nowText)
-
-	default:
-		return Result{
-			Status:         StatusError,
-			Channel:        ch,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   fmt.Sprintf("HTTP %d", resp.StatusCode),
-		}
-	}
-}
-
-func decodeReleasePayloads(raw []byte) ([]githubReleasePayload, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, fmt.Errorf("empty response body")
-	}
-	if trimmed[0] == '[' {
-		var list []githubReleasePayload
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return nil, err
-		}
-		return list, nil
-	}
-	var single githubReleasePayload
-	if err := json.Unmarshal(trimmed, &single); err != nil {
-		return nil, err
-	}
-	return []githubReleasePayload{single}, nil
-}
-
-func isPayloadPrerelease(p githubReleasePayload) bool {
-	return p.Prerelease || IsPrereleaseVersion(p.TagName)
-}
-
-func selectReleaseForChannel(list []githubReleasePayload, ch Channel, curNorm string) (chosen githubReleasePayload, altPreVer string, altPreURL string, ok bool) {
-	var bestStable *githubReleasePayload
-	var bestStableVer string
-	var bestAny *githubReleasePayload
-	var bestAnyVer string
-	var bestPre *githubReleasePayload
-	var bestPreVer string
-
-	for i := range list {
-		p := list[i]
-		if p.Draft {
+	var extras []CandidateAsset
+	for _, a := range assets {
+		if seen[a.Name] {
 			continue
 		}
-		ver := NormalizeVersion(p.TagName)
-		if ver == "" {
+		aOS, aFmt, aArch, aUni := ClassifyAssetFormat(a.Name)
+		if aFmt != FormatTarZst {
 			continue
 		}
-		isPre := isPayloadPrerelease(p)
-		if bestAny == nil || CompareVersions(bestAnyVer, ver) < 0 {
-			cp := p
-			bestAny = &cp
-			bestAnyVer = ver
+		if aOS != "" && aOS != goos {
+			continue
 		}
-		if isPre {
-			if bestPre == nil || CompareVersions(bestPreVer, ver) < 0 {
-				cp := p
-				bestPre = &cp
-				bestPreVer = ver
+		if aArch != "" && !aUni && aArch != goarch {
+			continue
+		}
+		extras = append(extras, CandidateAsset{
+			Asset:       a,
+			Format:      FormatTarZst,
+			IsUniversal: aUni,
+		})
+	}
+	if len(extras) > 0 {
+		combined := make([]CandidateAsset, 0, len(cands)+len(extras))
+		combined = append(combined, cands...)
+		combined = append(combined, extras...)
+		sort.SliceStable(combined, func(i, j int) bool {
+			si := packvectorCandidateScore(combined[i], env, goarch)
+			sj := packvectorCandidateScore(combined[j], env, goarch)
+			if si != sj {
+				return si > sj
 			}
-		} else {
-			if bestStable == nil || CompareVersions(bestStableVer, ver) < 0 {
-				cp := p
-				bestStable = &cp
-				bestStableVer = ver
+			return combined[i].Asset.Name < combined[j].Asset.Name
+		})
+		for i := range combined {
+			combined[i].Recommended = i == 0
+		}
+		cands = combined
+	}
+	if len(cands) > 1 && env.Ambiguous {
+		needsChoice = true
+	}
+	return cands, needsChoice
+}
+
+func packvectorCandidateScore(c CandidateAsset, env RuntimeEnv, goarch string) int {
+	aOS, _, aArch, aUni := ClassifyAssetFormat(c.Asset.Name)
+	_ = aOS
+	sc := 10
+	if aArch == goarch {
+		sc += 20
+	} else if aUni || (env.GOOS == "darwin" && aArch == "") {
+		sc += 15
+	}
+	switch env.Method {
+	case InstallDEB:
+		if c.Format == FormatDEB {
+			sc += 120
+		}
+	case InstallRPM:
+		if c.Format == FormatRPM {
+			sc += 120
+		}
+	case InstallAppImage:
+		if c.Format == FormatAppImage {
+			sc += 120
+		}
+	case InstallMacApp:
+		if c.Format == FormatMacAppZip {
+			sc += 110
+		} else if c.Format == FormatDMG {
+			sc += 95
+		}
+	case InstallWinSetup:
+		if c.Format == FormatWinSetup {
+			sc += 110
+		} else if c.Format == FormatWinMSI {
+			sc += 95
+		} else if c.Format == FormatPortableZip {
+			sc += 75
+		}
+	default: // InstallPortable / unknown
+		switch c.Format {
+		case FormatTarZst:
+			if env.GOOS == "windows" {
+				sc += 80
+			} else {
+				sc += 105
+			}
+		case FormatPortableTar, FormatStandaloneTar:
+			sc += 95
+		case FormatPortableZip, FormatWinExe:
+			if env.GOOS == "windows" {
+				sc += 105
+			} else {
+				sc += 80
+			}
+		case FormatWinSetup:
+			sc += 65
+		case FormatDEB, FormatRPM:
+			if env.PreferredDistroFormat == c.Format {
+				sc += 45
+			} else {
+				sc += 25
+			}
+		case FormatAppImage:
+			sc += 55
+		}
+	}
+	return sc
+}
+
+// CheckLatest queries GitHub Releases for PackVector on the Stable channel.
+func CheckLatest(ctx context.Context, currentVersion string) Result {
+	return CheckLatestWithConfig(ctx, currentVersion, Config{})
+}
+
+// CheckLatestWithConfig queries GitHub Releases via github.com/scriptk1d/nothing/updater
+// with automatic PackVector runtime environment detection and candidate asset ranking.
+func CheckLatestWithConfig(ctx context.Context, currentVersion string, cfg Config) Result {
+	if strings.TrimSpace(cfg.Owner) == "" && strings.TrimSpace(cfg.APIReleasesURL) == "" && strings.TrimSpace(cfg.APILatestURL) == "" {
+		cfg.Owner = DefaultOwner
+		cfg.Repo = DefaultRepo
+	}
+	if strings.TrimSpace(cfg.AppName) == "" {
+		cfg.AppName = AppName
+	}
+	if strings.TrimSpace(cfg.BinaryName) == "" {
+		cfg.BinaryName = DefaultRepo
+	}
+	if strings.TrimSpace(cfg.FlatpakID) == "" {
+		cfg.FlatpakID = AppFlatpakID
+	}
+	if strings.TrimSpace(cfg.ReleasesURL) == "" {
+		cfg.ReleasesURL = DefaultReleasesURL
+	}
+	if strings.TrimSpace(cfg.HTMLLatestURL) == "" && strings.TrimSpace(cfg.APIReleasesURL) == "" && strings.TrimSpace(cfg.APILatestURL) == "" {
+		cfg.HTMLLatestURL = DefaultHTMLLatest
+	}
+
+	curVer := strings.TrimSpace(currentVersion)
+	if curVer == "" {
+		curVer = AppVersion
+	}
+
+	res := nupdater.CheckLatest(ctx, curVer, cfg)
+
+	// Merge any .tar.zst/.tzst release candidates alongside nothing/updater candidates
+	// when running standalone/portable builds.
+	if len(res.Candidates) > 0 {
+		rawAssets := make([]ReleaseAsset, len(res.Candidates))
+		for i, c := range res.Candidates {
+			rawAssets[i] = c.Asset
+		}
+		ranked, needsChoice := RankCandidateAssets(rawAssets, res.Env)
+		if len(ranked) > 0 {
+			res.Candidates = ranked
+			res.NeedsAssetChoice = needsChoice
+			res.AssetName = ranked[0].Asset.Name
+			res.AssetSize = ranked[0].Asset.Size
+			res.MatchedFormat = ranked[0].Format
+			if strings.TrimSpace(ranked[0].Asset.DownloadURL) != "" {
+				res.DownloadURL = ranked[0].Asset.DownloadURL
 			}
 		}
-	}
-
-	if ch == ChannelPrerelease {
-		if bestAny == nil {
-			return githubReleasePayload{}, "", "", false
-		}
-		return *bestAny, "", "", true
-	}
-
-	// On Stable channel: also advertise any newer Pre-release build if newer than both current & latest stable.
-	if bestPre != nil {
-		baseline := curNorm
-		if bestStable != nil && CompareVersions(baseline, bestStableVer) < 0 {
-			baseline = bestStableVer
-		}
-		if CompareVersions(baseline, bestPreVer) < 0 {
-			altPreVer = bestPreVer
-			altPreURL = strings.TrimSpace(bestPre.HTMLURL)
-		}
-	}
-	if bestStable == nil {
-		return githubReleasePayload{}, altPreVer, altPreURL, false
-	}
-	return *bestStable, altPreVer, altPreURL, true
-}
-
-func checkViaHTMLRedirect(ctx context.Context, baseClient *http.Client, curNorm string, ch Channel, htmlURL, releasesURL, goos, goarch, nowText string) Result {
-	noRedirect := &http.Client{
-		Transport: baseClient.Transport,
-		Timeout:   baseClient.Timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, htmlURL, nil)
-	if err != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ch,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   err.Error(),
-		}
-	}
-	req.Header.Set("User-Agent", "packvector-updater/"+curNorm)
-	resp, err := noRedirect.Do(req)
-	if err != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ch,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   err.Error(),
-		}
-	}
-	loc := resp.Header.Get("Location")
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-
-	if m := htmlReleaseTagRe.FindStringSubmatch(loc); len(m) >= 2 {
-		latest := NormalizeVersion(m[1])
-		payload := githubReleasePayload{
-			TagName: m[1],
-			Name:    "PackVector v" + latest,
-			HTMLURL: strings.TrimRight(releasesURL, "/") + "/tag/" + m[1],
-		}
-		return buildComparisonResult(curNorm, latest, payload, ch, releasesURL, goos, goarch, nowText)
-	}
-	return Result{
-		Status:         StatusNoReleaseYet,
-		Channel:        ch,
-		CurrentVersion: curNorm,
-		HTMLURL:        releasesURL,
-		GOOS:           goos,
-		GOARCH:         goarch,
-		CheckedAt:      nowText,
-	}
-}
-
-func checkPrereleaseViaHTMLPage(ctx context.Context, httpClient *http.Client, curNorm, releasesURL, goos, goarch, nowText string) Result {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releasesURL, nil)
-	if err != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ChannelPrerelease,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   err.Error(),
-		}
-	}
-	req.Header.Set("User-Agent", "packvector-updater/"+curNorm)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ChannelPrerelease,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   err.Error(),
-		}
-	}
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	_ = resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return Result{
-			Status:         StatusNoReleaseYet,
-			Channel:        ChannelPrerelease,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-		}
-	}
-	if resp.StatusCode != http.StatusOK || readErr != nil {
-		return Result{
-			Status:         StatusError,
-			Channel:        ChannelPrerelease,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-			ErrorMessage:   fmt.Sprintf("GitHub API rate-limited (HTTP %d)", resp.StatusCode),
-		}
-	}
-
-	matches := htmlReleaseTagRe.FindAllStringSubmatch(string(bodyBytes), -1)
-	bestTag := ""
-	bestRawTag := ""
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
-		}
-		norm := NormalizeVersion(m[1])
-		if norm == "" {
-			continue
-		}
-		if bestTag == "" || CompareVersions(bestTag, norm) < 0 {
-			bestTag = norm
-			bestRawTag = m[1]
-		}
-	}
-	if bestTag == "" {
-		return Result{
-			Status:         StatusNoReleaseYet,
-			Channel:        ChannelPrerelease,
-			CurrentVersion: curNorm,
-			HTMLURL:        releasesURL,
-			GOOS:           goos,
-			GOARCH:         goarch,
-			CheckedAt:      nowText,
-		}
-	}
-	tagPage := strings.TrimRight(releasesURL, "/") + "/tag/" + bestRawTag
-	payload := githubReleasePayload{
-		TagName:    bestRawTag,
-		Name:       "PackVector v" + bestTag,
-		HTMLURL:    tagPage,
-		Prerelease: IsPrereleaseVersion(bestTag),
-	}
-	return buildComparisonResult(curNorm, bestTag, payload, ChannelPrerelease, releasesURL, goos, goarch, nowText)
-}
-
-func buildComparisonResult(curNorm, latestNorm string, payload githubReleasePayload, ch Channel, fallbackURL, goos, goarch, nowText string) Result {
-	pageURL := strings.TrimSpace(payload.HTMLURL)
-	if pageURL == "" {
-		pageURL = fallbackURL
-	}
-	pub := strings.TrimSpace(payload.PublishedAt)
-	if len(pub) >= 10 {
-		pub = pub[:10]
-	}
-	rawBody := strings.TrimSpace(payload.Body)
-	parsedCL := ParseConciseChangelog(rawBody, latestNorm)
-	notes := rawBody
-	if len(notes) > 1200 {
-		notes = strings.TrimSpace(notes[:1200]) + "..."
-	}
-	isPre := isPayloadPrerelease(payload) || IsPrereleaseVersion(latestNorm)
-	res := Result{
-		Channel:        ch,
-		CurrentVersion: curNorm,
-		LatestVersion:  latestNorm,
-		Prerelease:     isPre,
-		ReleaseTitle:   strings.TrimSpace(payload.Name),
-		ReleaseNotes:   notes,
-		Changelog:      parsedCL,
-		PublishedAt:    pub,
-		HTMLURL:        pageURL,
-		DownloadURL:    pageURL,
-		ChecksumsURL:   FindChecksumsAssetURL(payload.Assets),
-		GOOS:           goos,
-		GOARCH:         goarch,
-		CheckedAt:      nowText,
-	}
-	if best := SelectBestAssetForPlatform(payload.Assets, goos, goarch); best != nil {
-		if strings.TrimSpace(best.DownloadURL) != "" {
-			res.DownloadURL = strings.TrimSpace(best.DownloadURL)
-		}
-		res.AssetName = best.Name
-		res.AssetSize = best.Size
-	}
-
-	cmp := CompareVersions(curNorm, latestNorm)
-	if cmp < 0 {
-		res.Status = StatusUpdateAvailable
-	} else if cmp > 0 && ch == ChannelStable && IsPrereleaseVersion(curNorm) && !isPre && latestNorm != "" {
-		res.Status = StatusUpdateAvailable
-		res.IsChannelRollback = true
-	} else {
-		res.Status = StatusUpToDate
 	}
 	return res
+}
+
+// ParseSHA256Sums parses a sha256sum manifest and returns assetName's 64-char hex digest.
+func ParseSHA256Sums(manifest string, assetName string) (string, bool) {
+	sums := nupdater.ParseSHA256Manifest(manifest)
+	want := strings.TrimSpace(assetName)
+	if idx := strings.LastIndexAny(want, `/\`); idx >= 0 {
+		want = want[idx+1:]
+	}
+	digest, ok := sums[want]
+	return digest, ok
 }
 
 // FindChecksumsAssetURL locates SHA256SUMS.txt inside a release's asset list.
 func FindChecksumsAssetURL(assets []ReleaseAsset) string {
 	for _, a := range assets {
 		low := strings.ToLower(strings.TrimSpace(a.Name))
-		if low == "sha256sums.txt" || low == "sha256sums" || strings.Contains(low, "sha256") && strings.HasSuffix(low, ".txt") {
+		if low == "sha256sums.txt" || low == "checksums.txt" || strings.HasSuffix(low, "sha256sums.txt") {
 			return strings.TrimSpace(a.DownloadURL)
 		}
 	}
 	return ""
 }
 
-// NormalizeVersion strips leading "v"/"V" prefixes and surrounding whitespace.
-func NormalizeVersion(v string) string {
-	s := strings.TrimSpace(v)
-	s = strings.TrimPrefix(s, "v")
-	s = strings.TrimPrefix(s, "V")
-	return strings.TrimSpace(s)
-}
-
-type parsedSemver struct {
-	nums [3]int
-	pre  string
-}
-
-func parseSemver(v string) parsedSemver {
-	clean := NormalizeVersion(v)
-	if plus := strings.IndexByte(clean, '+'); plus >= 0 {
-		clean = clean[:plus]
-	}
-	var pre string
-	if dash := strings.IndexByte(clean, '-'); dash >= 0 {
-		pre = clean[dash+1:]
-		clean = clean[:dash]
-	}
-	parts := strings.Split(clean, ".")
-	var out parsedSemver
-	out.pre = pre
-	for i := 0; i < len(parts) && i < 3; i++ {
-		if n, err := strconv.Atoi(strings.TrimSpace(parts[i])); err == nil {
-			out.nums[i] = n
-		}
-	}
-	return out
-}
-
-// CompareVersions returns -1 if a < b, 0 if a == b, and +1 if a > b per SemVer 2.0.0 §11.
-func CompareVersions(a, b string) int {
-	pa := parseSemver(a)
-	pb := parseSemver(b)
-	for i := 0; i < 3; i++ {
-		if pa.nums[i] < pb.nums[i] {
-			return -1
-		}
-		if pa.nums[i] > pb.nums[i] {
-			return 1
-		}
-	}
-	if pa.pre == "" && pb.pre == "" {
-		return 0
-	}
-	if pa.pre != "" && pb.pre == "" {
-		return -1
-	}
-	if pa.pre == "" && pb.pre != "" {
-		return 1
-	}
-	return comparePrereleaseIdentifiers(pa.pre, pb.pre)
-}
-
-func comparePrereleaseIdentifiers(a, b string) int {
-	if a == b {
-		return 0
-	}
-	sa := strings.Split(a, ".")
-	sb := strings.Split(b, ".")
-	limit := min(len(sa), len(sb))
-	for i := range limit {
-		ia, ib := sa[i], sb[i]
-		if ia == ib {
-			continue
-		}
-		na, errA := parseDecimalIdentifier(ia)
-		nb, errB := parseDecimalIdentifier(ib)
-		switch {
-		case errA == nil && errB == nil:
-			if na < nb {
-				return -1
-			}
-			if na > nb {
-				return 1
-			}
-		case errA == nil && errB != nil:
-			return -1
-		case errA != nil && errB == nil:
-			return 1
-		default:
-			return strings.Compare(ia, ib)
-		}
-	}
-	if len(sa) < len(sb) {
-		return -1
-	}
-	if len(sa) > len(sb) {
-		return 1
-	}
-	return 0
-}
-
-func parseDecimalIdentifier(s string) (uint64, error) {
-	if s == "" {
-		return 0, fmt.Errorf("empty")
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, fmt.Errorf("non-digit")
-		}
-	}
-	return strconv.ParseUint(s, 10, 64)
-}
-
-func isExcludedReleaseAsset(lowerName string) bool {
-	if lowerName == "" || lowerName == "pkgbuild" || strings.Contains(lowerName, "pkgbuild") {
-		return true
-	}
-	if strings.Contains(lowerName, "sha256") || strings.Contains(lowerName, "sha512") || strings.Contains(lowerName, "checksum") {
-		return true
-	}
-	excludedSuffixes := []string{
-		".deb", ".rpm", ".dmg", ".msi", ".pkg", ".appimage", ".apk", ".ebuild",
-		".sig", ".asc", ".pem", ".sbom", ".spdx", ".txt", ".json", ".pvrec", ".pvrev",
-	}
-	for _, suf := range excludedSuffixes {
-		if strings.HasSuffix(lowerName, suf) {
-			return true
-		}
-	}
-	return false
-}
-
-func portableArchiveFormatBonus(lowerName, goos string) (int, bool) {
-	isTarZst := strings.HasSuffix(lowerName, ".tar.zst") || strings.HasSuffix(lowerName, ".tzst")
-	isTarGz := strings.HasSuffix(lowerName, ".tar.gz") || strings.HasSuffix(lowerName, ".tgz")
-	isZip := strings.HasSuffix(lowerName, ".zip")
-
-	if !isTarZst && !isTarGz && !isZip {
-		return 0, false
-	}
-	if goos == "windows" {
-		switch {
-		case isZip:
-			return 25, true
-		case isTarZst:
-			return 20, true
-		default:
-			return 15, true
-		}
-	}
-	switch {
-	case isTarZst:
-		return 25, true
-	case isTarGz:
-		return 20, true
-	default:
-		return 15, true
-	}
-}
-
-// SelectBestAssetForPlatform picks the best matching portable PackVector release archive
-// (.tar.zst, .tzst, .tar.gz, .tgz, .zip) for goos/goarch while excluding OS installer packages.
+// SelectBestAssetForPlatform picks the best matching release asset for goos/goarch.
 func SelectBestAssetForPlatform(assets []ReleaseAsset, goos, goarch string) *ReleaseAsset {
-	if len(assets) == 0 {
+	return SelectBestAssetForEnv(assets, RuntimeEnv{
+		GOOS:   goos,
+		GOARCH: goarch,
+		Method: InstallPortable,
+	})
+}
+
+// SelectBestAssetForEnv selects the highest-priority compatible release asset for env.
+func SelectBestAssetForEnv(assets []ReleaseAsset, env RuntimeEnv) *ReleaseAsset {
+	cands, _ := RankCandidateAssets(assets, env)
+	if len(cands) == 0 {
 		return nil
 	}
-	goos = strings.ToLower(strings.TrimSpace(goos))
-	goarch = strings.ToLower(strings.TrimSpace(goarch))
-
-	bestScore := 0
-	bestIdx := -1
-
-	for i := range assets {
-		name := strings.ToLower(strings.TrimSpace(assets[i].Name))
-		if isExcludedReleaseAsset(name) {
-			continue
-		}
-		fmtBonus, ok := portableArchiveFormatBonus(name, goos)
-		if !ok {
-			continue
-		}
-
-		score := fmtBonus
-		switch goos {
-		case "windows":
-			if strings.Contains(name, "windows") || strings.Contains(name, "win64") || strings.Contains(name, "win32") || strings.Contains(name, "win") {
-				score += 50
-			} else {
-				continue
-			}
-		case "darwin":
-			if strings.Contains(name, "darwin") || strings.Contains(name, "macos") || strings.Contains(name, "osx") {
-				score += 50
-			} else {
-				continue
-			}
-		case "linux":
-			if strings.Contains(name, "linux") {
-				score += 50
-			} else {
-				continue
-			}
-		default:
-			if strings.Contains(name, goos) {
-				score += 50
-			} else {
-				continue
-			}
-		}
-
-		archMatched := false
-		switch goarch {
-		case "amd64":
-			if strings.Contains(name, "amd64") || strings.Contains(name, "x86_64") || strings.Contains(name, "x64") {
-				score += 35
-				archMatched = true
-			}
-		case "arm64":
-			if strings.Contains(name, "arm64") || strings.Contains(name, "aarch64") {
-				score += 35
-				archMatched = true
-			}
-		default:
-			if goarch != "" && strings.Contains(name, goarch) {
-				score += 35
-				archMatched = true
-			}
-		}
-		if !archMatched {
-			if strings.Contains(name, "arm64") || strings.Contains(name, "aarch64") ||
-				strings.Contains(name, "amd64") || strings.Contains(name, "x86_64") || strings.Contains(name, "x64") {
-				continue
-			}
-		}
-
-		if score > bestScore {
-			bestScore = score
-			bestIdx = i
-		}
-	}
-
-	if bestIdx < 0 {
-		return nil
-	}
-	cp := assets[bestIdx]
+	cp := cands[0].Asset
 	return &cp
+}
+
+// RelaunchDetached launches binPath as a detached process with zero console window on Windows.
+func RelaunchDetached(binPath string, args []string) error {
+	cmd := exec.Command(binPath, args...)
+	configureDetachedSession(cmd)
+	return cmd.Start()
 }

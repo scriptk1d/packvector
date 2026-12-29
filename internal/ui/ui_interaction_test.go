@@ -1575,3 +1575,195 @@ func TestCommercialModalsPasswordBookBatchEntryPropsExtractGrepCleanJunk(t *test
 		t.Fatalf("expected MoveSelectedBrowserRow to select first row")
 	}
 }
+
+func TestUpdaterLinuxOptSudoAndPackagePickerFlow(t *testing.T) {
+	var tgzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tgzBuf)
+	tw := tar.NewWriter(gzw)
+	binPayload := []byte("MOCK_PACKVECTOR_OPT_NEW")
+	_ = tw.WriteHeader(&tar.Header{Name: "packvector", Mode: 0o755, Size: int64(len(binPayload))})
+	_, _ = tw.Write(binPayload)
+	_ = tw.Close()
+	_ = gzw.Close()
+	tgzBytes := tgzBuf.Bytes()
+	tgzSum := sha256.Sum256(tgzBytes)
+
+	debBytes := []byte("!<arch>\ndebian-binary   mock")
+	debSum := sha256.Sum256(debBytes)
+	rpmBytes := []byte("mock-rpm-payload")
+	rpmSum := sha256.Sum256(rpmBytes)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name":     "v9.9.9",
+					"name":         "PackVector v9.9.9",
+					"html_url":     "https://github.com/scriptk1d/packvector/releases/tag/v9.9.9",
+					"published_at": "2026-12-29T00:00:00Z",
+					"body":         "## Highlights\n- **Installer Elevation**: Sudo prompt for /opt, DEB, RPM.\n",
+					"assets": []map[string]any{
+						{"name": "packvector-v9.9.9-linux-amd64.deb", "browser_download_url": srv.URL + "/pkg.deb", "size": len(debBytes)},
+						{"name": "packvector-v9.9.9-linux-amd64.rpm", "browser_download_url": srv.URL + "/pkg.rpm", "size": len(rpmBytes)},
+						{"name": "packvector-v9.9.9-linux-amd64.tar.gz", "browser_download_url": srv.URL + "/pkg.tar.gz", "size": len(tgzBytes)},
+						{"name": "SHA256SUMS.txt", "browser_download_url": srv.URL + "/sums.txt", "size": 256},
+					},
+				},
+			})
+		case "/pkg.deb":
+			_, _ = w.Write(debBytes)
+		case "/pkg.rpm":
+			_, _ = w.Write(rpmBytes)
+		case "/pkg.tar.gz":
+			_, _ = w.Write(tgzBytes)
+		case "/sums.txt":
+			_, _ = fmt.Fprintf(w, "%s  packvector-v9.9.9-linux-amd64.deb\n%s  packvector-v9.9.9-linux-amd64.rpm\n%s  packvector-v9.9.9-linux-amd64.tar.gz\n",
+				hex.EncodeToString(debSum[:]),
+				hex.EncodeToString(rpmSum[:]),
+				hex.EncodeToString(tgzSum[:]),
+			)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	optEnv := updater.DetectRuntimeEnvironmentWithProbe(updater.EnvProbe{
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		ExecutablePath: "/opt/packvector/packvector",
+		AppName:        "PackVector",
+		BinaryName:     "packvector",
+		DirWritableFn:  func(string) bool { return false },
+		HasBinaryFn:    func(string) bool { return false },
+	})
+	if optEnv.DirWritable || optEnv.TargetDir != "/opt/packvector" {
+		t.Fatalf("unexpected mocked /opt env: %+v", optEnv)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	wb.Updater.CheckConfigOverride = &updater.Config{
+		APIReleasesURL: srv.URL + "/releases",
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		EnvOverride:    &optEnv,
+		Client:         srv.Client(),
+	}
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	wb.OpenAboutModal(true)
+	tester.Frame()
+	tester.Frame()
+
+	for _, want := range []string{"Read-Only Dir", "Switch Package"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("About modal missing expected label %q", want)
+		}
+	}
+
+	// Ambiguous multiple candidates on unmanaged /opt install opens Package Picker before downloading.
+	wb.StartUpdateDownload()
+	tester.Frame()
+	if !wb.Updater.PackagePickerOpen.Peek() {
+		t.Fatalf("expected PackagePickerOpen to open for multi-candidate /opt environment")
+	}
+	if _, ok := tester.Find("Choose Update Package"); !ok {
+		t.Errorf("expected Package Picker modal title to render")
+	}
+
+	res := wb.Updater.Result.Peek()
+	var tgzCand, debCand updater.CandidateAsset
+	for _, c := range res.Candidates {
+		switch c.Format {
+		case updater.FormatPortableTar, updater.FormatStandaloneTar:
+			tgzCand = c
+		case updater.FormatDEB:
+			debCand = c
+		}
+	}
+	if tgzCand.Asset.Name == "" || debCand.Asset.Name == "" {
+		t.Fatalf("expected both tar.gz and deb candidates, got %+v", res.Candidates)
+	}
+
+	// 1. Download tar.gz portable package targeting protected /opt/packvector.
+	wb.StartUpdateCandidateDownload(tgzCand)
+	tester.Frame()
+	tester.Frame()
+
+	if wb.Updater.PackagePickerOpen.Peek() || !wb.Updater.RestartModalOpen.Peek() {
+		t.Fatalf("expected PackagePicker closed and RestartModalOpen true")
+	}
+	for _, want := range []string{"sudo Password", "/opt/packvector"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Restart confirmation modal missing /opt elevation label %q", want)
+		}
+	}
+
+	var (
+		gotScripts []string
+		gotPwds    []string
+	)
+	wb.Updater.PrivilegedRunnerOverride = func(_ context.Context, script, sudoPwd string) (string, error) {
+		gotScripts = append(gotScripts, script)
+		gotPwds = append(gotPwds, sudoPwd)
+		if sudoPwd == "" {
+			return "", updater.ErrElevationRequired
+		}
+		return "ok", nil
+	}
+	relaunchedTo := ""
+	wb.Updater.RelaunchOverride = func(binPath string, _ []string) error {
+		relaunchedTo = binPath
+		return nil
+	}
+
+	// Empty sudo password fails cleanly, keeps confirm modal open, and exposes ApplyError.
+	wb.ConfirmApplyAndRestartUpdate()
+	tester.Frame()
+	if !wb.Updater.RestartModalOpen.Peek() || wb.Updater.ApplyError.Peek() == "" {
+		t.Fatalf("expected confirmation modal to stay open with ApplyError when elevation fails")
+	}
+
+	// Supplying sudo password completes protected /opt replacement, clears password, and relaunches.
+	wb.Updater.SudoPassword.Set("opt-sudo-secret")
+	wb.ConfirmApplyAndRestartUpdate()
+	tester.Frame()
+
+	if len(gotScripts) < 2 || gotPwds[len(gotPwds)-1] != "opt-sudo-secret" || !strings.Contains(gotScripts[len(gotScripts)-1], "/opt/packvector/packvector") {
+		t.Fatalf("expected privileged runner call with sudo password and /opt target, scripts=%v pwds=%v", gotScripts, gotPwds)
+	}
+	if wb.Updater.SudoPassword.Peek() != "" {
+		t.Fatalf("expected SudoPassword signal cleared after successful install")
+	}
+	if relaunchedTo != "/opt/packvector/packvector" {
+		t.Fatalf("expected relaunch to /opt/packvector/packvector, got %q", relaunchedTo)
+	}
+
+	// 2. Also verify switching to DEB candidate triggers system-package sudo prompt and dpkg script.
+	wb.OpenAboutModal(false)
+	wb.StartUpdateCandidateDownload(debCand)
+	tester.Frame()
+	tester.Frame()
+	if !wb.Updater.RestartModalOpen.Peek() {
+		t.Fatalf("expected RestartModalOpen after DEB candidate download")
+	}
+	if _, ok := tester.Find("Administrator password required to install the system package (.deb / .rpm)."); !ok {
+		t.Errorf("expected DEB elevation prompt text in Restart confirmation modal")
+	}
+	wb.Updater.SudoPassword.Set("deb-sudo-secret")
+	wb.ConfirmApplyAndRestartUpdate()
+	tester.Frame()
+	lastScript := gotScripts[len(gotScripts)-1]
+	if !strings.Contains(lastScript, "dpkg -i") || gotPwds[len(gotPwds)-1] != "deb-sudo-secret" {
+		t.Fatalf("expected dpkg -i script with deb sudo password, got script=%q", lastScript)
+	}
+}

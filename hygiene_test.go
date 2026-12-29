@@ -144,6 +144,9 @@ func TestZeroSiblingCouplingAndHeadlessEngineIsolation(t *testing.T) {
 			}
 			for _, imp := range astFile.Imports {
 				impPath := strings.Trim(imp.Path.Value, `"`)
+				if impPath == "github.com/scriptk1d/nothing/updater" && strings.HasPrefix(filepath.ToSlash(p), "pkg/updater/") {
+					continue
+				}
 				if strings.HasPrefix(impPath, "github.com/scriptk1d/nothing") ||
 					strings.HasPrefix(impPath, "github.com/egoist/mygo") ||
 					strings.HasPrefix(impPath, "github.com/scriptk1d/packvector/internal/ui") {

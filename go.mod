@@ -13,7 +13,8 @@ require (
 	github.com/klauspost/pgzip v1.3.1
 	github.com/nwaples/rardecode/v2 v2.4.6
 	github.com/pierrec/lz4/v4 v4.2.0
-	github.com/scriptk1d/nothing v0.5.1
+	github.com/scriptk1d/nothing v0.6.0
+	github.com/stangelandcl/ppmd v0.1.1
 	github.com/ulikunitz/xz v0.5.18
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.45.0
@@ -28,7 +29,6 @@ require (
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/spf13/afero v1.16.1 // indirect
-	github.com/stangelandcl/ppmd v0.1.1 // indirect
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	go4.org v0.0.0-20261028031214-ed6929a230fe // indirect
 	golang.org/x/crypto v0.57.0 // indirect

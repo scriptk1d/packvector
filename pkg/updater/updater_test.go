@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,17 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 )
+
+type testReleasePayload struct {
+	TagName     string         `json:"tag_name"`
+	Name        string         `json:"name"`
+	Body        string         `json:"body"`
+	HTMLURL     string         `json:"html_url"`
+	PublishedAt string         `json:"published_at"`
+	Draft       bool           `json:"draft"`
+	Prerelease  bool           `json:"prerelease"`
+	Assets      []ReleaseAsset `json:"assets"`
+}
 
 func TestCompareVersionsSemver2(t *testing.T) {
 	cases := []struct {
@@ -43,7 +55,7 @@ func TestCompareVersionsSemver2(t *testing.T) {
 }
 
 func TestCheckLatestChannelsRollbackAndChangelog(t *testing.T) {
-	releases := []githubReleasePayload{
+	releases := []testReleasePayload{
 		{
 			TagName:     "v0.6.0-beta.1",
 			Name:        "PackVector v0.6.0-beta.1",
@@ -151,7 +163,6 @@ func TestRateLimitHTMLFallback(t *testing.T) {
 func TestDownloadVerifyAndApplyTarGzAndZip(t *testing.T) {
 	newBinContent := []byte("#!/bin/sh\necho PACKVECTOR_UPDATED_V0_6_0\n")
 
-	// Build .tar.gz release artifact
 	var tgzBuf bytes.Buffer
 	gzw := gzip.NewWriter(&tgzBuf)
 	tw := tar.NewWriter(gzw)
@@ -162,7 +173,6 @@ func TestDownloadVerifyAndApplyTarGzAndZip(t *testing.T) {
 	tgzBytes := tgzBuf.Bytes()
 	tgzSum := sha256.Sum256(tgzBytes)
 
-	// Build .zip release artifact (Windows style)
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
 	zf, _ := zw.Create("packvector.exe")
@@ -230,47 +240,213 @@ func TestDownloadVerifyAndApplyTarGzAndZip(t *testing.T) {
 	}
 }
 
-func TestSelectBestAssetRejectsOSInstallerPackagesAndPrefersPortableArchives(t *testing.T) {
-	installersOnly := []ReleaseAsset{
-		{Name: "packvector_0.6.0_linux_amd64.deb", DownloadURL: "https://example.test/pv.deb"},
-		{Name: "packvector-0.6.0-1.x86_64.rpm", DownloadURL: "https://example.test/pv.rpm"},
-		{Name: "PackVector-0.6.0-linux-x86_64.AppImage", DownloadURL: "https://example.test/pv.AppImage"},
-		{Name: "packvector-0.6.0-linux-amd64.apk", DownloadURL: "https://example.test/pv.apk"},
-		{Name: "packvector-0.6.0.ebuild", DownloadURL: "https://example.test/pv.ebuild"},
-		{Name: "PKGBUILD", DownloadURL: "https://example.test/PKGBUILD"},
-		{Name: "PackVector-0.6.0-darwin-arm64.dmg", DownloadURL: "https://example.test/pv.dmg"},
-		{Name: "PackVector-0.6.0-darwin-arm64.pkg", DownloadURL: "https://example.test/pv.pkg"},
-		{Name: "PackVector-0.6.0-windows-amd64.msi", DownloadURL: "https://example.test/pv.msi"},
+func TestEnvironmentDetectionAndCandidateAssetRanking(t *testing.T) {
+	assets := []ReleaseAsset{
+		{Name: "packvector_0.6.1_amd64.deb", DownloadURL: "https://example.test/pv.deb", Size: 12000},
+		{Name: "packvector-0.6.1-1.x86_64.rpm", DownloadURL: "https://example.test/pv.rpm", Size: 12100},
+		{Name: "packvector-0.6.1-linux-amd64.tar.gz", DownloadURL: "https://example.test/pv.tar.gz", Size: 12200},
+		{Name: "packvector-v0.6.1-linux-amd64.tar.zst", DownloadURL: "https://example.test/pv.tar.zst", Size: 11800},
+		{Name: "packvector-0.6.1-macos-universal.app.zip", DownloadURL: "https://example.test/pv.app.zip", Size: 24000},
+		{Name: "packvector-0.6.1-amd64.dmg", DownloadURL: "https://example.test/pv.dmg", Size: 20000},
+		{Name: "packvector-setup-0.6.1-amd64.exe", DownloadURL: "https://example.test/setup.exe", Size: 9000},
+		{Name: "packvector-v0.6.1-windows-amd64-portable.zip", DownloadURL: "https://example.test/win-port.zip", Size: 13000},
 		{Name: "SHA256SUMS.txt", DownloadURL: "https://example.test/SHA256SUMS.txt"},
 	}
 
-	for _, plat := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}} {
-		if got := SelectBestAssetForPlatform(installersOnly, plat[0], plat[1]); got != nil {
-			t.Fatalf("expected nil when only OS installer packages exist for %s/%s, got %q", plat[0], plat[1], got.Name)
+	// 1. Debian/Ubuntu dpkg ownership -> InstallDEB selects .deb
+	debEnv := DetectRuntimeEnvironmentWithProbe(EnvProbe{
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		ExecutablePath: "/usr/bin/packvector",
+		HasBinaryFn:    func(n string) bool { return n == "dpkg" },
+		RunCmdFn: func(name string, args ...string) (string, error) {
+			if name == "dpkg" {
+				return "packvector: /usr/bin/packvector", nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	if debEnv.Method != InstallDEB {
+		t.Fatalf("expected InstallDEB, got %s", debEnv.Method)
+	}
+	if bestDeb := SelectBestAssetForEnv(assets, debEnv); bestDeb == nil || bestDeb.Name != "packvector_0.6.1_amd64.deb" {
+		t.Fatalf("expected .deb asset for DEB environment, got %+v", bestDeb)
+	}
+
+	// 2. Fedora/RHEL rpm ownership -> InstallRPM selects .rpm
+	rpmEnv := DetectRuntimeEnvironmentWithProbe(EnvProbe{
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		ExecutablePath: "/opt/PackVector/packvector",
+		HasBinaryFn:    func(n string) bool { return n == "rpm" },
+		RunCmdFn: func(name string, args ...string) (string, error) {
+			if name == "rpm" {
+				return "packvector-0.6.0-1.x86_64", nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	if rpmEnv.Method != InstallRPM {
+		t.Fatalf("expected InstallRPM, got %s", rpmEnv.Method)
+	}
+	if bestRPM := SelectBestAssetForEnv(assets, rpmEnv); bestRPM == nil || bestRPM.Name != "packvector-0.6.1-1.x86_64.rpm" {
+		t.Fatalf("expected .rpm asset for RPM environment, got %+v", bestRPM)
+	}
+
+	// 3. Unmanaged /opt/packvector installation -> Ambiguous=true, DirWritable=false, offers candidate choice + RequiresLinuxElevation
+	optEnv := DetectRuntimeEnvironmentWithProbe(EnvProbe{
+		GOOS:             "linux",
+		GOARCH:           "amd64",
+		ExecutablePath:   "/opt/packvector/packvector",
+		OSReleaseContent: "ID=ubuntu\n",
+		DirWritableFn:    func(string) bool { return false },
+	})
+	if optEnv.Method != InstallPortable || !optEnv.Ambiguous || optEnv.PreferredDistroFormat != FormatDEB {
+		t.Fatalf("unexpected /opt environment detection: %+v", optEnv)
+	}
+	cands, needsChoice := RankCandidateAssets(assets, optEnv)
+	if !needsChoice || len(cands) < 3 {
+		t.Fatalf("expected NeedsAssetChoice=true and >= 3 Linux candidates for /opt, got needs=%v cands=%d", needsChoice, len(cands))
+	}
+
+	// 4. macOS .app -> InstallMacApp picks .app.zip over portable; Windows Program Files -> InstallWinSetup picks setup.exe
+	macEnv := DetectRuntimeEnvironmentWithProbe(EnvProbe{
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		ExecutablePath: "/Applications/PackVector.app/Contents/MacOS/packvector",
+	})
+	if macEnv.Method != InstallMacApp {
+		t.Fatalf("expected InstallMacApp, got %s", macEnv.Method)
+	}
+	if bestMac := SelectBestAssetForEnv(assets, macEnv); bestMac == nil || bestMac.Name != "packvector-0.6.1-macos-universal.app.zip" {
+		t.Fatalf("expected .app.zip for macOS .app install, got %+v", bestMac)
+	}
+
+	winSetupEnv := DetectRuntimeEnvironmentWithProbe(EnvProbe{
+		GOOS:             "windows",
+		GOARCH:           "amd64",
+		ExecutablePath:   `C:\Program Files\PackVector\packvector.exe`,
+		ProgramFilesDirs: []string{`C:\Program Files`},
+	})
+	if winSetupEnv.Method != InstallWinSetup {
+		t.Fatalf("expected InstallWinSetup, got %s", winSetupEnv.Method)
+	}
+	if bestWinSetup := SelectBestAssetForEnv(assets, winSetupEnv); bestWinSetup == nil || bestWinSetup.Name != "packvector-setup-0.6.1-amd64.exe" {
+		t.Fatalf("expected NSIS setup.exe for Program Files install, got %+v", bestWinSetup)
+	}
+}
+
+func TestPrivilegedApplyForDEB_RPM_AndReadOnlyOptDir(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. DEB privileged upgrade passes world-readable /tmp copy + apt-get/dpkg script + sudo password
+	debPath := filepath.Join(tmp, "packvector_0.6.1_amd64.deb")
+	_ = os.WriteFile(debPath, []byte("fake-deb-payload"), 0o600)
+	var seenScript, seenPw string
+	debDL := DownloadedUpdate{
+		Version:        "0.6.1",
+		Asset:          ReleaseAsset{Name: "packvector_0.6.1_amd64.deb"},
+		Format:         FormatDEB,
+		LocalPath:      debPath,
+		SHA256Verified: true,
+		Env: RuntimeEnv{
+			GOOS:           "linux",
+			GOARCH:         "amd64",
+			ExecutablePath: "/usr/bin/packvector",
+			Method:         InstallDEB,
+		},
+	}
+	if !RequiresLinuxElevation(debDL, ApplyOptions{}) {
+		t.Fatalf("expected RequiresLinuxElevation=true for DEB upgrade")
+	}
+	_, err := ApplyUpdateWithOptions(context.Background(), debDL, ApplyOptions{
+		SudoPassword: "secret-sudo-password",
+		PrivilegedRunner: func(_ context.Context, script, pw string) (string, error) {
+			seenScript = script
+			seenPw = pw
+			return "", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyUpdateWithOptions(DEB) error: %v", err)
+	}
+	if seenPw != "secret-sudo-password" || !strings.Contains(seenScript, "dpkg -i") || !strings.Contains(seenScript, "apt-get install") {
+		t.Fatalf("unexpected DEB elevation script=%q pw=%q", seenScript, seenPw)
+	}
+
+	// 2. RPM privileged upgrade propagates ErrElevationRequired when auth rejected
+	rpmPath := filepath.Join(tmp, "packvector-0.6.1-1.x86_64.rpm")
+	_ = os.WriteFile(rpmPath, []byte("fake-rpm-payload"), 0o600)
+	rpmDL := DownloadedUpdate{
+		Version:        "0.6.1",
+		Asset:          ReleaseAsset{Name: "packvector-0.6.1-1.x86_64.rpm"},
+		Format:         FormatRPM,
+		LocalPath:      rpmPath,
+		SHA256Verified: true,
+		Env: RuntimeEnv{
+			GOOS:           "linux",
+			GOARCH:         "amd64",
+			ExecutablePath: "/usr/bin/packvector",
+			Method:         InstallRPM,
+		},
+	}
+	_, err = ApplyUpdateWithOptions(context.Background(), rpmDL, ApplyOptions{
+		PrivilegedRunner: func(context.Context, string, string) (string, error) {
+			return "Sorry, try again.", ErrElevationRequired
+		},
+	})
+	if !errors.Is(err, ErrElevationRequired) {
+		t.Fatalf("expected ErrElevationRequired for rejected RPM auth, got %v", err)
+	}
+
+	// 3. Read-only /opt installation using portable .tar.gz elevates binary install cleanly
+	if os.Geteuid() != 0 {
+		var tgzBuf bytes.Buffer
+		gzw := gzip.NewWriter(&tgzBuf)
+		tw := tar.NewWriter(gzw)
+		payload := []byte("#!/bin/sh\necho OPT_UPDATED\n")
+		_ = tw.WriteHeader(&tar.Header{Name: "packvector", Mode: 0o755, Size: int64(len(payload))})
+		_, _ = tw.Write(payload)
+		_ = tw.Close()
+		_ = gzw.Close()
+
+		optStage := filepath.Join(tmp, "opt-stage")
+		_ = os.MkdirAll(optStage, 0o700)
+		tgzPath := filepath.Join(optStage, "packvector-0.6.1-linux-amd64.tar.gz")
+		_ = os.WriteFile(tgzPath, tgzBuf.Bytes(), 0o600)
+
+		optDL := DownloadedUpdate{
+			Version:        "0.6.1",
+			Asset:          ReleaseAsset{Name: "packvector-0.6.1-linux-amd64.tar.gz"},
+			Format:         FormatPortableTar,
+			LocalPath:      tgzPath,
+			SHA256Verified: true,
+			Env: RuntimeEnv{
+				GOOS:           "linux",
+				GOARCH:         "amd64",
+				ExecutablePath: "/opt/packvector/packvector",
+				TargetDir:      "/opt/packvector",
+				DirWritable:    false,
+				Method:         InstallPortable,
+			},
 		}
-	}
-
-	mixed := append([]ReleaseAsset{}, installersOnly...)
-	mixed = append(mixed,
-		ReleaseAsset{Name: "packvector-v0.6.0-linux-amd64.tar.gz", DownloadURL: "https://example.test/linux.tar.gz"},
-		ReleaseAsset{Name: "packvector-v0.6.0-linux-amd64.tar.zst", DownloadURL: "https://example.test/linux.tar.zst"},
-		ReleaseAsset{Name: "packvector-v0.6.0-darwin-arm64.tar.zst", DownloadURL: "https://example.test/darwin.tar.zst"},
-		ReleaseAsset{Name: "packvector-v0.6.0-windows-amd64.zip", DownloadURL: "https://example.test/win.zip"},
-	)
-
-	gotLinux := SelectBestAssetForPlatform(mixed, "linux", "amd64")
-	if gotLinux == nil || gotLinux.Name != "packvector-v0.6.0-linux-amd64.tar.zst" {
-		t.Fatalf("expected linux/amd64 to prefer .tar.zst over .tar.gz and reject .deb/.rpm/.AppImage, got %+v", gotLinux)
-	}
-
-	gotDarwin := SelectBestAssetForPlatform(mixed, "darwin", "arm64")
-	if gotDarwin == nil || gotDarwin.Name != "packvector-v0.6.0-darwin-arm64.tar.zst" {
-		t.Fatalf("expected darwin/arm64 to pick .tar.zst and reject .dmg/.pkg, got %+v", gotDarwin)
-	}
-
-	gotWin := SelectBestAssetForPlatform(mixed, "windows", "amd64")
-	if gotWin == nil || gotWin.Name != "packvector-v0.6.0-windows-amd64.zip" {
-		t.Fatalf("expected windows/amd64 to pick .zip and reject .msi, got %+v", gotWin)
+		if !RequiresLinuxElevation(optDL, ApplyOptions{}) {
+			t.Fatalf("expected RequiresLinuxElevation=true for /opt/packvector")
+		}
+		var optScript string
+		ar, optErr := ApplyUpdateWithOptions(context.Background(), optDL, ApplyOptions{
+			SudoPassword: "opt-pw",
+			PrivilegedRunner: func(_ context.Context, script, pw string) (string, error) {
+				optScript = script
+				return "", nil
+			},
+		})
+		if optErr != nil {
+			t.Fatalf("ApplyUpdateWithOptions(/opt) error: %v", optErr)
+		}
+		if ar.RelaunchBin != "/opt/packvector/packvector" || !strings.Contains(optScript, "/opt/packvector/packvector") {
+			t.Fatalf("expected elevated /opt replacement script, got res=%+v script=%q", ar, optScript)
+		}
 	}
 }
 

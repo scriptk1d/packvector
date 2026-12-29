@@ -1453,14 +1453,41 @@ func runSIMD(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func selectCLICandidate(res updater.Result, pkgFilter string) (updater.CandidateAsset, error) {
+	pkgFilter = strings.TrimSpace(strings.ToLower(pkgFilter))
+	if pkgFilter != "" {
+		for _, c := range res.Candidates {
+			if strings.ToLower(string(c.Format)) == pkgFilter || strings.Contains(strings.ToLower(c.Asset.Name), pkgFilter) {
+				return c, nil
+			}
+		}
+		return updater.CandidateAsset{}, fmt.Errorf("no release asset matched -pkg=%q", pkgFilter)
+	}
+	if len(res.Candidates) > 0 {
+		return res.Candidates[0], nil
+	}
+	if res.AssetName == "" || res.DownloadURL == "" {
+		return updater.CandidateAsset{}, fmt.Errorf("no compatible release asset found for current platform")
+	}
+	_, fmtKind, _, isUni := updater.ClassifyAssetFormat(res.AssetName)
+	return updater.CandidateAsset{
+		Asset:       updater.ReleaseAsset{Name: res.AssetName, DownloadURL: res.DownloadURL, Size: res.AssetSize},
+		Format:      fmtKind,
+		IsUniversal: isUni,
+		Recommended: true,
+	}, nil
+}
+
 func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ch := fs.String("channel", "stable", "update channel: stable or prerelease")
-	apply := fs.Bool("apply", false, "download, verify SHA-256, and replace current binary")
+	apply := fs.Bool("apply", false, "download, verify SHA-256, and install update")
+	pkgFlag := fs.String("pkg", "", "override package format or filename substring (e.g. deb, rpm, tar.gz, tar.zst)")
+	dirFlag := fs.String("dir", "", "override target installation directory (portable or Windows setup)")
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintln(stderr, "usage: packvector update [-channel stable|prerelease] [-apply] [-json]")
+		fmt.Fprintln(stderr, "usage: packvector update [-channel stable|prerelease] [-apply] [-pkg format] [-dir path] [-json]")
 		return 2
 	}
 
@@ -1472,7 +1499,7 @@ func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 	switch res.Status {
 	case updater.StatusUpToDate:
-		fmt.Fprintf(stdout, "PackVector v%s is up to date (channel=%s).\n", res.CurrentVersion, res.Channel)
+		fmt.Fprintf(stdout, "PackVector v%s is up to date (channel=%s, install=%s).\n", res.CurrentVersion, res.Channel, res.Env.Method)
 		return 0
 	case updater.StatusNoReleaseYet:
 		fmt.Fprintf(stdout, "No published release found yet on %s.\n", res.HTMLURL)
@@ -1482,18 +1509,41 @@ func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 1
 	case updater.StatusUpdateAvailable:
 		fmt.Fprintf(stdout, "Update available: v%s -> v%s (%s)\n", res.CurrentVersion, res.LatestVersion, res.HTMLURL)
+		fmt.Fprintf(stdout, "Detected install: method=%s target=%s writable=%v\n", res.Env.Method, res.Env.TargetDir, res.Env.DirWritable)
 		if !*apply {
-			if res.AssetName != "" {
-				fmt.Fprintf(stdout, "Matched asset: %s (%d bytes)\nRun `packvector update -apply` to download, verify SHA-256, and install.\n", res.AssetName, res.AssetSize)
+			for i, c := range res.Candidates {
+				rec := ""
+				if c.Recommended {
+					rec = " [recommended]"
+				}
+				fmt.Fprintf(stdout, "  [%d] %s (%s, %d bytes)%s\n", i+1, c.Asset.Name, c.Format, c.Asset.Size, rec)
+			}
+			if res.Env.Method == updater.InstallFlatpak {
+				fmt.Fprintln(stdout, "Updates in Flatpak are managed externally (`flatpak update io.github.scriptk1d.packvector`).")
+			} else {
+				fmt.Fprintln(stdout, "Run `packvector update -apply` to download, verify SHA-256, and install.")
 			}
 			return 0
 		}
-		dl, err := updater.DownloadAndVerifyAsset(ctx, nil, res.LatestVersion, res.AssetName, res.DownloadURL, res.AssetSize, res.ChecksumsURL, nil)
+		if res.Env.Method == updater.InstallFlatpak {
+			fmt.Fprintln(stderr, "packvector update: Flatpak builds must be updated via `flatpak update io.github.scriptk1d.packvector`")
+			return 1
+		}
+		cand, err := selectCLICandidate(res, *pkgFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector update: %v\n", err)
+			return 1
+		}
+		dl, err := updater.DownloadAndVerifyCandidate(ctx, res, cand, nil, "", nil)
 		if err != nil {
 			fmt.Fprintf(stderr, "packvector update download failed: %v\n", err)
 			return 1
 		}
-		ar, err := updater.ApplyUpdate(dl, "")
+		ar, err := updater.ApplyUpdateWithOptions(ctx, dl, updater.ApplyOptions{
+			BinaryName:       updater.DefaultRepo,
+			TargetInstallDir: strings.TrimSpace(*dirFlag),
+			AllowDowngrade:   res.IsChannelRollback,
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "packvector update apply failed: %v\n", err)
 			return 1

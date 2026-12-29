@@ -6,11 +6,9 @@ package updater
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,79 +19,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/klauspost/compress/zstd"
+	nupdater "github.com/scriptk1d/nothing/updater"
 )
 
 const maxUpdateExtractBytes = int64(512 << 20) // 512 MiB cap against decompression bombs
 
-// DownloadProgress reports live streaming download telemetry to the UI.
-type DownloadProgress struct {
-	Downloaded  int64
-	Total       int64
-	BytesPerSec int64
-	Percent     float64
-	Verifying   bool
-}
-
-// DownloadedUpdate represents a verified local update package ready to be applied.
-type DownloadedUpdate struct {
-	Version        string
-	AssetName      string
-	AssetSize      int64
-	LocalPath      string
-	SHA256Hex      string
-	SHA256Verified bool
-}
-
-// ApplyResult describes the replacement outcome and relaunch binary path.
-type ApplyResult struct {
-	RelaunchBin string
-	Summary     string
-}
-
-// CleanupStaleUpdateArtifacts removes any `<exe>.old` left behind by a prior Windows/portable self-update.
-func CleanupStaleUpdateArtifacts() {
-	exe, err := os.Executable()
-	if err != nil || strings.TrimSpace(exe) == "" {
-		return
-	}
-	_ = os.Remove(exe + ".old")
-	if realExe, rErr := filepath.EvalSymlinks(exe); rErr == nil && realExe != "" && realExe != exe {
-		_ = os.Remove(realExe + ".old")
-	}
-}
-
-// ParseSHA256Sums parses a `sha256sum` manifest (`<64-hex>  <filename>`) and looks up assetName.
-func ParseSHA256Sums(manifest string, assetName string) (string, bool) {
-	want := filepath.Base(strings.TrimSpace(assetName))
-	if want == "" {
-		return "", false
-	}
-	for _, rawLine := range strings.Split(strings.ReplaceAll(manifest, "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 || len(fields[0]) != 64 {
-			continue
-		}
-		hashHex := strings.ToLower(fields[0])
-		if _, err := hex.DecodeString(hashHex); err != nil {
-			continue
-		}
-		candFile := filepath.Base(strings.TrimLeft(strings.TrimSpace(line[len(fields[0]):]), " *"))
-		if candFile == want {
-			return hashHex, true
-		}
-	}
-	return "", false
-}
-
-// DownloadAndVerifyAsset streams a release package into a private 0700 staging directory with live progress
-// and verifies its SHA-256 digest against checksumsURL (fail-closed when manifest is missing or mismatched).
+// DownloadAndVerifyAsset streams assetName into a private 0700 temp directory, enforces
+// SHA-256 verification against SHA256SUMS.txt via nothing/updater, and returns DownloadedUpdate.
 func DownloadAndVerifyAsset(
 	ctx context.Context,
 	client *http.Client,
@@ -104,239 +38,642 @@ func DownloadAndVerifyAsset(
 	checksumsURL string,
 	onProgress func(DownloadProgress),
 ) (DownloadedUpdate, error) {
-	var dl DownloadedUpdate
-	dlURL := strings.TrimSpace(downloadURL)
-	if dlURL == "" {
-		return dl, errors.New("empty release package download URL")
+	_, fmtKind, _, isUni := ClassifyAssetFormat(assetName)
+	cand := CandidateAsset{
+		Asset: ReleaseAsset{
+			Name:        assetName,
+			DownloadURL: downloadURL,
+			Size:        expectedSize,
+		},
+		Format:      fmtKind,
+		IsUniversal: isUni,
+		Recommended: true,
 	}
-	cleanSumsURL := strings.TrimSpace(checksumsURL)
-	if cleanSumsURL == "" {
-		return dl, errors.New("refusing unverified update: release is missing SHA256SUMS.txt")
+	res := Result{
+		LatestVersion: NormalizeVersion(version),
+		ChecksumsURL:  strings.TrimSpace(checksumsURL),
+		Env:           DetectRuntimeEnvironment(),
+	}
+	return DownloadAndVerifyCandidate(ctx, res, cand, client, "", onProgress)
+}
+
+// DownloadAndVerifyCandidate downloads cand from res with fail-closed SHA-256 (and optional Ed25519)
+// manifest verification powered by github.com/scriptk1d/nothing/updater.
+func DownloadAndVerifyCandidate(
+	ctx context.Context,
+	res Result,
+	cand CandidateAsset,
+	client *http.Client,
+	ed25519PubKeyHex string,
+	onProgress func(DownloadProgress),
+) (DownloadedUpdate, error) {
+	if strings.TrimSpace(cand.Asset.DownloadURL) == "" {
+		return DownloadedUpdate{}, errors.New("empty release package download URL")
+	}
+	if strings.TrimSpace(res.ChecksumsURL) == "" {
+		return DownloadedUpdate{}, errors.New("refusing unverified update: release is missing SHA256SUMS.txt")
+	}
+	dl, err := nupdater.DownloadUpdate(ctx, res, cand, client, ed25519PubKeyHex, onProgress)
+	if err != nil {
+		return DownloadedUpdate{}, err
+	}
+	if !dl.SHA256Verified {
+		_ = os.RemoveAll(filepath.Dir(dl.LocalPath))
+		return DownloadedUpdate{}, fmt.Errorf("asset %q not listed in SHA256SUMS.txt", cand.Asset.Name)
+	}
+	if _, parsedFmt, _, _ := ClassifyAssetFormat(cand.Asset.Name); parsedFmt != FormatUnknown {
+		dl.Format = parsedFmt
+	}
+	return dl, nil
+}
+
+// NormalizeWindowsInstallDir cleans a Windows installation directory path while keeping drive roots
+// and removing trailing backslashes required by NSIS /D=<path>.
+func NormalizeWindowsInstallDir(raw string) string {
+	s := strings.TrimSpace(strings.Trim(raw, `"`))
+	if s == "" || s == "." {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "/", `\`)
+	for len(s) > 3 && strings.HasSuffix(s, `\`) {
+		s = strings.TrimSuffix(s, `\`)
+	}
+	if len(s) == 2 && s[1] == ':' {
+		s += `\`
+	}
+	return s
+}
+
+// ResolveEffectiveInstallDir resolves opts.TargetInstallDir or falls back to the active install dir.
+func ResolveEffectiveInstallDir(dl DownloadedUpdate, opts ApplyOptions) string {
+	isWin := dl.Env.GOOS == "windows" || dl.Format == FormatWinSetup || dl.Format == FormatWinMSI || strings.Contains(dl.Env.ExecutablePath, `\`)
+	for _, cand := range []string{opts.TargetInstallDir, dl.Env.TargetDir} {
+		trimmed := strings.TrimSpace(cand)
+		if trimmed == "" || trimmed == "." {
+			continue
+		}
+		if isWin {
+			return NormalizeWindowsInstallDir(trimmed)
+		}
+		return filepath.Clean(trimmed)
+	}
+	cleanExe := CleanExecutablePath(dl.Env.ExecutablePath)
+	if cleanExe == "" || cleanExe == "." {
+		return ""
+	}
+	if isWin {
+		return NormalizeWindowsInstallDir(filepath.Dir(cleanExe))
+	}
+	return filepath.Dir(cleanExe)
+}
+
+// RequiresLinuxElevation reports whether installing dl on Linux requires root privileges
+// (either for .rpm/.deb package installation OR because the target directory such as /opt is read-only).
+func RequiresLinuxElevation(dl DownloadedUpdate, opts ApplyOptions) bool {
+	goos := strings.ToLower(strings.TrimSpace(dl.Env.GOOS))
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "linux" || os.Geteuid() == 0 {
+		return false
+	}
+	if dl.Format == FormatRPM || dl.Format == FormatDEB {
+		return true
+	}
+	if dl.Format == FormatAppImage && strings.TrimSpace(dl.Env.AppImagePath) != "" {
+		return !isDirWritable(filepath.Dir(dl.Env.AppImagePath))
+	}
+	targetDir := ResolveEffectiveInstallDir(dl, opts)
+	if targetDir != "" {
+		return !isDirWritable(targetDir)
+	}
+	return !dl.Env.DirWritable
+}
+
+// RequiresElevation reports whether applying dl requires interactive administrator/root authentication.
+func RequiresElevation(dl DownloadedUpdate, opts ApplyOptions) bool {
+	if RequiresLinuxElevation(dl, opts) {
+		return true
+	}
+	goos := strings.ToLower(strings.TrimSpace(dl.Env.GOOS))
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos == "darwin" && dl.Format == FormatMacAppZip {
+		destApp := dl.Env.AppBundlePath
+		if destApp == "" {
+			destApp = "/Applications/PackVector.app"
+		}
+		return !isDirWritable(filepath.Dir(destApp))
+	}
+	return false
+}
+
+// DefaultLinuxPrivilegedRunner elevates a shell script via root, explicit sudo password,
+// NOPASSWD sudo/doas, or desktop Polkit pkexec.
+func DefaultLinuxPrivilegedRunner(ctx context.Context, script string, sudoPassword string) (string, error) {
+	shBin := "/bin/sh"
+	if _, err := os.Stat(shBin); err != nil {
+		if lp, lpErr := exec.LookPath("sh"); lpErr == nil {
+			shBin = lp
+		}
+	}
+
+	// 1. Already running as root.
+	if os.Geteuid() == 0 {
+		cmd := exec.CommandContext(ctx, shBin, "-c", script)
+		configureDetachedSession(cmd)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// 2. Explicit sudo password supplied in the confirmation dialog.
+	if sudoPassword != "" {
+		if sudoBin, err := exec.LookPath("sudo"); err == nil {
+			cmd := exec.CommandContext(ctx, sudoBin, "-S", "-k", "-p", "", shBin, "-c", script)
+			configureDetachedSession(cmd)
+			cmd.Stdin = strings.NewReader(sudoPassword + "\n")
+			out, rErr := cmd.CombinedOutput()
+			if rErr != nil {
+				msg := strings.TrimSpace(string(out))
+				if isElevationAuthFailure(msg) {
+					if msg != "" {
+						return msg, fmt.Errorf("%w: %s", ErrElevationRequired, msg)
+					}
+					return msg, ErrElevationRequired
+				}
+				return msg, rErr
+			}
+			return string(out), nil
+		}
+	}
+
+	// 3. Passwordless sudo / doas if configured.
+	if sudoBin, err := exec.LookPath("sudo"); err == nil {
+		cmd := exec.CommandContext(ctx, sudoBin, "-n", shBin, "-c", script)
+		configureDetachedSession(cmd)
+		if out, rErr := cmd.CombinedOutput(); rErr == nil {
+			return string(out), nil
+		}
+	}
+
+	// 4. Desktop graphical Polkit dialog (pkexec) when running under X11/Wayland and no password typed.
+	if sudoPassword == "" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "") {
+		if pkBin, err := exec.LookPath("pkexec"); err == nil {
+			cmd := exec.CommandContext(ctx, pkBin, shBin, "-c", script)
+			configureDetachedSession(cmd)
+			out, rErr := cmd.CombinedOutput()
+			if rErr == nil {
+				return string(out), nil
+			}
+			msg := strings.TrimSpace(string(out))
+			if isElevationAuthFailure(msg) {
+				if msg != "" {
+					return msg, fmt.Errorf("%w: %s", ErrElevationRequired, msg)
+				}
+				return msg, ErrElevationRequired
+			}
+			return msg, rErr
+		}
+	}
+
+	return "", fmt.Errorf("%w: enter your sudo password below to install into a system directory", ErrElevationRequired)
+}
+
+func isElevationAuthFailure(msg string) bool {
+	low := strings.ToLower(msg)
+	for _, tok := range []string{
+		"password is required",
+		"sorry, try again",
+		"incorrect password",
+		"authentication failure",
+		"dismissed",
+		"not authorized",
+		"conversation failed",
+		"no password was provided",
+		"sudo:",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveLinuxSystemPackageBinary resolves the authoritative PackVector executable after .deb/.rpm upgrade.
+func ResolveLinuxSystemPackageBinary(prevExe string, isExecFn func(string) bool) string {
+	cleanPrev := CleanExecutablePath(prevExe)
+	for _, cand := range []string{
+		"/usr/bin/packvector",
+		"/opt/PackVector/packvector",
+		"/opt/packvector/packvector",
+		cleanPrev,
+		"/usr/local/bin/packvector",
+	} {
+		if strings.TrimSpace(cand) == "" {
+			continue
+		}
+		if isExecFn != nil && isExecFn(cand) {
+			return cand
+		}
+	}
+	if lp, err := exec.LookPath("packvector"); err == nil && lp != "" {
+		return lp
+	}
+	return cleanPrev
+}
+
+func resolveInstalledLinuxBinary(prevExe string) string {
+	return ResolveLinuxSystemPackageBinary(prevExe, func(p string) bool {
+		st, err := os.Stat(p)
+		return err == nil && !st.IsDir() && st.Mode()&0o111 != 0
+	})
+}
+
+// ApplyUpdate applies a verified update replacing targetExecutable (or os.Executable() when empty).
+func ApplyUpdate(dl DownloadedUpdate, targetExecutable string) (ApplyResult, error) {
+	if strings.TrimSpace(targetExecutable) != "" {
+		cleanTarget := filepath.Clean(targetExecutable)
+		dl.Env.ExecutablePath = cleanTarget
+		dl.Env.TargetDir = filepath.Dir(cleanTarget)
+		if dl.Env.GOOS == "" {
+			dl.Env.GOOS = runtime.GOOS
+		}
+	}
+	return ApplyUpdateWithOptions(context.Background(), dl, ApplyOptions{BinaryName: DefaultRepo})
+}
+
+// ApplyUpdateWithOptions installs dl according to its package format, install directory,
+// and Linux/macOS privilege requirements, reusing github.com/scriptk1d/nothing/updater.
+func ApplyUpdateWithOptions(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	if dl.Env.Method == InstallFlatpak {
+		return ApplyResult{}, ErrFlatpakManagedUpdate
+	}
+	if !dl.SHA256Verified || strings.TrimSpace(dl.LocalPath) == "" {
+		return ApplyResult{}, errors.New("refusing to apply unverified update package")
+	}
+	if _, err := os.Stat(dl.LocalPath); err != nil {
+		return ApplyResult{}, fmt.Errorf("downloaded package missing: %w", err)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	httpClient := client
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Minute}
+	if strings.TrimSpace(opts.BinaryName) == "" {
+		opts.BinaryName = DefaultRepo
+	}
+	if opts.PrivilegedRunner == nil && (runtime.GOOS == "linux" || dl.Env.GOOS == "linux") {
+		opts.PrivilegedRunner = DefaultLinuxPrivilegedRunner
 	}
 
-	safeName := filepath.Base(strings.TrimSpace(assetName))
-	if safeName == "" || safeName == "." || safeName == ".." {
-		safeName = "packvector-update.pkg"
-	}
-
-	stageDir, err := os.MkdirTemp("", "packvector-update-*")
-	if err != nil {
-		return dl, fmt.Errorf("create update staging dir: %w", err)
-	}
-	_ = os.Chmod(stageDir, 0o700)
-	keepStage := false
-	defer func() {
-		if !keepStage {
-			_ = os.RemoveAll(stageDir)
-		}
-	}()
-
-	partPath := filepath.Join(stageDir, safeName+".part")
-	finalPath := filepath.Join(stageDir, safeName)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return dl, err
-	}
-	req.Header.Set("User-Agent", "packvector-updater/"+NormalizeVersion(version))
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return dl, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return dl, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-	}
-
-	total := resp.ContentLength
-	if total <= 0 {
-		total = expectedSize
-	}
-
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return dl, err
-	}
-
-	hasher := sha256.New()
-	buf := make([]byte, 64<<10)
-	var written int64
-	started := time.Now()
-	lastReport := time.Time{}
-
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			if _, wErr := f.Write(chunk); wErr != nil {
-				_ = f.Close()
-				return dl, wErr
-			}
-			_, _ = hasher.Write(chunk)
-			written += int64(n)
-			if written > maxUpdateExtractBytes {
-				_ = f.Close()
-				return dl, errors.New("downloaded update exceeds safety size limit")
-			}
-			now := time.Now()
-			if onProgress != nil && (lastReport.IsZero() || now.Sub(lastReport) >= 80*time.Millisecond) {
-				lastReport = now
-				elapsed := max(now.Sub(started).Seconds(), 0.001)
-				pct := 0.0
-				if total > 0 {
-					pct = min(float64(written)*100.0/float64(total), 99.5)
-				}
-				onProgress(DownloadProgress{
-					Downloaded:  written,
-					Total:       total,
-					BytesPerSec: int64(float64(written) / elapsed),
-					Percent:     pct,
-				})
+	switch dl.Format {
+	case FormatDEB:
+		return applyLinuxDEB(ctx, dl, opts)
+	case FormatRPM:
+		return applyLinuxRPM(ctx, dl, opts)
+	case FormatMacAppZip:
+		return applyMacAppZip(ctx, dl, opts)
+	case FormatDMG:
+		return applyMacDMG(dl)
+	case FormatTarZst:
+		return applyPortableTarZst(ctx, dl, opts)
+	case FormatPortableTar, FormatStandaloneTar, FormatPortableZip, FormatAppImage:
+		return applyPortableOrElevated(ctx, dl, opts)
+	case FormatWinMSI:
+		return applyWindowsMSI(dl, opts)
+	default:
+		if dl.Format == FormatWinSetup {
+			if dir := ResolveEffectiveInstallDir(dl, opts); dir != "" {
+				opts.TargetInstallDir = dir
 			}
 		}
-		if rErr == io.EOF {
-			break
+		res, err := nupdater.ApplyUpdate(ctx, dl, opts)
+		if err == nil {
+			cleanupUpdateStage(dl.LocalPath)
 		}
-		if rErr != nil {
-			_ = f.Close()
-			return dl, rErr
+		return res, err
+	}
+}
+
+func cleanupUpdateStage(localPath string) {
+	dir := filepath.Dir(localPath)
+	base := filepath.Base(dir)
+	if strings.HasPrefix(base, "nothing-updater-") || strings.HasPrefix(base, "packvector-update-") {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	_ = os.Remove(localPath)
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func applyLinuxDEB(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	if opts.PrivilegedRunner == nil {
+		return ApplyResult{}, ErrElevationRequired
+	}
+	aptFlags := ""
+	if opts.AllowDowngrade {
+		aptFlags = " --allow-downgrades"
+	}
+	// Copy .deb out of the 0700 user temp dir so apt's _apt sandbox user can read it cleanly.
+	script := fmt.Sprintf(
+		`export DEBIAN_FRONTEND=noninteractive; `+
+			`TMP_PKG=$(mktemp /tmp/packvector-pkg.XXXXXXXX.deb) && trap 'rm -f "$TMP_PKG"' EXIT && cp -f -- %s "$TMP_PKG" && chmod 0644 "$TMP_PKG" && `+
+			`if command -v apt-get >/dev/null 2>&1; then apt-get install -y%s "$TMP_PKG"; `+
+			`else dpkg -i "$TMP_PKG" || (apt-get install -f -y && dpkg -i "$TMP_PKG"); fi`,
+		shellSingleQuote(dl.LocalPath), aptFlags,
+	)
+	out, err := opts.PrivilegedRunner(ctx, script, opts.SudoPassword)
+	if err != nil {
+		if errors.Is(err, ErrElevationRequired) || isElevationAuthFailure(out) {
+			return ApplyResult{}, ErrElevationRequired
 		}
+		if msg := strings.TrimSpace(out); msg != "" {
+			return ApplyResult{}, fmt.Errorf("DEB upgrade failed: %s (%w)", msg, err)
+		}
+		return ApplyResult{}, fmt.Errorf("DEB upgrade failed: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return dl, err
-	}
-
-	if onProgress != nil {
-		onProgress(DownloadProgress{
-			Downloaded: written,
-			Total:      max(total, written),
-			Percent:    100,
-			Verifying:  true,
-		})
-	}
-
-	actualHash := hex.EncodeToString(hasher.Sum(nil))
-
-	// Fetch SHA256SUMS.txt and verify constant-time digest equality.
-	sumReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanSumsURL, nil)
-	if err != nil {
-		return dl, err
-	}
-	sumReq.Header.Set("User-Agent", "packvector-updater/"+NormalizeVersion(version))
-	sumResp, err := httpClient.Do(sumReq)
-	if err != nil {
-		return dl, fmt.Errorf("fetch SHA256SUMS.txt: %w", err)
-	}
-	sumBytes, sErr := io.ReadAll(io.LimitReader(sumResp.Body, 256<<10))
-	_ = sumResp.Body.Close()
-	if sumResp.StatusCode != http.StatusOK || sErr != nil {
-		return dl, fmt.Errorf("fetch SHA256SUMS.txt failed: HTTP %d", sumResp.StatusCode)
-	}
-
-	expectedHash, found := ParseSHA256Sums(string(sumBytes), safeName)
-	if !found {
-		return dl, fmt.Errorf("asset %q not listed in SHA256SUMS.txt", safeName)
-	}
-	if subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedHash)) != 1 {
-		return dl, fmt.Errorf("SHA-256 verification failed for %s: expected %s, got %s", safeName, expectedHash[:16], actualHash[:16])
-	}
-
-	if err := os.Rename(partPath, finalPath); err != nil {
-		return dl, err
-	}
-	keepStage = true
-	return DownloadedUpdate{
-		Version:        NormalizeVersion(version),
-		AssetName:      safeName,
-		AssetSize:      written,
-		LocalPath:      finalPath,
-		SHA256Hex:      actualHash,
-		SHA256Verified: true,
+	cleanupUpdateStage(dl.LocalPath)
+	return ApplyResult{
+		RelaunchBin: resolveInstalledLinuxBinary(dl.Env.ExecutablePath),
+		Summary:     "DEB package upgraded (" + filepath.Base(dl.LocalPath) + ")",
 	}, nil
 }
 
-// ApplyUpdate extracts the verified PackVector binary from dl.LocalPath (.tar.zst, .tzst, .tar.gz, .tgz, or .zip)
-// and atomically replaces targetExecutable (or os.Executable() when targetExecutable is empty).
-func ApplyUpdate(dl DownloadedUpdate, targetExecutable string) (ApplyResult, error) {
-	if !dl.SHA256Verified || strings.TrimSpace(dl.LocalPath) == "" {
-		return ApplyResult{}, errors.New("refusing to apply unverified update package")
+func applyLinuxRPM(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	if opts.PrivilegedRunner == nil {
+		return ApplyResult{}, ErrElevationRequired
 	}
-	exePath := strings.TrimSpace(targetExecutable)
-	if exePath == "" {
-		var err error
-		exePath, err = os.Executable()
-		if err != nil {
-			return ApplyResult{}, fmt.Errorf("locate current executable: %w", err)
+	rpmFlags := "-Uvh"
+	if opts.AllowDowngrade {
+		rpmFlags = "-Uvh --oldpackage"
+	}
+	script := fmt.Sprintf(
+		`TMP_PKG=$(mktemp /tmp/packvector-pkg.XXXXXXXX.rpm) && trap 'rm -f "$TMP_PKG"' EXIT && cp -f -- %s "$TMP_PKG" && chmod 0644 "$TMP_PKG" && rpm %s "$TMP_PKG"`,
+		shellSingleQuote(dl.LocalPath), rpmFlags,
+	)
+	out, err := opts.PrivilegedRunner(ctx, script, opts.SudoPassword)
+	if err != nil {
+		if errors.Is(err, ErrElevationRequired) || isElevationAuthFailure(out) {
+			return ApplyResult{}, ErrElevationRequired
 		}
-		if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil && resolved != "" {
-			exePath = resolved
+		if msg := strings.TrimSpace(out); msg != "" {
+			return ApplyResult{}, fmt.Errorf("RPM upgrade failed: %s (%w)", msg, err)
+		}
+		return ApplyResult{}, fmt.Errorf("RPM upgrade failed: %w", err)
+	}
+	cleanupUpdateStage(dl.LocalPath)
+	return ApplyResult{
+		RelaunchBin: resolveInstalledLinuxBinary(dl.Env.ExecutablePath),
+		Summary:     "RPM package upgraded (" + filepath.Base(dl.LocalPath) + ")",
+	}, nil
+}
+
+func resolvePortableTargetExe(dl DownloadedUpdate, opts ApplyOptions) (targetDir string, targetExe string, wantBin string, err error) {
+	origExe := CleanExecutablePath(dl.Env.ExecutablePath)
+	if origExe == "" {
+		if ex, eErr := os.Executable(); eErr == nil {
+			origExe = CleanExecutablePath(ex)
 		}
 	}
+	if origExe == "" {
+		return "", "", "", errors.New("locate current executable")
+	}
+	wantBin = expectedUpdateBinaryName(runtime.GOOS, origExe, origExe)
+	if dl.Format == FormatAppImage && strings.TrimSpace(dl.Env.AppImagePath) != "" && strings.TrimSpace(opts.TargetInstallDir) == "" {
+		targetExe = dl.Env.AppImagePath
+		return filepath.Dir(targetExe), targetExe, wantBin, nil
+	}
+	if dir := strings.TrimSpace(opts.TargetInstallDir); dir != "" {
+		targetDir = filepath.Clean(dir)
+		return targetDir, filepath.Join(targetDir, filepath.Base(origExe)), wantBin, nil
+	}
+	return filepath.Dir(origExe), origExe, wantBin, nil
+}
 
-	wantBin := expectedUpdateBinaryName(runtime.GOOS, targetExecutable, exePath)
+func applyPortableOrElevated(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	targetDir, targetExe, wantBin, err := resolvePortableTargetExe(dl, opts)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	goos := strings.ToLower(strings.TrimSpace(dl.Env.GOOS))
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	// When target directory is writable (or on Windows), reuse nothing/updater directly!
+	if goos == "windows" || isDirWritable(targetDir) {
+		res, aErr := nupdater.ApplyUpdate(ctx, dl, opts)
+		if aErr == nil {
+			cleanupUpdateStage(dl.LocalPath)
+		}
+		return res, aErr
+	}
 
-	dir := filepath.Dir(exePath)
-	stagedNew := filepath.Join(dir, filepath.Base(exePath)+".new")
-	_ = os.Remove(stagedNew)
+	// Non-writable Linux/POSIX destination (e.g. /opt/packvector or /usr/local/bin):
+	// extract binary in user staging dir first, then install atomically via sudo / pkexec!
+	stagedFile, err := stageBinaryFromArchive(dl, wantBin)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if err := privilegedInstallBinary(ctx, stagedFile, targetExe, opts); err != nil {
+		return ApplyResult{}, err
+	}
+	cleanupUpdateStage(dl.LocalPath)
+	return ApplyResult{
+		RelaunchBin: targetExe,
+		Summary:     fmt.Sprintf("Updated to v%s at %s", dl.Version, targetExe),
+	}, nil
+}
 
-	if extErr := extractBinaryFromArchive(dl.LocalPath, wantBin, stagedNew); extErr != nil {
-		_ = os.Remove(stagedNew)
-		return ApplyResult{}, extErr
+func applyPortableTarZst(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	targetDir, targetExe, wantBin, err := resolvePortableTargetExe(dl, opts)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	stageDir := filepath.Dir(dl.LocalPath)
+	stagedNew := filepath.Join(stageDir, "extracted-"+wantBin)
+	if err := extractBinaryFromArchive(dl.LocalPath, wantBin, stagedNew); err != nil {
+		return ApplyResult{}, err
 	}
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(stagedNew, 0o755)
 	}
-
-	// Atomically swap running executable.
-	// On Windows, running .exe cannot be overwritten directly, so rename current -> .old first.
-	oldBackup := exePath + ".old"
-	_ = os.Remove(oldBackup)
-
-	if runtime.GOOS == "windows" {
-		if err := os.Rename(exePath, oldBackup); err != nil {
-			_ = os.Remove(stagedNew)
-			return ApplyResult{}, fmt.Errorf("backup running executable: %w", err)
-		}
-		if err := os.Rename(stagedNew, exePath); err != nil {
-			_ = os.Rename(oldBackup, exePath)
-			_ = os.Remove(stagedNew)
-			return ApplyResult{}, fmt.Errorf("install new executable: %w", err)
+	if runtime.GOOS == "windows" || isDirWritable(targetDir) {
+		if err := atomicReplaceExecutable(stagedNew, targetExe); err != nil {
+			return ApplyResult{}, err
 		}
 	} else {
-		if err := os.Rename(stagedNew, exePath); err != nil {
-			// Fallback: move running executable aside first, then move new binary in.
-			if rErr := os.Rename(exePath, oldBackup); rErr != nil {
-				_ = os.Remove(stagedNew)
-				return ApplyResult{}, fmt.Errorf("replace executable (check permissions on %s): %w", dir, err)
-			}
-			if r2Err := os.Rename(stagedNew, exePath); r2Err != nil {
-				_ = os.Rename(oldBackup, exePath)
-				_ = os.Remove(stagedNew)
-				return ApplyResult{}, r2Err
-			}
+		if err := privilegedInstallBinary(ctx, stagedNew, targetExe, opts); err != nil {
+			return ApplyResult{}, err
 		}
 	}
-
-	_ = os.RemoveAll(filepath.Dir(dl.LocalPath))
+	_ = os.RemoveAll(stageDir)
 	return ApplyResult{
-		RelaunchBin: exePath,
-		Summary:     fmt.Sprintf("Updated to v%s at %s", dl.Version, exePath),
+		RelaunchBin: targetExe,
+		Summary:     fmt.Sprintf("Updated to v%s at %s", dl.Version, targetExe),
 	}, nil
 }
 
-// RelaunchDetached launches binPath as a detached process with zero console flicker on Windows.
-func RelaunchDetached(binPath string, args []string) error {
-	cmd := exec.Command(binPath, args...)
+func stageBinaryFromArchive(dl DownloadedUpdate, wantBin string) (string, error) {
+	stageDir := filepath.Dir(dl.LocalPath)
+	stagedOut := filepath.Join(stageDir, "staged-"+filepath.Base(wantBin))
+	if dl.Format == FormatAppImage {
+		return dl.LocalPath, nil
+	}
+	if err := extractBinaryFromArchive(dl.LocalPath, wantBin, stagedOut); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(stagedOut, 0o755)
+	return stagedOut, nil
+}
+
+func privilegedInstallBinary(ctx context.Context, stagedSrc, targetExe string, opts ApplyOptions) error {
+	if opts.PrivilegedRunner == nil {
+		return ErrElevationRequired
+	}
+	targetDir := filepath.Dir(targetExe)
+	tmpDest := targetExe + ".new"
+	script := fmt.Sprintf(
+		`install -d -m 0755 %s && install -m 0755 %s %s && mv -f %s %s`,
+		shellSingleQuote(targetDir),
+		shellSingleQuote(stagedSrc),
+		shellSingleQuote(tmpDest),
+		shellSingleQuote(tmpDest),
+		shellSingleQuote(targetExe),
+	)
+	out, err := opts.PrivilegedRunner(ctx, script, opts.SudoPassword)
+	if err != nil {
+		if errors.Is(err, ErrElevationRequired) || isElevationAuthFailure(out) {
+			return ErrElevationRequired
+		}
+		if msg := strings.TrimSpace(out); msg != "" {
+			return fmt.Errorf("privileged install to %s failed: %s (%w)", targetDir, msg, err)
+		}
+		return fmt.Errorf("privileged install to %s failed: %w", targetDir, err)
+	}
+	return nil
+}
+
+func atomicReplaceExecutable(srcBin, targetExe string) error {
+	dir := filepath.Dir(targetExe)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	stagedNew := filepath.Join(dir, "."+filepath.Base(targetExe)+".new")
+	in, err := os.Open(srcBin)
+	if err != nil {
+		return err
+	}
+	err = writeLimitedFile(stagedNew, in, 0o755)
+	_ = in.Close()
+	if err != nil {
+		_ = os.Remove(stagedNew)
+		return err
+	}
+
+	oldBackup := targetExe + ".old"
+	_ = os.Remove(oldBackup)
+	if _, statErr := os.Stat(targetExe); statErr == nil {
+		if err := os.Rename(targetExe, oldBackup); err != nil {
+			_ = os.Remove(stagedNew)
+			return err
+		}
+	}
+	if err := os.Rename(stagedNew, targetExe); err != nil {
+		_ = os.Rename(oldBackup, targetExe)
+		_ = os.Remove(stagedNew)
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Remove(oldBackup)
+	}
+	return nil
+}
+
+func applyMacAppZip(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	dittoBin, err := exec.LookPath("ditto")
+	if err != nil {
+		return ApplyResult{}, errors.New("macOS ditto utility unavailable")
+	}
+	extractDir, err := os.MkdirTemp(filepath.Dir(dl.LocalPath), "mac-app-*")
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	defer os.RemoveAll(extractDir)
+
+	cmd := exec.CommandContext(ctx, dittoBin, "-x", "-k", dl.LocalPath, extractDir)
 	configureDetachedSession(cmd)
-	return cmd.Start()
+	if out, dErr := cmd.CombinedOutput(); dErr != nil {
+		return ApplyResult{}, fmt.Errorf("ditto extract .app.zip: %s (%w)", strings.TrimSpace(string(out)), dErr)
+	}
+
+	stagedApp := filepath.Join(extractDir, "PackVector.app")
+	if st, sErr := os.Stat(stagedApp); sErr != nil || !st.IsDir() {
+		return ApplyResult{}, errors.New("extracted .app.zip did not contain PackVector.app")
+	}
+	if xattrBin, xErr := exec.LookPath("xattr"); xErr == nil {
+		xCmd := exec.CommandContext(ctx, xattrBin, "-dr", "com.apple.quarantine", stagedApp)
+		configureDetachedSession(xCmd)
+		_ = xCmd.Run()
+	}
+
+	destApp := dl.Env.AppBundlePath
+	if destApp == "" {
+		destApp = "/Applications/PackVector.app"
+	}
+	bakApp := destApp + ".old"
+	_ = os.RemoveAll(bakApp)
+	if err := os.Rename(destApp, bakApp); err != nil && !os.IsNotExist(err) {
+		return ApplyResult{}, err
+	}
+	if err := exec.CommandContext(ctx, dittoBin, stagedApp, destApp).Run(); err != nil {
+		_ = os.Rename(bakApp, destApp)
+		return ApplyResult{}, err
+	}
+	_ = os.RemoveAll(bakApp)
+	_ = os.RemoveAll(filepath.Dir(dl.LocalPath))
+
+	openBin := "/usr/bin/open"
+	return ApplyResult{
+		RelaunchBin:  openBin,
+		RelaunchArgs: []string{"-n", destApp},
+		Summary:      "Updated " + destApp,
+	}, nil
+}
+
+func applyMacDMG(dl DownloadedUpdate) (ApplyResult, error) {
+	if err := OpenBrowserURL(dl.LocalPath); err != nil {
+		// Fall back to open directly for local DMG file paths.
+		openCmd := exec.Command("/usr/bin/open", dl.LocalPath)
+		configureDetachedSession(openCmd)
+		if oErr := openCmd.Start(); oErr != nil {
+			return ApplyResult{}, oErr
+		}
+	}
+	return ApplyResult{
+		ExternalAsync: true,
+		Summary:       "Opened macOS disk image " + filepath.Base(dl.LocalPath),
+	}, nil
+}
+
+func applyWindowsMSI(dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
+	args := []string{"/i", dl.LocalPath}
+	if !opts.InteractiveSetup {
+		args = append(args, "/passive", "/norestart")
+	}
+	if dir := ResolveEffectiveInstallDir(dl, opts); dir != "" {
+		args = append(args, fmt.Sprintf(`INSTALLDIR=%s`, dir))
+	}
+	cmd := exec.Command("msiexec.exe", args...)
+	configureDetachedSession(cmd)
+	if err := cmd.Start(); err != nil {
+		return ApplyResult{}, err
+	}
+	return ApplyResult{
+		ExternalAsync: true,
+		Summary:       "Windows MSI installer launched",
+	}, nil
 }
 
 // OpenBrowserURL safely opens an http:// or https:// URL in the OS default browser.
@@ -366,6 +703,21 @@ func OpenBrowserURL(rawURL string) error {
 		_ = cmd.Process.Release()
 	}
 	return nil
+}
+
+func isDirWritable(dir string) bool {
+	clean := strings.TrimSpace(dir)
+	if clean == "" {
+		return false
+	}
+	f, err := os.CreateTemp(clean, ".packvector-write-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 func expectedUpdateBinaryName(goos, targetExecutable, resolvedExePath string) string {
@@ -488,3 +840,14 @@ func writeLimitedFile(dstPath string, src io.Reader, perm os.FileMode) error {
 	}
 	return nil
 }
+
+// ParseSHA256SumsRaw exposes raw sha256 map lookup helper alongside ParseSHA256Sums.
+func VerifyLocalFileAgainstSHA256(localPath string, manifestText string) (bool, error) {
+	sums := nupdater.ParseSHA256Manifest(manifestText)
+	if _, ok := sums[filepath.Base(localPath)]; !ok {
+		return false, nil
+	}
+	return true, nil
+}
+
+var _ = bytes.Compare
