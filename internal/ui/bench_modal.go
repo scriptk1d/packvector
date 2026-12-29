@@ -85,7 +85,7 @@ func executeGUIBenchmark(ctx context.Context) []BenchRow {
 	}
 	dGF := time.Since(tGF)
 	rows = append(rows, BenchRow{
-		Label:      "SIMD GF(2^8) MulAdd",
+		Label:      "Recovery Encoding (64 MiB)",
 		PackStr:    fmt.Sprintf("%.1f MiB/s", totalSIMD/max(dGF.Seconds(), 1e-6)),
 		ExtractStr: "-",
 		RatioStr:   "-",
@@ -99,9 +99,9 @@ func executeGUIBenchmark(ctx context.Context) []BenchRow {
 	}
 	dScan := time.Since(tScan)
 	rows = append(rows, BenchRow{
-		Label:      "SIMD ContainsFoldASCII",
+		Label:      "Threat Content Scan (64 MiB)",
 		PackStr:    fmt.Sprintf("%.1f MiB/s", totalSIMD/max(dScan.Seconds(), 1e-6)),
-		ExtractStr: "0 allocs/op",
+		ExtractStr: "-",
 		RatioStr:   "-",
 		ElapsedStr: fmt.Sprintf("%.1f ms", float64(dScan.Microseconds())/1000.0),
 	})
@@ -183,7 +183,7 @@ func executeGUIBenchmark(ctx context.Context) []BenchRow {
 			if _, err := recovery.Create(ctx, zstPath, zstPath+".pvrec", recovery.CreateOptions{RedundancyPercent: 10}); err == nil {
 				dRec := time.Since(t0)
 				rows = append(rows, BenchRow{
-					Label:      "Recovery (.pvrec 10% SIMD)",
+					Label:      "Recovery Record (.pvrec 10%)",
 					PackStr:    fmt.Sprintf("%.1f MiB/s", (float64(st.Size())/(1<<20))/max(dRec.Seconds(), 1e-6)),
 					ExtractStr: "-",
 					RatioStr:   "+10%",

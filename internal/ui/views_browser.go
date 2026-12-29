@@ -2852,20 +2852,20 @@ func (wb *Workbench) mountCommandPalette() {
 			},
 			{
 				ID:       "tools.benchmark_simd",
-				Title:    "Tools: Built-in Multi-Core & SIMD Benchmark...",
-				Keywords: "benchmark speed throughput simd avx2 neon cpu",
+				Title:    "Tools: Speed & Archive Benchmark...",
+				Keywords: "benchmark speed throughput performance cpu",
 				OnSelect: func() { wb.OpenBenchModal() },
 			},
 			{
 				ID:       "archive.recovery_record",
 				Title:    "Archive: Protect & Repair Recovery Record (.pvrec / .par2)...",
-				Keywords: "recovery record reed solomon repair protect simd pvrec par2",
+				Keywords: "recovery record repair protect parity pvrec par2",
 				OnSelect: func() { wb.OpenRecoveryModal() },
 			},
 			{
 				ID:       "archive.salvage",
-				Title:    "Archive: Salvage Damaged Archive (Local Header Scan)...",
-				Keywords: "salvage repair corrupt truncated zip local header recover",
+				Title:    "Archive: Salvage Damaged Archive...",
+				Keywords: "salvage repair corrupt truncated zip recover",
 				OnSelect: func() { wb.OpenSalvageModal("") },
 			},
 			{

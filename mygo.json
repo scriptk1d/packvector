@@ -11,7 +11,7 @@
   "icon": "assets/icon.png",
   "linux": {
     "maintainer": "scriptk1d <https://github.com/scriptk1d>",
-    "comment": "Pure-Go Zero-Wrapper Cross-Platform GPU & CLI Archive Manager",
+    "comment": "Cross-Platform Archive Manager for Desktop and Command Line",
     "categories": [
       "Utility",
       "Archiving",

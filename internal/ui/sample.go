@@ -104,24 +104,21 @@ strip_setuid = true
 	}
 	_ = outerW.SetComment("PackVector Archiver v0.3.0 Sample Multi-Layer Release Bundle")
 
-	_ = writeMember(outerW, "README.md", 0o644, "", []byte(`# PackVector Release Bundle
+	_ = writeMember(outerW, "README.md", 0o644, "", []byte(`# PackVector Sample Bundle
 
 > [!TIP]
-> Double-click **bundles/rootfs.tar.zst** in the table to drill directly into the nested Zstandard tarball in memory without writing temporary files.
+> Double-click **bundles/rootfs.tar.zst** in the table to open nested archives inside archives directly without creating temporary files.
 
-## Key Capabilities
-- **Inspect-First VFS**: Syntax-highlighted source, CommonMark + GFM preview, JSON tree, and 16-byte/row binary HexView.
-- **Kernel Confinement**: Extraction isolated inside Go `+"`os.OpenRoot`"+` with automatic SmartRoot anti-scatter protection.
-- **Native WinZip AE-2**: Zero-fork pure-Go AES-256-CTR + HMAC-SHA1-80 encryption and decryption.
+## Highlights
+- **Preview Before Extracting**: View source code with syntax highlighting, formatted Markdown, structured JSON trees, images, or binary hex views in place.
+- **Safe Extraction**: Protects against path escape and keeps archive contents neatly grouped inside a destination folder.
+- **Strong Encryption**: Supports password protection with encrypted file names and headers.
 `))
 
 	_ = writeMember(outerW, "manifest.json", 0o644, "", []byte(`{
-  "product": "packvector",
-  "version": "0.3.0",
-  "cgo_enabled": false,
-  "ui_framework": "github.com/scriptk1d/nothing@v0.5.1",
-  "codecs": ["zstd", "gzip/pgzip", "deflate", "xz", "lzma", "lz4", "bzip2", "brotli", "s2"],
-  "containers": ["zip", "tar.*", "7z", "rar4/rar5", "deb", "rpm", "cpio", "ar"]
+  "product": "PackVector",
+  "sample": true,
+  "formats": ["zip", "tar.*", "7z", "rar", "deb", "rpm", "cpio", "ar"]
 }`))
 
 	_ = writeMember(outerW, "src/", fs.ModeDir|0o755, "", nil)

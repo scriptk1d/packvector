@@ -110,38 +110,36 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `PackVector - Pure-Go Zero-Wrapper Cross-Platform Archiver
+	fmt.Fprintln(w, `PackVector - Fast Cross-Platform Archive Manager
 
 Usage:
-  packvector [archive]                          Open interactive GPU Workbench
-  packvector --hud <archive>                    Extract immediately with floating HUD capsule
-  packvector ls [-i pat] [-x pat] <file|->      List entries without extracting
-  packvector search [-regex] [-ext e] <q> <f>   Search archive entries recursively without extracting
-  packvector grep [-regex] [-case] <q> <f>      Search text content inside archive entries across cores
+  packvector [archive]                          Open the desktop archive manager
+  packvector --hud <archive>                    Extract immediately with the quick-extract capsule
+  packvector ls [-i pat] [-x pat] <file|->      List archive contents without extracting
+  packvector search [-regex] [-ext e] <q> <f>   Search filenames inside an archive
+  packvector grep [-regex] [-case] <q> <f>      Search text content inside compressed files
   packvector extract|x [-o dir] [-overwrite m] [-flat] [-strip N] [-delete-after] <f1> [f2..]
-  packvector e [-o dir] [flags] <f1> [f2..]     Extract files flat into destination directory
+  packvector e [-o dir] [flags] <f1> [f2..]     Extract files directly into a single folder
   packvector pack|c -o <out|-> [-prefix d] [-sfx] [-comment s] <inputs..>
-  packvector add|a [-prefix dir] <archive> <inputs..>   Add/replace paths in writable archive
-  packvector rm|d <archive> <entry-paths...>            Delete files/folders in writable archive
-  packvector rn <archive> <old-path> <new-base-name>    Rename entry in writable archive
-  packvector comment [-set text] <archive>              Inspect or update archive comment
-  packvector cat|p <archive> <entry-path...>            Stream entry payload(s) directly to stdout
-  packvector test|t [-p pass] <f1> [f2..]       Stream-verify decompression and CRC-32 integrity
-  packvector info [-p pass] [-sha256] <f1> [..] Display archive container metadata, ratio, SIMD, and posture
-  packvector convert -o <out> [flags] <file>    Repack/encrypt/split any readable archive into target format
-  packvector diff [-p pass] <fileA> <fileB>     Compare two archives in memory (added/removed/modified)
-  packvector audit [-p pass] [-deep] <f1> [..]  Run static or deep YAML malware & sandbox security scan
-  packvector hash [-p pass] <f1> [f2..]         Stream-verify CRC32 and compute SHA-256 in memory
-  packvector dedup [-min-bytes 1] [-json] <f1> [..] Find exact duplicate files & wasted bytes
-  packvector checksum [-alg sha256|crc32] [-verify sums] <f>  Generate or verify checksum manifest in memory
-  packvector protect [-r 10] [-o rec] <file>    Generate SIMD Reed-Solomon (.pvrec) recovery record
-  packvector repair [-rec file] [-o out] <file> Verify & repair damaged archive via SIMD Reed-Solomon
-  packvector simd [-bench] [-json]              Show active Go simd/archsimd capabilities & optional throughput test
-  packvector bench [-mb 16] [-json]             Run built-in multi-core archive, Reed-Solomon & SIMD benchmark
-  packvector update [-channel stable|beta] [-apply] [-json]  Check or apply verified GitHub Release update
-  packvector version                            Display PackVector version and active SIMD capabilities
-  packvector integrate [status|install|uninstall]  Install or remove OS file-manager right-click menus
-  packvector desktop-entry [exec-path]          Print Freedesktop .desktop MIME specification`)
+  packvector add|a [-prefix dir] <archive> <inputs..>   Add or update files in an archive
+  packvector rm|d <archive> <entry-paths...>            Remove files from an archive
+  packvector rn <archive> <old-path> <new-base-name>    Rename an entry inside an archive
+  packvector comment [-set text] <archive>              View or edit archive comments
+  packvector cat|p <archive> <entry-path...>            Print compressed file contents to stdout
+  packvector test|t [-p pass] <f1> [f2..]       Verify archive integrity and check for corruption
+  packvector info [-p pass] [-sha256] <f1> [..] Show archive details, compression ratio, and safety info
+  packvector convert -o <out> [flags] <file>    Convert, re-compress, split, or encrypt an archive
+  packvector diff [-p pass] <fileA> <fileB>     Compare two archives (added, removed, changed)
+  packvector audit [-p pass] [-deep] <f1> [..]  Scan archives for suspicious files and security risks
+  packvector hash [-p pass] <f1> [f2..]         Compute CRC-32 and SHA-256 digests of archive contents
+  packvector dedup [-min-bytes 1] [-json] <f1> [..] Find duplicate files and wasted space
+  packvector checksum [-alg sha256|crc32] [-verify sums] <f>  Generate or verify checksum files
+  packvector protect [-r 10] [-o rec] <file>    Create a recovery record (.pvrec) for damage protection
+  packvector repair [-rec file] [-o out] <file> Verify and repair a damaged archive using .pvrec/.par2
+  packvector bench [-mb 16] [-json]             Run an archive compression and recovery speed test
+  packvector update [-channel stable|beta] [-apply] [-json]  Check for or install PackVector updates
+  packvector version                            Show PackVector version info
+  packvector integrate [status|install|uninstall]  Add or remove file manager right-click menu entries`)
 }
 
 func splitFilterPatterns(raw string) []string {

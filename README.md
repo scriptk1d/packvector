@@ -1,67 +1,119 @@
+<div align="center">
+
+<img src="./assets/icon.png" alt="PackVector logo" width="96" height="96" />
+
 # PackVector
 
-**PackVector** is a pure-Go (`CGO_ENABLED=0`), zero-wrapper cross-platform GPU desktop and CLI archive manager built on Go 1.27's official [`simd/archsimd`](https://pkg.go.dev/simd), [`github.com/scriptk1d/nothing`](https://github.com/scriptk1d/nothing) (`v0.5.1`), and [`github.com/egoist/mygo`](https://github.com/egoist/mygo).
+**Fast, Self-Contained Cross-Platform Archive Manager — Browse, Preview, Search, Encrypt, Repair, and Safely Extract Everything in One Standalone App**
 
-Unlike traditional graphical archivers that shell out to external CLI binaries (`7z`, `unrar`, `tar`, `unzip`) or pull in heavy desktop toolkit dependencies (Qt6 / GTK4 / WebView), PackVector compiles into a **single standalone executable** across Linux, macOS, and Windows with pure-Go in-process streaming codecs, hardware SIMD acceleration, Reed-Solomon fault-tolerant recovery, and kernel-confined extraction.
+[![CI](https://github.com/scriptk1d/packvector/actions/workflows/ci.yml/badge.svg)](https://github.com/scriptk1d/packvector/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/scriptk1d/packvector?include_prereleases&sort=semver&label=Release&color=10b981)](https://github.com/scriptk1d/packvector/releases)
+[![License](https://img.shields.io/badge/License-MIT%20%26%20MITNC--1.0-red)](./LICENSE)
 
-## Core Design Principles
+[Capabilities](#what-you-can-do) · [Supported Formats](#supported-formats) · [Quick Start](#quick-start) · [Command Line](#command-line-usage) · [Developer Docs](./docs/ARCHITECTURE.md) · [Releases](https://github.com/scriptk1d/packvector/releases)
 
-1. **Pure-Go `simd/archsimd` Multi-Arch Acceleration (`GOEXPERIMENT=simd`)**: Zero hand-written assembly and zero `unsafe` — uses Go's official standard library `simd/archsimd` (AMD64 AVX-512 / AVX2 / SSE and ARM64 NEON, with bit-exact scalar fallback) to accelerate GF(2^8) Reed-Solomon parity (>22 GB/s), zero-allocation case-insensitive malware payload scanning (`ContainsFoldASCII`, >24 GB/s), byte counting (`CountByte`, >39 GB/s), sparse hole detection (`IsAllZero`), binary probing (`HasZeroByte`, >52 GB/s), and XOR streams.
-2. **O(1) Pre-Indexed & Virtualized `Archive-as-VFS`**: Mounts 100k+ entry archives, split multi-volume sets (`.001/.002/...`, `.z01/.zip`, `.part1.rar`), self-extracting SFX containers, and unlimited-size nested archives (in-memory up to 64 MiB with automatic temp-file spooling beyond 64 MiB). Compressed `.tar.*` streams populate a 32 MiB contiguous preview arena during indexing for instant O(1) previewing. Includes global recursive search (`Ctrl+F`), in-memory archive diff (`Ctrl+D`), duplicate file waste analysis, and zero-temp-file code/Markdown/JSON/Image/Hex inspection & editing.
-3. **Fault-Tolerant Recovery (`.pvrec`) & Salvage**: Built-in SIMD Cauchy Reed-Solomon recovery records (`protect` / `repair` CLI and GUI modal) verify and repair arbitrarily corrupted or truncated archives byte-for-byte with SHA-256 verification. Damaged ZIP archives missing an EOCD fall back automatically to local-header (`PK\x03\x04`) salvage mode and `-keep-broken` extraction.
-4. **YAML Malware Engine, `os.OpenRoot` Sandbox & Hardened Extraction**: Multi-threaded YAML threat scanner natively compatible with **PackVector YAML**, **Sigma**, and **Nuclei `file:`** rules, paired with `os.OpenRoot` kernel-confined extraction, CVE-2025-4517/11001 chained symlink escape & cycle blocking, streaming magic-byte extension spoofing detection (PE/ELF/Mach-O/shebang), NTFS ADS/DOS reserved name/BiDi RLO blocking, cross-platform **Mark-of-the-Web (MotW)** propagation (Windows `:Zone.Identifier`, macOS `com.apple.quarantine`, Linux `user.xdg.origin.url`), safe `user.*` xattr preservation, and SIMD sparse-file hole skipping.
-5. **Composable Square-Cornered Workbench & 4-Locale UX**: Strictly square-cornered (`CornerRadius: 0`) frameless desktop workbench with full English, Simplified Chinese, Traditional Chinese, and Japanese localization, unified popover context menus, desktop shortcuts + mouse Back/Forward, built-in multi-core & SIMD Benchmark modal, and OS file-manager context menu integration (`packvector integrate install`).
+</div>
+
+---
+
+**PackVector** gives you a complete desktop archive manager and command-line toolset for **Windows**, **macOS**, and **Linux** inside a single self-contained app — with **zero extra tools or runtime plug-ins** to install:
+
+1. **Desktop Archive Workbench**: Inspect massive archives, multi-volume sets, disk images, and archives nested inside archives without unpacking first. Preview code, Markdown, JSON trees, images, or hex dumps in place, search names or file contents across entries, compare two archives side by side, find duplicate files wasting space, and manage saved archive passwords securely.
+2. **Safety, Recovery & Quick-Extract**: Protect important archives against disk bit-rot or broken downloads using compact `.pvrec` recovery records, salvage readable files from damaged ZIP archives, screen suspicious files with customizable security rules before unpacking, and drop files straight onto the frameless Quick-Extract capsule for instant unpacking.
+
+---
+
+## What You Can Do
+
+| Workflow | Highlights |
+| :--- | :--- |
+| **Browse & Preview Before Extracting** | Open single archives, split volumes (`.001/.002/...`, `.z01/.zip`, `.part1.rar`), self-extracting archives, and nested archives directly; preview syntax-highlighted code, formatted Markdown, structured JSON, images, or hex bytes in place; edit text/hex entries inside writable archives without round-tripping manually |
+| **Create, Encrypt, Split & Convert** | Create `.zip`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, and `.tar.bz2` archives; protect sensitive archives with strong AES-256 encryption and encrypted file headers; split large backups across fixed volume sizes; and convert between formats in one step |
+| **Search, Compare & Clean Up Space** | Find matching file paths (`Ctrl+F`) or search text inside compressed files across the entire archive; inspect visual diffs (`Ctrl+D`) between two archive versions (added, removed, changed); locate exact duplicate files wasting space; and strip unwanted OS clutter (`.DS_Store`, `Thumbs.db`) |
+| **Protect & Repair Damaged Archives** | Generate `.pvrec` recovery records (`Protect & Repair`) to verify archive health and repair corrupted or truncated files byte-for-byte; salvage recoverable files even from broken ZIP archives missing directory headers |
+| **Safe Extraction & Security Screening** | Prevent files from scattering across your folder with Smart Folder extraction; guard against disguised executables and unsafe paths; preserve download origin warnings across platforms; and run built-in or custom security rules (compatible with Sigma and Nuclei rules) before trusting an archive |
+| **Desktop Ergonomics & Updates** | Clean square-cornered desktop workspace localized in **English**, **Simplified Chinese**, **Traditional Chinese**, and **Japanese**; customizable split panes, dark/light themes, mouse Back/Forward navigation, right-click file manager context menu integration, built-in speed benchmark, and verified in-app updates (`.deb`, `.rpm`, `/opt`, Windows Installer, macOS `.app`) |
+
+---
 
 ## Supported Formats
 
-| Category | Formats | Read / Inspect / Extract | Create / Pack |
+| Category | Formats | Open / Preview / Extract | Create / Pack |
 | :--- | :--- | :--- | :--- |
-| **Universal Containers** | `ZIP` / `ZIP64` (`.zip`, `.jar`, `.whl`, `.apk`, `.ipa`, `.xpi`, `.nupkg`) | Deflate, Zstd (Method 93), WinZip AE-1/AE-2 (`AES-128/192/256`), ZipCrypto, broken-ZIP local-header salvage | Multi-core Deflate, Zstd (Method 93), WinZip AE-2 (`AES-256`), split volumes |
-| **Unix Tarballs** | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, `.tar.bz2`, `.tar.br`, `.tar.s2`, `.tar.Z` | USTAR / GNU / PAX, symlinks, hardlinks, `user.*` xattrs, single-pass direct extract, 32 MiB preview cache | PAX + all 8 pure-Go stream codecs + `user.*` xattrs + split volumes |
-| **Solid Archives** | `7-Zip` (`.7z`, `.7z.001`, SFX), `RAR4` / `RAR5` (`.rar`, `.part1.rar`), `CAB` (`.cab`) | Solid blocks, AES-256 encrypted headers, multi-volume stitching, MSZIP/Store CAB | Read-only (new high-ratio archives target `.tar.zst` or `.tar.xz`) |
-| **Disk & System Images** | `ISO 9660` (`.iso` + Joliet + Rock Ridge), `SquashFS v4` (`.squashfs`, `.sqfs`, Linux `.AppImage`), `EROFS` (`.erofs`), `FAT12/16/32` (`.img`, `.vfat` + VFAT LFN), `exFAT` (`.exfat`, `.img`), `NTFS` (`.ntfs`, `.img`), `EXT2/3/4` (`.ext4`, `.img` + extents) — all transparently unwrapping **GPT/MBR** partition tables, **Android Sparse (`.simg`)**, **Microsoft VHD Fixed/Dynamic (`.vhd`)**, **QEMU QCOW2 v2/v3 (`.qcow2`)**, and **Apple DMG UDIF (`.dmg`)** | O(1) random-access browsing, preview, audit & extraction | Read-only |
-| **Installers & Packages** | `XAR` / macOS `.pkg`, `OLE2` / `CFBF` (`.msi`, `.msp`, `.doc`, `.xls`, `.ppt`, `.msg`), `DEB` (`.deb`, `.udeb`, `.ipk`), `RPM` (`.rpm`), `CPIO`, `AR` | Full container/stream inspection, metadata & nested payload browsing | `CPIO` (`.cpio.*`) and `AR` |
-| **Raw Compressed Streams** | `.zst`, `.gz`, `.xz`, `.lzma`, `.lz4`, `.bz2`, `.br`, `.s2` / `.sz`, Unix `.Z` (LZW) | Single-entry VFS stream inspection and extraction | All 8 pure-Go stream codecs |
+| **Universal Archives** | `ZIP` / `ZIP64` (`.zip`, `.jar`, `.whl`, `.apk`, `.ipa`, `.xpi`, `.nupkg`) | Yes (AES-256, ZipCrypto & damaged ZIP salvage) | Yes (encryption, split volumes & SFX) |
+| **Unix Archives** | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, `.tar.bz2`, `.tar.br`, `.tar.s2`, `.tar.Z` | Yes (including symlinks, hardlinks & attributes) | Yes (all compression methods & split volumes) |
+| **High-Ratio & Solid** | `7-Zip` (`.7z`, `.7z.001`, SFX), `RAR4` / `RAR5` (`.rar`, `.part1.rar`), `CAB` (`.cab`) | Yes (encrypted headers & multi-volume sets) | Read-only (convert to `.tar.zst`, `.tar.xz`, or `.zip`) |
+| **Disk & System Images** | `.iso`, `.squashfs`, `.sqfs`, `.AppImage`, `.erofs`, `.img`, `.vhd`, `.qcow2`, `.dmg`, `.simg` (`FAT`/`exFAT`/`NTFS`/`EXT2/3/4`) | Browse, preview, scan & extract files directly | Read-only |
+| **Installers & Packages** | `.pkg`, `.msi`, `.msp`, `.deb`, `.udeb`, `.ipk`, `.rpm`, `.cpio`, `.ar`, `.doc`/`.xls`/`.ppt`/`.msg` | Browse, inspect & extract payloads | `CPIO` and `AR` |
+| **Single-File Streams** | `.zst`, `.gz`, `.xz`, `.lzma`, `.lz4`, `.bz2`, `.br`, `.s2` / `.sz`, `.Z` | Inspect & decompress directly | All supported codecs |
 
-## Building & Running (`CGO_ENABLED=0`)
+---
+
+## Quick Start
+
+### 1. Download & Install
+
+Download the package for your operating system from **[GitHub Releases](https://github.com/scriptk1d/packvector/releases)**:
+
+- **Windows**: Run `packvector-setup-*-amd64.exe` (or `arm64.exe`), or unzip the portable `.zip` package.
+- **macOS**: Open the `.dmg` disk image or `.app.zip` bundle and drag **PackVector.app** into **Applications**.
+- **Linux**: Install the `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/RHEL) package, or unpack the `.tar.gz` bundle.
+- **In-App Updates**: Open **Help -> Check for Updates** inside the desktop app (or run `packvector update -apply`) to download verified updates, pick packages, and upgrade cleanly across user and system folders.
+
+### 2. Launch Desktop App, Quick-Extract & Context Menu
 
 ```bash
-# Recommended: build with Go 1.27 official simd/archsimd acceleration
-GOEXPERIMENT=simd CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
+# Launch the desktop archive manager (optionally opening an archive immediately)
+packvector
+packvector release.tar.zst
 
-# Windows (GUI subsystem — no black console window on double-click; CLI auto-attaches to parent terminal)
-GOEXPERIMENT=simd CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o packvector.exe ./cmd/packvector
+# Open the frameless Quick-Extract floating capsule
+packvector --hud release.tar.zst
 
-# Standard build without GOEXPERIMENT=simd also compiles cleanly with scalar fallback
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
-
-# Launch interactive GPU Workbench
-./packvector
-./packvector release.tar.zst
-
-# Launch frameless Quick-Extract HUD floating capsule
-./packvector --hud release.tar.zst
-
-# Headless CLI (supports -json, -i/-x glob filters, and '-' stdin/stdout)
-./packvector ls -i "*.go" -json release.tar.zst
-./packvector search "*.toml" release.tar.zst
-./packvector info -sha256 -json release.tar.zst
-./packvector test release.tar.zst
-./packvector extract -o ./out -i "*.md" -keep-broken archive.zip
-./packvector pack -o backup.tar.zst -x "*.tmp" ./project
-./packvector convert -o release-encrypted.zip -out-p "secret" release.tar.zst
-./packvector diff -json release-v1.tar.zst release-v2.tar.zst
-./packvector audit -deep -json suspicious.msi
-./packvector dedup -json release.tar.zst
-./packvector checksum -alg sha256 release.tar.zst > SHA256SUMS.txt
-./packvector checksum -verify SHA256SUMS.txt release.tar.zst
-./packvector protect -r 15 release.tar.zst
-./packvector repair release.tar.zst
-./packvector simd -bench
-./packvector bench -mb 16
-./packvector integrate install
+# Add PackVector to your file manager right-click menu
+packvector integrate install
 ```
 
-## License
+### Command-Line Usage
 
-Dual-licensed under `MIT AND LicenseRef-MITNC-1.0` (see [`LICENSE`](./LICENSE)).
+```bash
+# List, search & verify archives without extracting
+packvector ls -i "*.go" -json release.tar.zst
+packvector search "*.toml" release.tar.zst
+packvector grep "token" release.tar.zst
+packvector info -sha256 release.tar.zst
+packvector test release.tar.zst
+packvector audit -deep suspicious.msi
+packvector diff release-v1.tar.zst release-v2.tar.zst
+packvector dedup release.tar.zst
+
+# Extract, create & convert archives
+packvector extract -o ./out -i "*.md" -keep-broken archive.zip
+packvector pack -o backup.tar.zst -x "*.tmp" ./project
+packvector convert -o release-encrypted.zip -out-p "secret" release.tar.zst
+
+# Protect archives with recovery records & verify checksums
+packvector protect -r 10 important.tar.zst
+packvector repair important.tar.zst
+packvector checksum -alg sha256 release.tar.zst > SHA256SUMS.txt
+packvector checksum -verify SHA256SUMS.txt release.tar.zst
+
+# Run built-in speed benchmark & check for updates
+packvector bench -mb 16
+packvector update
+```
+
+---
+
+## Documentation
+
+- **[Architecture & Developer Guide](./docs/ARCHITECTURE.md)** — Internal engineering design, security model, building from source, and contributor verification workflows.
+- **[GitHub Releases](https://github.com/scriptk1d/packvector/releases)** — Pre-built installers, packages, checksums, and release notes.
+
+---
+
+## License & Copyright
+
+Copyright © 2026 **scriptk1d** ([GitHub](https://github.com/scriptk1d) · [X](https://x.com/scriptk1d)).
+
+This project is dual-licensed under **`MIT AND LicenseRef-MITNC-1.0`** (see [`LICENSE`](./LICENSE)).

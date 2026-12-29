@@ -462,17 +462,16 @@ func (wb *Workbench) OpenExternalURL(rawURL string) {
 	}
 }
 
-// FormatVersionAndSystemReport returns a copyable diagnostic summary of PackVector, Go runtime, and SIMD backend.
+// FormatVersionAndSystemReport returns a copyable system diagnostic summary of PackVector.
 func FormatVersionAndSystemReport() string {
 	exe, _ := os.Executable()
 	caps := simd.Capabilities()
 	return fmt.Sprintf(
-		"%s v%s\nPlatform: %s/%s\nGo Runtime: %s\nSIMD Backend: %s\nBinary: %s\nRepository: %s\nAuthor: %s\nLicense: %s\n%s\n",
+		"%s v%s\nPlatform: %s/%s\nHardware Acceleration: %s\nExecutable: %s\nWebsite: %s\nAuthor: %s\nLicense: %s\n%s\n",
 		updater.AppName,
 		updater.AppVersion,
 		runtime.GOOS,
 		runtime.GOARCH,
-		runtime.Version(),
 		caps.Summary(),
 		exe,
 		updater.AppGitHubRepoURL,
@@ -657,7 +656,7 @@ func (wb *Workbench) renderAboutModalBody() {
 								}
 							})
 						})
-						ui.Text(fmt.Sprintf("%s/%s · %s · %s", runtime.GOOS, runtime.GOARCH, runtime.Version(), caps.PrimarySIMD)).
+						ui.Text(fmt.Sprintf("%s/%s · %s", runtime.GOOS, runtime.GOARCH, caps.PrimarySIMD)).
 							Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 					})
 				})
