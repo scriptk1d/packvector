@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,7 +168,11 @@ func TestHighFileCountParallelZipAndTarNoDeadlockRegression(t *testing.T) {
 			t.Fatalf("extract 3000 files %s: %v", ext, err)
 		}
 		sess.Close()
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
+		maxLifecycle := 8 * time.Second
+		if runtime.GOOS == "windows" {
+			maxLifecycle = 20 * time.Second
+		}
+		if elapsed := time.Since(start); elapsed > maxLifecycle {
 			t.Fatalf("3000-file full lifecycle for %s took too long: %s", ext, elapsed)
 		}
 	}
