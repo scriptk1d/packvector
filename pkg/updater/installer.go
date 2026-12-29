@@ -115,7 +115,7 @@ func ResolveEffectiveInstallDir(dl DownloadedUpdate, opts ApplyOptions) string {
 		if isWin {
 			return NormalizeWindowsInstallDir(trimmed)
 		}
-		return filepath.Clean(trimmed)
+		return path.Clean(filepath.ToSlash(trimmed))
 	}
 	cleanExe := CleanExecutablePath(dl.Env.ExecutablePath)
 	if cleanExe == "" || cleanExe == "." {
@@ -124,7 +124,7 @@ func ResolveEffectiveInstallDir(dl DownloadedUpdate, opts ApplyOptions) string {
 	if isWin {
 		return NormalizeWindowsInstallDir(filepath.Dir(cleanExe))
 	}
-	return filepath.Dir(cleanExe)
+	return path.Dir(filepath.ToSlash(cleanExe))
 }
 
 // RequiresLinuxElevation reports whether installing dl on Linux requires root privileges
@@ -430,6 +430,14 @@ func applyLinuxRPM(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) 
 	}, nil
 }
 
+func resolveTargetGOOS(dl DownloadedUpdate) string {
+	goos := strings.ToLower(strings.TrimSpace(dl.Env.GOOS))
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return goos
+}
+
 func resolvePortableTargetExe(dl DownloadedUpdate, opts ApplyOptions) (targetDir string, targetExe string, wantBin string, err error) {
 	origExe := CleanExecutablePath(dl.Env.ExecutablePath)
 	if origExe == "" {
@@ -440,10 +448,19 @@ func resolvePortableTargetExe(dl DownloadedUpdate, opts ApplyOptions) (targetDir
 	if origExe == "" {
 		return "", "", "", errors.New("locate current executable")
 	}
-	wantBin = expectedUpdateBinaryName(runtime.GOOS, origExe, origExe)
+	targetGOOS := resolveTargetGOOS(dl)
+	wantBin = expectedUpdateBinaryName(targetGOOS, origExe, origExe)
 	if dl.Format == FormatAppImage && strings.TrimSpace(dl.Env.AppImagePath) != "" && strings.TrimSpace(opts.TargetInstallDir) == "" {
-		targetExe = dl.Env.AppImagePath
-		return filepath.Dir(targetExe), targetExe, wantBin, nil
+		targetExe = filepath.ToSlash(dl.Env.AppImagePath)
+		return path.Dir(targetExe), targetExe, wantBin, nil
+	}
+	if targetGOOS != "windows" {
+		posixExe := filepath.ToSlash(origExe)
+		if dir := strings.TrimSpace(opts.TargetInstallDir); dir != "" {
+			targetDir = path.Clean(filepath.ToSlash(dir))
+			return targetDir, path.Join(targetDir, path.Base(posixExe)), wantBin, nil
+		}
+		return path.Dir(posixExe), posixExe, wantBin, nil
 	}
 	if dir := strings.TrimSpace(opts.TargetInstallDir); dir != "" {
 		targetDir = filepath.Clean(dir)
@@ -457,10 +474,7 @@ func applyPortableOrElevated(ctx context.Context, dl DownloadedUpdate, opts Appl
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	goos := strings.ToLower(strings.TrimSpace(dl.Env.GOOS))
-	if goos == "" {
-		goos = runtime.GOOS
-	}
+	goos := resolveTargetGOOS(dl)
 	// When target directory is writable (or on Windows), reuse nothing/updater directly!
 	if goos == "windows" || isDirWritable(targetDir) {
 		res, aErr := nupdater.ApplyUpdate(ctx, dl, opts)
@@ -496,10 +510,11 @@ func applyPortableTarZst(ctx context.Context, dl DownloadedUpdate, opts ApplyOpt
 	if err := extractBinaryFromArchive(dl.LocalPath, wantBin, stagedNew); err != nil {
 		return ApplyResult{}, err
 	}
+	targetGOOS := resolveTargetGOOS(dl)
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(stagedNew, 0o755)
 	}
-	if runtime.GOOS == "windows" || isDirWritable(targetDir) {
+	if targetGOOS == "windows" || isDirWritable(targetDir) {
 		if err := atomicReplaceExecutable(stagedNew, targetExe); err != nil {
 			return ApplyResult{}, err
 		}
@@ -532,15 +547,16 @@ func privilegedInstallBinary(ctx context.Context, stagedSrc, targetExe string, o
 	if opts.PrivilegedRunner == nil {
 		return ErrElevationRequired
 	}
-	targetDir := filepath.Dir(targetExe)
-	tmpDest := targetExe + ".new"
+	posixExe := filepath.ToSlash(targetExe)
+	targetDir := path.Dir(posixExe)
+	tmpDest := posixExe + ".new"
 	script := fmt.Sprintf(
 		`install -d -m 0755 %s && install -m 0755 %s %s && mv -f %s %s`,
 		shellSingleQuote(targetDir),
 		shellSingleQuote(stagedSrc),
 		shellSingleQuote(tmpDest),
 		shellSingleQuote(tmpDest),
-		shellSingleQuote(targetExe),
+		shellSingleQuote(posixExe),
 	)
 	out, err := opts.PrivilegedRunner(ctx, script, opts.SudoPassword)
 	if err != nil {

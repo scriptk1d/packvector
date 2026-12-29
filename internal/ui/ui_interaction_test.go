@@ -1640,9 +1640,10 @@ func TestUpdaterLinuxOptSudoAndPackagePickerFlow(t *testing.T) {
 		DirWritableFn:  func(string) bool { return false },
 		HasBinaryFn:    func(string) bool { return false },
 	})
-	if optEnv.DirWritable || optEnv.TargetDir != "/opt/packvector" {
+	if optEnv.DirWritable || filepath.ToSlash(optEnv.TargetDir) != "/opt/packvector" {
 		t.Fatalf("unexpected mocked /opt env: %+v", optEnv)
 	}
+	optEnv.TargetDir = filepath.ToSlash(optEnv.TargetDir)
 
 	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
 	wb.ToastTTL = 0
