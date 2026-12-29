@@ -72,15 +72,20 @@ func OpenLegacyZipCrypto(f *kpzip.File, password []byte) (io.ReadCloser, error) 
 		encHdr[i] = st.decryptByte(encHdr[i])
 	}
 
-	// Per APPNOTE 6.1.3: check byte is the high byte of ModifiedTime when bit 3 (data descriptor) is set,
-	// otherwise the high byte of CRC-32.
-	var expectedCheck byte
-	if f.Flags&flagDataDescriptor != 0 {
-		expectedCheck = byte(f.ModifiedTime >> 8)
+	// Per APPNOTE 6.1.3: check byte is high byte of ModifiedTime when bit 3 (data descriptor) is set,
+	// or high byte of CRC-32 otherwise. Some archivers emit either when CRC-32 is non-zero.
+	checkByte := encHdr[zipCryptoHeaderLen-1]
+	crcCheck := byte(f.CRC32 >> 24)
+	timeCheck := byte(f.ModifiedTime >> 8)
+	var valid bool
+	if f.CRC32 != 0 {
+		valid = (checkByte == crcCheck) || (checkByte == timeCheck)
+	} else if f.Flags&flagDataDescriptor != 0 {
+		valid = (checkByte == timeCheck)
 	} else {
-		expectedCheck = byte(f.CRC32 >> 24)
+		valid = (checkByte == crcCheck)
 	}
-	if encHdr[zipCryptoHeaderLen-1] != expectedCheck {
+	if !valid {
 		return nil, vfs.ErrInvalidPassword
 	}
 
@@ -88,7 +93,7 @@ func OpenLegacyZipCrypto(f *kpzip.File, password []byte) (io.ReadCloser, error) 
 		raw: io.LimitReader(raw, int64(f.CompressedSize64-zipCryptoHeaderLen)),
 		st:  st,
 	}
-	decomp, err := wrapInnerDecompressor(cipherStream, f.Method)
+	decomp, err := wrapInnerDecompressorSized(cipherStream, f.Method, int64(f.UncompressedSize64))
 	if err != nil {
 		return nil, err
 	}

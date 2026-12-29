@@ -108,6 +108,7 @@ func findPartitionExFATOffset(r io.ReaderAt, totalSize int64) (int64, bool) {
 type exfatFileLoc struct {
 	firstCluster uint32
 	size         int64
+	validDataLen int64
 	noFatChain   bool
 }
 
@@ -322,10 +323,17 @@ func (er *exfatReader) walkDir(prefix string, firstCluster uint32, noFatChain bo
 		}
 		genFlags := streamSlot[1]
 		nameLen := int(streamSlot[3])
+		validDataLen := int64(binary.LittleEndian.Uint64(streamSlot[8:16]))
 		firstCl := binary.LittleEndian.Uint32(streamSlot[20:24])
 		dataLen := int64(binary.LittleEndian.Uint64(streamSlot[24:32]))
 		if dataLen < 0 {
 			dataLen = 0
+		}
+		if validDataLen < 0 {
+			validDataLen = 0
+		}
+		if validDataLen > dataLen {
+			validDataLen = dataLen
 		}
 
 		var nameU16 []uint16
@@ -357,6 +365,7 @@ func (er *exfatReader) walkDir(prefix string, firstCluster uint32, noFatChain bo
 		childNoFat := genFlags&exfatFlagNoFatChain != 0
 		mode := fs.FileMode(0o644)
 		uncomp := dataLen
+		validLen := validDataLen
 		method := "exFAT/FAT"
 		if childNoFat {
 			method = "exFAT/Contiguous"
@@ -364,6 +373,7 @@ func (er *exfatReader) walkDir(prefix string, firstCluster uint32, noFatChain bo
 		if isDir {
 			mode = fs.ModeDir | 0o755
 			uncomp = 0
+			validLen = 0
 			method = "exFAT/Dir"
 		}
 
@@ -389,6 +399,7 @@ func (er *exfatReader) walkDir(prefix string, firstCluster uint32, noFatChain bo
 		er.locs = append(er.locs, exfatFileLoc{
 			firstCluster: firstCl,
 			size:         uncomp,
+			validDataLen: validLen,
 			noFatChain:   childNoFat,
 		})
 		if onIndexed != nil && len(er.entries)&255 == 0 {
@@ -453,18 +464,51 @@ func (er *exfatReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadClos
 		return nil, vfs.ErrEntryNotFound
 	}
 	loc := er.locs[id]
-	if loc.size <= 0 || loc.firstCluster < 2 {
+	if loc.size <= 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	clusters := er.collectClusters(loc.firstCluster, loc.size, loc.noFatChain)
+	if loc.firstCluster < 2 {
+		return &exfatZeroReader{rem: loc.size}, nil
+	}
+	if loc.noFatChain {
+		physOff := er.clusterOffset(loc.firstCluster)
+		if physOff < 0 || physOff >= er.size {
+			return &exfatZeroReader{rem: loc.size}, nil
+		}
+		avail := er.size - physOff
+		if loc.validDataLen == loc.size && loc.size <= avail {
+			// Zero-alloc fast path for contiguous NoFatChain files (supports >4 GiB).
+			return io.NopCloser(io.NewSectionReader(er.r, physOff, loc.size)), nil
+		}
+		validRead := min(loc.validDataLen, avail)
+		if validRead <= 0 {
+			return &exfatZeroReader{rem: loc.size}, nil
+		}
+		if validRead == loc.size {
+			return io.NopCloser(io.NewSectionReader(er.r, physOff, loc.size)), nil
+		}
+		return io.NopCloser(io.MultiReader(
+			io.NewSectionReader(er.r, physOff, validRead),
+			&exfatZeroReader{rem: loc.size - validRead},
+		)), nil
+	}
+
+	clusters := er.collectClusters(loc.firstCluster, loc.validDataLen, false)
 	return &exfatClusterReader{
 		er:       er,
 		clusters: clusters,
+		validRem: loc.validDataLen,
 		rem:      loc.size,
 	}, nil
 }
 
 func (er *exfatReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if len(targets) == 0 {
+		targets = make([]vfs.EntryID, len(er.entries))
+		for i := range er.entries {
+			targets[i] = vfs.EntryID(i)
+		}
+	}
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -494,17 +538,43 @@ func (er *exfatReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, 
 
 func (er *exfatReader) Close() error { return nil }
 
+type exfatZeroReader struct {
+	rem int64
+}
+
+func (z *exfatZeroReader) Read(p []byte) (int, error) {
+	if z.rem <= 0 {
+		return 0, io.EOF
+	}
+	n := int(min(int64(len(p)), z.rem))
+	clear(p[:n])
+	z.rem -= int64(n)
+	return n, nil
+}
+
+func (z *exfatZeroReader) Close() error { return nil }
+
 type exfatClusterReader struct {
 	er       *exfatReader
 	clusters []uint32
 	idx      int
 	off      int64
+	validRem int64
 	rem      int64
 }
 
 func (s *exfatClusterReader) Read(p []byte) (int, error) {
-	for s.rem > 0 && s.idx < len(s.clusters) {
-		avail := min(s.er.clusterSize-s.off, s.rem)
+	if s.rem <= 0 {
+		return 0, io.EOF
+	}
+	if s.validRem <= 0 || s.idx >= len(s.clusters) {
+		n := int(min(int64(len(p)), s.rem))
+		clear(p[:n])
+		s.rem -= int64(n)
+		return n, nil
+	}
+	for s.validRem > 0 && s.idx < len(s.clusters) {
+		avail := min(s.er.clusterSize-s.off, s.validRem)
 		if avail <= 0 {
 			s.idx++
 			s.off = 0
@@ -515,6 +585,7 @@ func (s *exfatClusterReader) Read(p []byte) (int, error) {
 		if physOff < 0 || physOff >= s.er.size {
 			clear(p[:take])
 			s.off += int64(take)
+			s.validRem -= int64(take)
 			s.rem -= int64(take)
 			return take, nil
 		}
@@ -526,11 +597,18 @@ func (s *exfatClusterReader) Read(p []byte) (int, error) {
 			err = nil
 		}
 		s.off += int64(n)
+		s.validRem -= int64(n)
 		s.rem -= int64(n)
 		if err == io.EOF && n > 0 {
 			return n, nil
 		}
 		return n, err
+	}
+	if s.rem > 0 {
+		n := int(min(int64(len(p)), s.rem))
+		clear(p[:n])
+		s.rem -= int64(n)
+		return n, nil
 	}
 	return 0, io.EOF
 }

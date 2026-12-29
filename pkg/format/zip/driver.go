@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/flate"
 	kpzip "github.com/klauspost/compress/zip"
@@ -22,9 +24,8 @@ import (
 )
 
 const (
-	eagerOffsetThreshold = 512
-	parallelRawMaxBytes  = 48 << 20
-	maxParallelZipMem    = 256 << 20
+	parallelRawMaxBytes = 48 << 20
+	maxParallelZipMem   = 256 << 20
 )
 
 var (
@@ -146,18 +147,14 @@ func (p *pooledZstdReader) Close() error {
 }
 
 func init() {
-	kpzip.RegisterDecompressor(MethodZstd, func(r io.Reader) io.ReadCloser {
-		if pooled, _ := zstdDecPool.Get().(*zstd.Decoder); pooled != nil {
-			if err := pooled.Reset(r); err == nil {
-				return &pooledZstdReader{dec: pooled}
-			}
-			pooled.Close()
-		}
-		dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
-		if err != nil {
-			return errReadCloser{err: err}
-		}
-		return dec.IOReadCloser()
+	kpzip.RegisterDecompressor(MethodDeflate64, newDeflate64Reader)
+	kpzip.RegisterDecompressor(MethodBZip2, newZipBZip2Reader)
+	kpzip.RegisterDecompressor(MethodLZMA, newZipLZMAReader)
+	kpzip.RegisterDecompressor(MethodZstdLegacy, newZipZstdReader)
+	kpzip.RegisterDecompressor(MethodZstd, newZipZstdReader)
+	kpzip.RegisterDecompressor(MethodXZ, newZipXZReader)
+	kpzip.RegisterDecompressor(MethodPPMd, func(r io.Reader) io.ReadCloser {
+		return newZipPPMdReader(r, -1)
 	})
 	kpzip.RegisterCompressor(MethodZstd, func(w io.Writer) (io.WriteCloser, error) {
 		return zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
@@ -211,18 +208,46 @@ func hasZipExtension(name string, exts []string) bool {
 	return false
 }
 
+func parseUnicodePathExtra(extra []byte, rawName []byte) (string, bool) {
+	wantCRC := crc32.ChecksumIEEE(rawName)
+	for cur := extra; len(cur) >= 4; {
+		id := binary.LittleEndian.Uint16(cur[0:2])
+		sz := int(binary.LittleEndian.Uint16(cur[2:4]))
+		if 4+sz > len(cur) {
+			break
+		}
+		if id == extraIDUnicodePath && sz >= 5 {
+			payload := cur[4 : 4+sz]
+			ver := payload[0]
+			nameCRC := binary.LittleEndian.Uint32(payload[1:5])
+			uniName := payload[5:]
+			if ver == 1 && nameCRC == wantCRC && len(uniName) > 0 && utf8.Valid(uniName) {
+				return string(uniName), true
+			}
+		}
+		cur = cur[4+sz:]
+	}
+	return "", false
+}
+
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
-	zr, err := kpzip.NewReader(r, opts.Size)
+	src, srcSize, volCount, mdErr := maybeNormalizeMultiDisk(r, opts.Size)
+	if mdErr != nil {
+		return nil, mdErr
+	}
+
+	zr, err := kpzip.NewReader(src, srcSize)
 	if err != nil {
 		if opts.Salvage {
-			return OpenSalvage(r, opts.Size, opts)
+			return OpenSalvage(src, srcSize, opts)
 		}
 		return nil, err
 	}
+	registerExtraDecompressors(zr)
 
 	var lead [4]byte
 	isSFX := false
-	if n, _ := r.ReadAt(lead[:], 0); n == 4 {
+	if n, _ := src.ReadAt(lead[:], 0); n == 4 {
 		if !bytes.Equal(lead[:], zipLocalMagic) && !bytes.Equal(lead[:], zipEmptyMagic) && !bytes.Equal(lead[:], zipSplitMagic) {
 			isSFX = true
 		}
@@ -230,39 +255,72 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 
 	n := len(zr.File)
 	entries := make([]vfs.Entry, n)
-	resolveOffsetsEagerly := n <= eagerOffsetThreshold
 
 	populateSlice := func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			zf := zr.File[i]
 			off := int64(i)
-			if resolveOffsetsEagerly {
-				if actualOff, oErr := zf.DataOffset(); oErr == nil {
-					off = actualOff
+			if actualOff, oErr := zf.DataOffset(); oErr == nil {
+				off = actualOff
+			}
+
+			var flags vfs.EntryFlags
+			isAE2 := false
+			if zf.Method == MethodWinZipAES {
+				if ae, ok := ParseWinZipExtra(zf.Extra); ok && ae.Version == AE2 {
+					isAE2 = true
 				}
 			}
-			flags := vfs.EntryFlagHasCRC32
-			if !zf.NonUTF8 {
+			if !(isAE2 && zf.CRC32 == 0) {
+				flags |= vfs.EntryFlagHasCRC32
+			}
+
+			rawNameBytes := []byte(zf.Name)
+			displayName := zf.Name
+			if zf.Flags&flagUTF8 != 0 || !zf.NonUTF8 {
+				flags |= vfs.EntryFlagRawUTF8
+			} else if uniName, ok := parseUnicodePathExtra(zf.Extra, rawNameBytes); ok {
+				displayName = uniName
+				rawNameBytes = []byte(uniName)
 				flags |= vfs.EntryFlagRawUTF8
 			}
+
 			methodLabel := formatZipMethod(zf)
-			if zf.Flags&flagEncrypted != 0 || zf.Method == MethodWinZipAES {
+			isEncrypted := zf.Flags&flagEncrypted != 0 || zf.Method == MethodWinZipAES
+			if isEncrypted {
 				flags |= vfs.EntryFlagEncrypted
 			}
-			cleanName := strings.TrimPrefix(strings.ReplaceAll(zf.Name, "\\", "/"), "/")
-			if !zf.Mode().IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
+			if volCount > 1 {
+				flags |= vfs.EntryFlagMultiVolume
+			}
+
+			mode := zf.Mode()
+			cleanName := strings.TrimPrefix(strings.ReplaceAll(displayName, "\\", "/"), "/")
+			if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
 				flags |= vfs.EntryFlagNestedHint
 			}
+
+			var linkTarget string
+			if mode&fs.ModeSymlink != 0 && !isEncrypted && zf.UncompressedSize64 <= 4096 {
+				if rc, sErr := zf.Open(); sErr == nil {
+					if tb, rErr := io.ReadAll(io.LimitReader(rc, 4096)); rErr == nil {
+						linkTarget = string(tb)
+					}
+					_ = rc.Close()
+				}
+			}
+
 			entries[i] = vfs.Entry{
 				ID:               vfs.EntryID(i),
 				StreamID:         -1,
-				RawName:          []byte(zf.Name),
+				RawName:          rawNameBytes,
 				Path:             cleanName,
+				LinkTarget:       linkTarget,
 				UncompressedSize: int64(zf.UncompressedSize64),
 				CompressedSize:   int64(zf.CompressedSize64),
 				PhysicalOffset:   off,
 				ModTime:          zf.Modified,
-				Mode:             zf.Mode(),
+				Mode:             mode,
 				UID:              -1,
 				GID:              -1,
 				CRC32:            zf.CRC32,
@@ -302,6 +360,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		archName: opts.Name,
 		pwdProv:  opts.Password,
 		isSFX:    isSFX,
+		volCount: volCount,
 	}, nil
 }
 
@@ -330,8 +389,18 @@ func methodCodeName(m uint16) string {
 		return "Store"
 	case MethodDeflate:
 		return "Deflate"
-	case MethodZstd:
+	case MethodDeflate64:
+		return "Deflate64"
+	case MethodBZip2:
+		return "BZip2"
+	case MethodLZMA:
+		return "LZMA"
+	case MethodZstd, MethodZstdLegacy:
 		return "Zstd"
+	case MethodXZ:
+		return "XZ"
+	case MethodPPMd:
+		return "PPMd"
 	default:
 		return fmt.Sprintf("Method-%d", m)
 	}
@@ -343,17 +412,20 @@ type archiveReader struct {
 	archName  string
 	pwdProv   vfs.PasswordProvider
 	isSFX     bool
+	volCount  int
 	pwdMu     sync.Mutex
 	cachedPwd []byte
 }
 
 func (r *archiveReader) Caps() vfs.ReaderCaps {
+	vc := max(r.volCount, 1)
 	return vfs.ReaderCaps{
 		FormatID:        "zip",
 		Topology:        vfs.TopologyRandomAccess,
 		HeaderEncrypted: false,
+		IsMultiVolume:   vc > 1,
 		IsSFX:           r.isSFX,
-		VolumeCount:     1,
+		VolumeCount:     vc,
 		SupportsFastIdx: true,
 	}
 }
@@ -373,17 +445,7 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	zf := r.zr.File[id]
 	entry := &r.entries[id]
 
-	if entry.IsSymlink() && entry.LinkTarget == "" {
-		rc, err := r.openZipFileStream(ctx, zf)
-		if err != nil {
-			return nil, err
-		}
-		targetBytes, err := io.ReadAll(io.LimitReader(rc, 4096))
-		_ = rc.Close()
-		if err != nil {
-			return nil, err
-		}
-		entry.LinkTarget = string(targetBytes)
+	if entry.IsSymlink() {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 
@@ -394,10 +456,22 @@ func (r *archiveReader) openZipFileStream(ctx context.Context, zf *kpzip.File) (
 	isWinZipAES := zf.Method == MethodWinZipAES
 	isLegacyCrypt := !isWinZipAES && (zf.Flags&flagEncrypted != 0)
 	if !isWinZipAES && !isLegacyCrypt {
+		if zf.Method == MethodPPMd {
+			raw, err := zf.OpenRaw()
+			if err != nil {
+				return nil, err
+			}
+			decomp := newZipPPMdReader(raw, int64(zf.UncompressedSize64))
+			return &crc32VerifyCloser{
+				rc:       decomp,
+				hash:     crc32.NewIEEE(),
+				expected: zf.CRC32,
+			}, nil
+		}
 		return zf.Open()
 	}
 
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= 32; attempt++ {
 		pwd, err := r.resolvePassword(ctx, zf.Name, attempt)
 		if err != nil {
 			return nil, err
@@ -469,7 +543,7 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			continue
 		}
 		e := r.entries[id]
-		if e.IsDir() {
+		if e.IsDir() || e.IsSymlink() {
 			if err := sink.ConsumeEntry(ctx, &e, nil); err != nil {
 				return err
 			}
@@ -478,15 +552,6 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		rc, err := r.OpenEntry(ctx, id)
 		if err != nil {
 			return err
-		}
-		// Refresh e in case symlink LinkTarget was populated during OpenEntry.
-		e = r.entries[id]
-		if e.IsSymlink() {
-			_ = rc.Close()
-			if err := sink.ConsumeEntry(ctx, &e, nil); err != nil {
-				return err
-			}
-			continue
 		}
 		err = sink.ConsumeEntry(ctx, &e, rc)
 		_ = rc.Close()
@@ -725,6 +790,9 @@ func (w *archiveWriter) CopyEntryRaw(
 			fh.Flags |= flagUTF8
 			fh.NonUTF8 = false
 		}
+	}
+	if newHdr.Mode != 0 && zf.Mode() != newHdr.Mode {
+		fh.SetMode(newHdr.Mode)
 	}
 
 	dstW, err := w.zw.CreateRaw(&fh)

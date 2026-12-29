@@ -4,38 +4,101 @@
 package deb
 
 import (
+	stdtar "archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
+	"path"
 	"strconv"
 	"strings"
 
+	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var debArMagic = []byte("!<arch>\n")
 
+const (
+	maxDebStringTableBytes = 16 << 20
+	maxDebBSDNameBytes     = 4096
+	maxIPKInnerTarBytes    = 512 << 20
+)
+
 func init() {
 	vfs.Register(Driver{})
 }
 
-// Driver implements read and extraction for Debian binary packages (.deb, .udeb, .ipk)
+// Driver implements read and extraction for Debian & OpenWrt binary packages (.deb, .udeb, .ipk)
 // without importing sibling format packages by delegating inner tarballs through vfs.DefaultRegistry.
 type Driver struct{}
 
 func (Driver) ID() string           { return "deb" }
 func (Driver) Extensions() []string { return []string{".deb", ".udeb", ".ipk"} }
 
+func hasDebExtension(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".deb") || strings.HasSuffix(lower, ".udeb") || strings.HasSuffix(lower, ".ipk")
+}
+
+func looksLikeTarWrappedDebOrIPK(p vfs.ProbeContext) bool {
+	if p.Source == nil || p.Size <= 0 {
+		return false
+	}
+	var tr *stdtar.Reader
+	var closer io.Closer
+	if len(p.Header) >= 263 && string(p.Header[257:262]) == "ustar" {
+		tr = stdtar.NewReader(io.NewSectionReader(p.Source, 0, min(p.Size, 128<<10)))
+	} else if sc, ok := codec.DefaultRegistry.Detect(p.Header, "", false); ok {
+		rc, err := sc.NewReader(io.NewSectionReader(p.Source, 0, min(p.Size, 128<<10)), 1)
+		if err != nil {
+			return false
+		}
+		closer = rc
+		tr = stdtar.NewReader(rc)
+	} else {
+		return false
+	}
+	if closer != nil {
+		defer closer.Close()
+	}
+
+	var hasDebianBinary, hasPkgTar bool
+	for range 8 {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		base := path.Base(strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "./"))
+		if base == "debian-binary" {
+			hasDebianBinary = true
+		} else if strings.HasPrefix(base, "data.tar") || strings.HasPrefix(base, "control.tar") {
+			hasPkgTar = true
+		}
+		if hasDebianBinary && hasPkgTar {
+			return true
+		}
+	}
+	return hasDebianBinary
+}
+
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
-	if len(p.Header) >= 84 && bytes.Equal(p.Header[:8], debArMagic) {
+	if len(p.Header) >= 68 && bytes.Equal(p.Header[:8], debArMagic) {
 		firstMember := strings.TrimSpace(string(p.Header[8:24]))
 		if strings.HasPrefix(firstMember, "debian-binary") {
 			return 100
 		}
+		if strings.HasPrefix(firstMember, "#1/") && len(p.Header) >= 81 {
+			if strings.HasPrefix(string(p.Header[68:]), "debian-binary") {
+				return 100
+			}
+		}
 	}
-	lower := strings.ToLower(p.Name)
-	if strings.HasSuffix(lower, ".deb") || strings.HasSuffix(lower, ".udeb") {
+	if hasDebExtension(p.Name) {
+		if looksLikeTarWrappedDebOrIPK(p) {
+			return 99
+		}
 		return 50
 	}
 	return 0
@@ -47,7 +110,17 @@ type subRef struct {
 }
 
 func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
-	slices, err := scanDebMembers(r, opts.Size)
+	var magic [8]byte
+	n, _ := r.ReadAt(magic[:], 0)
+	var (
+		slices []debMemberSlice
+		err    error
+	)
+	if n == 8 && bytes.Equal(magic[:], debArMagic) {
+		slices, err = scanDebMembers(r, opts.Size)
+	} else {
+		slices, err = scanTarWrappedDebMembers(ctx, r, opts.Size, opts.Concurrency)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -68,8 +141,11 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 			continue
 		}
 
-		sec := io.NewSectionReader(r, m.offset, m.size)
-		subAr, err := vfs.DefaultRegistry.Open(ctx, sec, vfs.OpenOptions{
+		subSrc := m.src
+		if subSrc == nil {
+			subSrc = io.NewSectionReader(r, m.offset, m.size)
+		}
+		subAr, err := vfs.DefaultRegistry.Open(ctx, subSrc, vfs.OpenOptions{
 			Name:           m.name,
 			Size:           m.size,
 			Concurrency:    opts.Concurrency,
@@ -111,6 +187,7 @@ type debMemberSlice struct {
 	name   string
 	offset int64
 	size   int64
+	src    io.ReaderAt
 }
 
 func scanDebMembers(r io.ReaderAt, total int64) ([]debMemberSlice, error) {
@@ -121,8 +198,11 @@ func scanDebMembers(r io.ReaderAt, total int64) ([]debMemberSlice, error) {
 	if _, err := r.ReadAt(magic[:], 0); err != nil || !bytes.Equal(magic[:], debArMagic) {
 		return nil, vfs.ErrUnsupportedFormat
 	}
-	var out []debMemberSlice
-	var hdr [60]byte
+	var (
+		out     []debMemberSlice
+		gnuStrs []byte
+		hdr     [60]byte
+	)
 	off := int64(8)
 	for off+60 <= total {
 		if _, err := r.ReadAt(hdr[:], off); err != nil {
@@ -133,20 +213,48 @@ func scanDebMembers(r io.ReaderAt, total int64) ([]debMemberSlice, error) {
 		}
 		rawName := strings.TrimRight(string(hdr[0:16]), " ")
 		sz, err := strconv.ParseInt(strings.TrimSpace(string(hdr[48:58])), 10, 64)
-		if err != nil || sz < 0 || off+60+sz > total {
+		if err != nil || sz < 0 || sz > total-off-60 {
 			return nil, vfs.ErrCorruptArchive
 		}
-		name := strings.TrimSuffix(rawName, "/")
 		dataOff := off + 60
+		nextOff := dataOff + sz
+		if nextOff%2 != 0 {
+			nextOff++
+		}
+		if rawName == "//" {
+			if sz > maxDebStringTableBytes {
+				return nil, vfs.ErrCorruptArchive
+			}
+			gnuStrs = make([]byte, sz)
+			if _, err := r.ReadAt(gnuStrs, dataOff); err != nil && err != io.EOF {
+				return nil, err
+			}
+			off = nextOff
+			continue
+		}
+
+		name := strings.TrimSuffix(rawName, "/")
 		dataSz := sz
 		if strings.HasPrefix(rawName, "#1/") {
-			extLen, _ := strconv.Atoi(rawName[3:])
-			if extLen > 0 && int64(extLen) <= sz {
-				nb := make([]byte, extLen)
-				_, _ = r.ReadAt(nb, dataOff)
-				name = strings.TrimRight(string(nb), "\x00")
-				dataOff += int64(extLen)
-				dataSz -= int64(extLen)
+			extLen, convErr := strconv.Atoi(rawName[3:])
+			if convErr != nil || extLen <= 0 || extLen > maxDebBSDNameBytes || int64(extLen) > sz {
+				return nil, vfs.ErrCorruptArchive
+			}
+			nb := make([]byte, extLen)
+			if _, err := r.ReadAt(nb, dataOff); err != nil && err != io.EOF {
+				return nil, err
+			}
+			name = strings.TrimRight(string(nb), "\x00")
+			dataOff += int64(extLen)
+			dataSz -= int64(extLen)
+		} else if strings.HasPrefix(rawName, "/") && len(gnuStrs) > 0 {
+			idx, pErr := strconv.Atoi(rawName[1:])
+			if pErr == nil && idx >= 0 && idx < len(gnuStrs) {
+				end := bytes.IndexByte(gnuStrs[idx:], '\n')
+				if end < 0 {
+					end = len(gnuStrs) - idx
+				}
+				name = strings.TrimSuffix(string(gnuStrs[idx:idx+end]), "/")
 			}
 		}
 		out = append(out, debMemberSlice{
@@ -154,10 +262,83 @@ func scanDebMembers(r io.ReaderAt, total int64) ([]debMemberSlice, error) {
 			offset: dataOff,
 			size:   dataSz,
 		})
-		off += 60 + sz
-		if off%2 != 0 {
-			off++
+		off = nextOff
+	}
+	return out, nil
+}
+
+func scanTarWrappedDebMembers(ctx context.Context, r io.ReaderAt, total int64, concurrency int) ([]debMemberSlice, error) {
+	if total <= 0 {
+		return nil, vfs.ErrUnsupportedFormat
+	}
+	probe := vfs.BuildProbeContext("", total, r)
+	var (
+		stream io.Reader
+		closer io.Closer
+	)
+	if len(probe.Header) >= 263 && string(probe.Header[257:262]) == "ustar" {
+		stream = io.NewSectionReader(r, 0, total)
+	} else if sc, ok := codec.DefaultRegistry.Detect(probe.Header, "", false); ok {
+		rc, err := sc.NewReader(io.NewSectionReader(r, 0, total), concurrency)
+		if err != nil {
+			return nil, err
 		}
+		stream = rc
+		closer = rc
+	} else {
+		return nil, vfs.ErrUnsupportedFormat
+	}
+	if closer != nil {
+		defer closer.Close()
+	}
+
+	tr := stdtar.NewReader(stream)
+	var (
+		out             []debMemberSlice
+		hasDebianBinary bool
+		hasDataTar      bool
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hdr.FileInfo().IsDir() {
+			continue
+		}
+		base := path.Base(strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "./"))
+		if base == "debian-binary" {
+			hasDebianBinary = true
+			out = append(out, debMemberSlice{name: base})
+			continue
+		}
+		if !strings.HasPrefix(base, "control.tar") && !strings.HasPrefix(base, "data.tar") {
+			continue
+		}
+		if hdr.Size < 0 || hdr.Size > maxIPKInnerTarBytes {
+			return nil, vfs.ErrCorruptArchive
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, maxIPKInnerTarBytes+1))
+		if err != nil || int64(len(data)) > maxIPKInnerTarBytes {
+			return nil, vfs.ErrCorruptArchive
+		}
+		if strings.HasPrefix(base, "data.tar") {
+			hasDataTar = true
+		}
+		out = append(out, debMemberSlice{
+			name: base,
+			size: int64(len(data)),
+			src:  bytes.NewReader(data),
+		})
+	}
+	if !hasDebianBinary || !hasDataTar {
+		return nil, vfs.ErrUnsupportedFormat
 	}
 	return out, nil
 }

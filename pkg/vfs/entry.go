@@ -123,8 +123,11 @@ var nestedExtensions = []string{
 	".zip", ".tar", ".tgz", ".tzst", ".txz", ".tbz2",
 	".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar.lz4", ".tar.br",
 	".7z", ".rar", ".deb", ".rpm", ".ar", ".cpio", ".whl", ".jar", ".apk",
-	".iso", ".squashfs", ".sqfs", ".sfs", ".appimage", ".cab", ".xar", ".pkg", ".img", ".simg", ".vhd", ".qcow2", ".dmg", ".fat", ".vfat", ".ima", ".exfat", ".ntfs", ".ext4", ".ext3", ".ext2", ".erofs", ".msi", ".msp", ".msg",
-	".gz", ".zst", ".xz", ".lz4", ".bz2", ".br", ".z",
+	".iso", ".udf", ".hfs", ".hfsx", ".squashfs", ".sqfs", ".sfs", ".appimage",
+	".cab", ".xar", ".pkg", ".img", ".simg", ".vhd", ".vhdx", ".qcow2", ".vmdk", ".dmg",
+	".fat", ".vfat", ".ima", ".exfat", ".ntfs", ".ext4", ".ext3", ".ext2", ".erofs",
+	".msi", ".msp", ".msg", ".wim", ".swm", ".lzh", ".lha", ".arj", ".pbzx",
+	".gz", ".zst", ".xz", ".lzma", ".lz4", ".bz2", ".br", ".z",
 }
 
 // LooksLikeNestedArchive reports whether p carries a recognized archive or compressed stream suffix.

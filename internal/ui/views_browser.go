@@ -42,11 +42,11 @@ var (
 	// (full-color assets.IconSVG/PNG256 is used for OS window/dock/welcome icon).
 	svgPackVectorTitleGlyph = ui.MustParseSVG([]byte(
 		`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">` +
-			`<rect x="3" y="6" width="18" height="14" rx="2"/>` +
+			`<rect x="3" y="6" width="18" height="14" rx="0"/>` +
 			`<path d="M6 3.5h12"/>` +
 			`<path d="M12 6v14"/>` +
 			`<path d="M10.5 9.5h1.5M12 12.5h1.5"/>` +
-			`<rect x="10" y="14.5" width="4" height="3.5" rx="0.8"/>` +
+			`<rect x="10" y="14.5" width="4" height="3.5" rx="0"/>` +
 			`</svg>`))
 	imgPackVectorBrand = func() ui.ImageSource {
 		src, _ := ui.DecodeImage(assets.IconPNG256())
@@ -221,9 +221,16 @@ func (wb *Workbench) RenderRootView() {
 	ui.Shortcut(ui.Cmd, ui.KeyW, func() { wb.CloseActiveArchive() })
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() { wb.PackModal.Set(true) })
 	ui.Shortcut(ui.Cmd, ui.KeyE, func() { wb.TriggerExtractToFolder() })
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyE, func() { wb.OpenExtractOptionsModal(nil) })
 	ui.Shortcut(ui.Cmd, ui.KeyL, func() { wb.OpenEncryptConvertModal(true) })
 	ui.Shortcut(ui.Cmd, ui.KeyT, func() { wb.TriggerTestIntegrity(nil) })
 	ui.Shortcut(ui.Cmd, ui.KeyP, func() { wb.TogglePreviewInspector() })
+	ui.Shortcut(ui.Cmd, ui.KeyJ, func() { wb.ToggleTransferPanel() })
+	ui.Shortcut(ui.Alt, ui.KeyEnter, func() {
+		if !wb.AnyModalOpen() && wb.Session.HasActive() {
+			wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek())
+		}
+	})
 	ui.Shortcut(ui.Cmd, ui.KeyR, func() { wb.RefreshActiveView() })
 	ui.Shortcut(ui.Cmd, ui.KeyComma, func() { wb.ApplyWorkspacePreset(ViewSettings) })
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { wb.ApplyWorkspacePreset(ViewBrowser) })
@@ -261,9 +268,25 @@ func (wb *Workbench) RenderRootView() {
 			}
 		}).
 		OnKey(func(ev ui.KeyEvent) bool {
-			if !wb.AnyModalOpen() && !ui.Current().FocusTakesText() {
-				if ev.Mods == 0 && ev.Key == ui.KeyEnter && wb.ActiveView.Peek() == ViewBrowser {
+			if !wb.AnyModalOpen() && !ui.Current().FocusTakesText() && wb.ActiveView.Peek() == ViewBrowser {
+				if ev.Mods == 0 && ev.Key == ui.KeyEnter {
 					return wb.activateFocusedOrSelectedBrowserRow()
+				}
+				if ev.Mods == ui.Alt && ev.Key == ui.KeyEnter && wb.Session.HasActive() {
+					wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek())
+					return true
+				}
+				if ev.Key == ui.KeyUp && (ev.Mods == 0 || ev.Mods == ui.Shift) {
+					return wb.MoveSelectedBrowserRow(-1, ev.Mods == ui.Shift)
+				}
+				if ev.Key == ui.KeyDown && (ev.Mods == 0 || ev.Mods == ui.Shift) {
+					return wb.MoveSelectedBrowserRow(1, ev.Mods == ui.Shift)
+				}
+				if ev.Mods == 0 && ev.Key == ui.KeySpace {
+					if key := wb.SelectedRow.Peek(); key != "" && key != ParentNavRowKey {
+						table.ToggleRowKey(wb.SelectedRows, key)
+						return true
+					}
 				}
 			}
 			return false
@@ -292,11 +315,29 @@ func (wb *Workbench) RenderRootView() {
 							hasArc := wb.Session.HasActive()
 							writable, _, _ := wb.Session.CanMutateInPlace()
 							m.Item(wb.tPeek("menu.open_archive")).OnClick(func() { wb.TriggerNativeOpenArchive() })
+							m.Submenu("Open Recent", func(sub *ui.Menu) {
+								recents := wb.RecentArchives.Peek()
+								if len(recents) == 0 {
+									sub.Item("(Empty)").Disabled(true)
+								} else {
+									for _, rec := range recents {
+										rCopy := rec
+										sub.Item(rCopy.Name).OnClick(func() {
+											wb.OpenArchivePathAsync(rCopy.Path)
+										})
+									}
+									sub.Separator()
+									sub.Item("Clear Recent").OnClick(func() {
+										wb.ClearRecentArchives()
+									})
+								}
+							})
 							m.Item(wb.tPeek("menu.create_archive")).OnClick(func() { wb.PackModal.Set(true) })
 							m.Item(wb.tPeek("menu.close_archive")).Disabled(!hasArc).OnClick(func() { wb.CloseActiveArchive() })
 							m.Separator()
 							m.Item(wb.tPeek("menu.extract_here")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractHere() })
 							m.Item(wb.tPeek("menu.extract_to")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractToFolder() })
+							m.Item(wb.tPeek("extract.title") + "...").Disabled(!hasArc).OnClick(func() { wb.OpenExtractOptionsModal(nil) })
 							m.Separator()
 							m.Item(wb.tPeek("menu.add_files")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) })
 							m.Item(wb.tPeek("menu.add_folder")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFolderToArchive(wb.CurrentDir.Peek()) })
@@ -306,6 +347,9 @@ func (wb *Workbench) RenderRootView() {
 							})
 							m.Item(wb.tPeek("menu.delete")).Danger().Disabled(!writable || len(wb.activeSelectedArchivePaths()) == 0).OnClick(func() {
 								wb.RequestDeletePaths(wb.activeSelectedArchivePaths())
+							})
+							m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
+								wb.CleanOSJunkInActive()
 							})
 							m.Separator()
 							m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
@@ -333,6 +377,7 @@ func (wb *Workbench) RenderRootView() {
 						}},
 						{Label: wb.tPeek("menu.tools"), Populate: func(m *ui.Menu) {
 							hasArc := wb.Session.HasActive()
+							writable, _, _ := wb.Session.CanMutateInPlace()
 							m.Item(wb.tPeek("menu.tools.security")).OnClick(func() {
 								wb.ApplyWorkspacePreset(ViewAudit)
 							})
@@ -341,6 +386,9 @@ func (wb *Workbench) RenderRootView() {
 							})
 							m.Item(wb.tPeek("menu.tools.benchmark")).OnClick(func() {
 								wb.OpenBenchModal()
+							})
+							m.Item(wb.tPeek("pwdbook.title") + "...").OnClick(func() {
+								wb.OpenPasswordBookModal()
 							})
 							m.Separator()
 							m.Item(wb.tPeek("menu.test_integrity")).Disabled(!hasArc).OnClick(func() {
@@ -355,7 +403,13 @@ func (wb *Workbench) RenderRootView() {
 							m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
 								wb.OpenEncryptConvertModal(true)
 							})
+							m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
+								wb.CleanOSJunkInActive()
+							})
 							m.Separator()
+							m.Item(wb.tPeek("entryprop.title") + "...").Disabled(!hasArc || wb.SelectedRow.Peek() == "" || wb.SelectedRow.Peek() == ParentNavRowKey).OnClick(func() {
+								wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek())
+							})
 							m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
 								wb.OpenArchiveInfoModal()
 							})
@@ -723,6 +777,16 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 								}
 								if caps.Topology.IsSolid() {
 									badge.Status(wb.tPeek("badge.solid"), badge.ToneAccent)
+								}
+								if strings.TrimSpace(meta.Comment) != "" {
+									ui.ButtonBase().
+										Label("Archive Comment Badge").
+										Tooltip(wb.tPeek("menu.properties")).
+										OnClick(func() { wb.OpenArchiveInfoModal() }).
+										Style(s.Cursor(s.CursorPointer)).
+										Children(func() {
+											badge.Pill(wb.tPeek("badge.comment"), badge.ToneAccent)
+										})
 								}
 								if meta.Audit.Level == security.RiskBlocked {
 									badge.Status(wb.tPeek("badge.threat"), badge.ToneDanger)
@@ -1182,6 +1246,9 @@ func (wb *Workbench) populateWinRARToolsMenu(m *ui.Menu) {
 	curDir := wb.CurrentDir.Peek()
 	selPaths := wb.activeSelectedArchivePaths()
 
+	m.Item(wb.tPeek("extract.title") + "...").Disabled(!hasArc).OnClick(func() {
+		wb.OpenExtractOptionsModal(nil)
+	})
 	m.Item(wb.tPeek("menu.add_files")).Disabled(!hasArc).OnClick(func() {
 		wb.TriggerAddFilesToArchive(curDir)
 	})
@@ -1203,6 +1270,15 @@ func (wb *Workbench) populateWinRARToolsMenu(m *ui.Menu) {
 	})
 	m.Item(wb.tPeek("menu.compare_archive")).Disabled(!hasArc).OnClick(func() {
 		wb.TriggerCompareWithArchive()
+	})
+	m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
+		wb.CleanOSJunkInActive()
+	})
+	m.Item(wb.tPeek("pwdbook.title") + "...").OnClick(func() {
+		wb.OpenPasswordBookModal()
+	})
+	m.Item(wb.tPeek("entryprop.title") + "...").Disabled(!hasArc || wb.SelectedRow.Peek() == "" || wb.SelectedRow.Peek() == ParentNavRowKey).OnClick(func() {
+		wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek())
 	})
 	m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
 		wb.OpenArchiveInfoModal()
@@ -1349,6 +1425,9 @@ func (wb *Workbench) populateFileRowContextMenu(m *ui.Menu, r engine.EntryRow) {
 	})
 
 	m.Separator()
+	m.Item(wb.tPeek("entryprop.title") + "...").OnClick(func() {
+		wb.OpenEntryPropertiesModal(r.Key)
+	})
 	m.Item(wb.tPeek("ctx.copy_path")).OnClick(func() {
 		wb.CopyTextToClipboard(wb.tPeek("storage.col.path"), r.FullPath)
 	})
@@ -1382,6 +1461,7 @@ func (wb *Workbench) populateEmptyBrowserContextMenu(m *ui.Menu) {
 	m.Separator()
 	m.Item(wb.tPeek("ctx.extract_all_here")).OnClick(func() { wb.TriggerExtractHere() })
 	m.Item(wb.tPeek("ctx.extract_all_to")).OnClick(func() { wb.TriggerExtractToFolder() })
+	m.Item(wb.tPeek("extract.title") + "...").OnClick(func() { wb.OpenExtractOptionsModal(nil) })
 	m.Item(wb.tPeek("ctx.test_integrity")).OnClick(func() { wb.TriggerTestIntegrity(nil) })
 	if curDir != "" {
 		m.Item(wb.tPeek("ctx.audit_cur_folder", path.Base(curDir))).OnClick(func() {
@@ -1392,6 +1472,9 @@ func (wb *Workbench) populateEmptyBrowserContextMenu(m *ui.Menu) {
 	m.Separator()
 	m.Item(wb.tPeek("ctx.encrypt_convert")).OnClick(func() {
 		wb.OpenEncryptConvertModal(true)
+	})
+	m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
+		wb.CleanOSJunkInActive()
 	})
 	m.Item(wb.tPeek("ctx.properties")).OnClick(func() {
 		wb.OpenArchiveInfoModal()
@@ -2755,10 +2838,36 @@ func (wb *Workbench) mountCommandPalette() {
 				OnSelect: func() { wb.OpenRecoveryModal() },
 			},
 			{
+				ID:       "archive.extract_options",
+				Title:    "Archive: Extract with Options...",
+				Keywords: "extract overwrite rename flat strip delete source",
+				Shortcut: command.Shortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyE},
+				OnSelect: func() { wb.OpenExtractOptionsModal(nil) },
+			},
+			{
 				ID:       "archive.info_comment",
 				Title:    "Archive: Properties, Container SHA-256 & Comment...",
 				Keywords: "info properties comment sha256 winrar",
 				OnSelect: func() { wb.OpenArchiveInfoModal() },
+			},
+			{
+				ID:       "archive.entry_props",
+				Title:    "Entry: Properties & Cryptographic Hashes...",
+				Keywords: "entry properties sha256 md5 entropy crc32",
+				Shortcut: command.Shortcut{Mods: ui.Alt, Key: ui.KeyEnter},
+				OnSelect: func() { wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek()) },
+			},
+			{
+				ID:       "archive.clean_junk",
+				Title:    "Archive: Remove OS Metadata Junk (.DS_Store / __MACOSX / Thumbs.db)",
+				Keywords: "clean junk ds_store macosx thumbs.db desktop.ini",
+				OnSelect: func() { wb.CleanOSJunkInActive() },
+			},
+			{
+				ID:       "tools.password_book",
+				Title:    "Tools: Password Manager...",
+				Keywords: "password book autotry decrypt aes",
+				OnSelect: func() { wb.OpenPasswordBookModal() },
 			},
 			{
 				ID:       "security.new_rule",

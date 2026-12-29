@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"sync"
 )
 
 var (
@@ -15,11 +16,19 @@ var (
 )
 
 const (
-	vhdDiskTypeFixed   uint32 = 2
-	vhdDiskTypeDynamic uint32 = 3
-	vhdMaxVirtualSize  int64  = int64(1) << 46 // 64 TiB ceiling
-	vhdSectorSize      int64  = 512
+	vhdDiskTypeFixed    uint32 = 2
+	vhdDiskTypeDynamic  uint32 = 3
+	vhdMaxVirtualSize   int64  = int64(1) << 46 // 64 TiB ceiling
+	vhdSectorSize       int64  = 512
+	vhdBitmapCacheSlots int    = 64
 )
+
+type vhdBitmapSlot struct {
+	blockIdx int64
+	valid    bool
+	data     []byte
+	stamp    uint64
+}
 
 // VHDReaderAt presents a Microsoft VHD (Fixed or Dynamic) virtual hard disk image
 // as a virtual random-access io.ReaderAt.
@@ -31,6 +40,10 @@ type VHDReaderAt struct {
 	blockSize   int64
 	bitmapBytes int64
 	bat         []uint32
+
+	bitmapMu    sync.Mutex
+	bitmapClock uint64
+	bitmapCache [vhdBitmapCacheSlots]vhdBitmapSlot
 }
 
 // OpenVHDReaderAt detects and mounts a Microsoft Fixed or Dynamic VHD container.
@@ -72,7 +85,7 @@ func OpenVHDReaderAt(r io.ReaderAt, fileSize int64) (*VHDReaderAt, int64, error)
 		}, usable, nil
 
 	case vhdDiskTypeDynamic:
-		if dataOff >= uint64(fileSize) || int64(dataOff)+1024 > fileSize {
+		if dataOff >= uint64(fileSize) || int64(dataOff) < 0 || 1024 > fileSize-int64(dataOff) {
 			return nil, 0, ErrCorruptArchive
 		}
 		var dynHdr [1024]byte
@@ -82,7 +95,7 @@ func OpenVHDReaderAt(r io.ReaderAt, fileSize int64) (*VHDReaderAt, int64, error)
 		if !bytes.Equal(dynHdr[0:8], vhdDynamicMagic) {
 			return nil, 0, ErrCorruptArchive
 		}
-		batOff := int64(binary.BigEndian.Uint64(dynHdr[16:24]))
+		batOffU := binary.BigEndian.Uint64(dynHdr[16:24])
 		maxEntries := int(binary.BigEndian.Uint32(dynHdr[28:32]))
 		blockSize := int64(binary.BigEndian.Uint32(dynHdr[32:36]))
 
@@ -93,9 +106,10 @@ func OpenVHDReaderAt(r io.ReaderAt, fileSize int64) (*VHDReaderAt, int64, error)
 			return nil, 0, ErrCorruptArchive
 		}
 		batBytes := int64(maxEntries) * 4
-		if batOff < 0 || batOff+batBytes > fileSize {
+		if batOffU >= uint64(fileSize) || int64(batOffU) < 0 || batBytes > fileSize-int64(batOffU) {
 			return nil, 0, ErrCorruptArchive
 		}
+		batOff := int64(batOffU)
 		rawBAT := make([]byte, batBytes)
 		if _, err := r.ReadAt(rawBAT, batOff); err != nil {
 			return nil, 0, err
@@ -123,6 +137,61 @@ func OpenVHDReaderAt(r io.ReaderAt, fileSize int64) (*VHDReaderAt, int64, error)
 	}
 }
 
+func (v *VHDReaderAt) getBlockBitmap(blockIdx, physBlockOff int64) ([]byte, error) {
+	v.bitmapMu.Lock()
+	for i := range v.bitmapCache {
+		if v.bitmapCache[i].valid && v.bitmapCache[i].blockIdx == blockIdx {
+			v.bitmapClock++
+			v.bitmapCache[i].stamp = v.bitmapClock
+			data := v.bitmapCache[i].data
+			v.bitmapMu.Unlock()
+			return data, nil
+		}
+	}
+	v.bitmapMu.Unlock()
+
+	buf := make([]byte, v.bitmapBytes)
+	if _, err := v.r.ReadAt(buf, physBlockOff); err != nil {
+		return nil, err
+	}
+
+	v.bitmapMu.Lock()
+	defer v.bitmapMu.Unlock()
+	for i := range v.bitmapCache {
+		if v.bitmapCache[i].valid && v.bitmapCache[i].blockIdx == blockIdx {
+			v.bitmapClock++
+			v.bitmapCache[i].stamp = v.bitmapClock
+			return v.bitmapCache[i].data, nil
+		}
+	}
+	victim := 0
+	for i := range v.bitmapCache {
+		if !v.bitmapCache[i].valid {
+			victim = i
+			break
+		}
+		if v.bitmapCache[i].stamp < v.bitmapCache[victim].stamp {
+			victim = i
+		}
+	}
+	v.bitmapClock++
+	v.bitmapCache[victim] = vhdBitmapSlot{
+		blockIdx: blockIdx,
+		valid:    true,
+		data:     buf,
+		stamp:    v.bitmapClock,
+	}
+	return buf, nil
+}
+
+func vhdSectorAllocated(bitmap []byte, secIdx int64) bool {
+	bIdx := secIdx / 8
+	if bIdx < 0 || bIdx >= int64(len(bitmap)) {
+		return false
+	}
+	return bitmap[bIdx]&(byte(0x80)>>uint(secIdx%8)) != 0
+}
+
 // ReadAt reads len(p) virtual disk bytes starting at logical byte offset off.
 func (v *VHDReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
@@ -146,10 +215,9 @@ func (v *VHDReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return n, err
 	}
 
-	// Dynamic VHD sector-accurate sparse translation.
+	// Dynamic VHD sector-accurate sparse translation with bitmap caching and run coalescing.
 	written := 0
 	cur := off
-	var bitmapBuf []byte
 
 	for written < want {
 		blockIdx := cur / v.blockSize
@@ -165,45 +233,53 @@ func (v *VHDReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		}
 
 		physBlockOff := int64(v.bat[blockIdx]) * vhdSectorSize
-		if physBlockOff < 0 || physBlockOff+v.bitmapBytes > v.fileSize {
+		if physBlockOff < 0 || physBlockOff >= v.fileSize || v.bitmapBytes > v.fileSize-physBlockOff {
 			return written, ErrCorruptArchive
 		}
-		if int64(len(bitmapBuf)) != v.bitmapBytes {
-			bitmapBuf = make([]byte, v.bitmapBytes)
-		}
-		if _, err := v.r.ReadAt(bitmapBuf, physBlockOff); err != nil {
+		bitmapBuf, err := v.getBlockBitmap(blockIdx, physBlockOff)
+		if err != nil {
 			return written, err
 		}
 
-		// Process sector-by-sector within this block so unallocated sectors read as zeros.
+		// Coalesce contiguous allocated or unallocated sectors into single ReadAt/clear calls.
 		endInBlock := inBlockOff + int64(step)
+		dataBase := physBlockOff + v.bitmapBytes
 		for inBlockOff < endInBlock {
 			secIdx := inBlockOff / vhdSectorSize
-			inSecOff := inBlockOff % vhdSectorSize
-			take := int(min(vhdSectorSize-inSecOff, endInBlock-inBlockOff))
-			dst := p[written : written+take]
+			allocated := vhdSectorAllocated(bitmapBuf, secIdx)
 
-			bIdx := secIdx / 8
-			bitMask := byte(0x80 >> uint(secIdx%8))
-			if bIdx >= int64(len(bitmapBuf)) || bitmapBuf[bIdx]&bitMask == 0 {
+			runEnd := min((secIdx+1)*vhdSectorSize, endInBlock)
+			for runEnd < endInBlock {
+				nextSec := runEnd / vhdSectorSize
+				if vhdSectorAllocated(bitmapBuf, nextSec) != allocated {
+					break
+				}
+				runEnd = min((nextSec+1)*vhdSectorSize, endInBlock)
+			}
+
+			take := int(runEnd - inBlockOff)
+			dst := p[written : written+take]
+			if !allocated {
+				clear(dst)
+			} else if inBlockOff >= v.fileSize-dataBase {
 				clear(dst)
 			} else {
-				dataOff := physBlockOff + v.bitmapBytes + inBlockOff
-				if dataOff+int64(take) > v.fileSize {
-					clear(dst)
-				} else {
-					n, err := v.r.ReadAt(dst, dataOff)
-					if err != nil && err != io.EOF {
-						return written + n, err
-					}
-					if n < take {
-						clear(dst[n:])
-					}
+				dataOff := dataBase + inBlockOff
+				readLen := take
+				if int64(readLen) > v.fileSize-dataOff {
+					readLen = int(v.fileSize - dataOff)
+				}
+				n, err := v.r.ReadAt(dst[:readLen], dataOff)
+				if err != nil && err != io.EOF {
+					return written + n, err
+				}
+				if n < take {
+					clear(dst[n:])
 				}
 			}
 			written += take
 			cur += int64(take)
-			inBlockOff += int64(take)
+			inBlockOff = runEnd
 		}
 	}
 
@@ -214,8 +290,8 @@ func (v *VHDReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // UnwrapDiskContainer transparently unwraps Android Sparse (.simg), QEMU QCOW2 (.qcow2),
-// Microsoft VHD (.vhd), or Apple UDIF (.dmg) virtual disk layers so filesystem drivers
-// (FAT, NTFS, EXT4, EROFS, ISO) can mount them directly.
+// Microsoft VHDX (.vhdx), VMware VMDK (.vmdk), Microsoft VHD (.vhd), or Apple UDIF (.dmg)
+// virtual disk layers so filesystem drivers (FAT, NTFS, EXT4, EROFS, ISO, UDF, HFS+) can mount them directly.
 func UnwrapDiskContainer(r io.ReaderAt, size int64, header []byte) (io.ReaderAt, int64, string) {
 	if r == nil || size <= 0 {
 		return r, size, ""
@@ -228,6 +304,16 @@ func UnwrapDiskContainer(r io.ReaderAt, size int64, header []byte) (io.ReaderAt,
 	if IsQCOW2Header(header) {
 		if qr, vSize, err := OpenQCOW2ReaderAt(r, size); err == nil && vSize > 0 {
 			return qr, vSize, "qcow2"
+		}
+	}
+	if IsVHDXHeader(header) {
+		if vr, vSize, ok, err := OpenVHDXReaderAt(r, size); err == nil && ok && vSize > 0 {
+			return vr, vSize, "vhdx"
+		}
+	}
+	if IsVMDKHeader(header) {
+		if vr, vSize, ok, err := OpenVMDKReaderAt(r, size); err == nil && ok && vSize > 0 {
+			return vr, vSize, "vmdk"
 		}
 	}
 	if size >= 512 {

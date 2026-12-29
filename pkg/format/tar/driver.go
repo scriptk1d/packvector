@@ -38,7 +38,7 @@ var (
 	}
 )
 
-var compoundExtToCodec = []struct {
+var tarCompoundExts = []struct {
 	ext     string
 	codecID string
 }{
@@ -46,12 +46,14 @@ var compoundExtToCodec = []struct {
 	{".tar.zstd", "zstd"},
 	{".tzst", "zstd"},
 	{".tar.gz", "gzip"},
+	{".tar.gzip", "gzip"},
 	{".tgz", "gzip"},
 	{".tar.xz", "xz"},
 	{".txz", "xz"},
 	{".tar.lzma", "lzma"},
 	{".tlz", "lzma"},
 	{".tar.bz2", "bzip2"},
+	{".tar.bzip2", "bzip2"},
 	{".tbz2", "bzip2"},
 	{".tbz", "bzip2"},
 	{".tar.lz4", "lz4"},
@@ -69,7 +71,7 @@ func (Driver) ID() string { return "tar" }
 
 func (Driver) Extensions() []string {
 	out := []string{".tar"}
-	for _, item := range compoundExtToCodec {
+	for _, item := range tarCompoundExts {
 		out = append(out, item.ext)
 	}
 	return out
@@ -81,7 +83,7 @@ func hasTarMagic(header []byte) bool {
 
 func matchCompoundTarExt(name string) (string, bool) {
 	lower := strings.ToLower(name)
-	for _, item := range compoundExtToCodec {
+	for _, item := range tarCompoundExts {
 		if strings.HasSuffix(lower, item.ext) {
 			return item.codecID, true
 		}
@@ -249,20 +251,22 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 // and tracking the exact byte offset Pos() inside uncompressed .tar containers.
 // Small header reads hit RAM with zero syscalls, while large file skips jump in O(1) without reading payload bytes!
 type bufferedReadSeeker struct {
-	src    io.ReaderAt
-	size   int64
-	pos    int64
-	buf    []byte
-	bufOff int64
-	bufLen int
+	src                 io.ReaderAt
+	size                int64
+	pos                 int64
+	buf                 []byte
+	bufOff              int64
+	bufLen              int
+	firstAlignedReadOff int64
 }
 
 func newBufferedReadSeeker(src io.ReaderAt, size int64) *bufferedReadSeeker {
 	return &bufferedReadSeeker{
-		src:    src,
-		size:   size,
-		buf:    vfs.GetLargeBuf(), // 1 MiB pooled buffer
-		bufOff: -1,
+		src:                 src,
+		size:                size,
+		buf:                 vfs.GetLargeBuf(), // 1 MiB pooled buffer
+		bufOff:              -1,
+		firstAlignedReadOff: -1,
 	}
 }
 
@@ -275,9 +279,14 @@ func (b *bufferedReadSeeker) release() {
 
 func (b *bufferedReadSeeker) Pos() int64 { return b.pos }
 
+func (b *bufferedReadSeeker) resetHeaderCapture() { b.firstAlignedReadOff = -1 }
+
 func (b *bufferedReadSeeker) Read(p []byte) (int, error) {
 	if b.pos >= b.size {
 		return 0, io.EOF
+	}
+	if b.firstAlignedReadOff < 0 && len(p) == 512 && (b.pos&511) == 0 {
+		b.firstAlignedReadOff = b.pos
 	}
 	if b.bufOff >= 0 && b.pos >= b.bufOff && b.pos < b.bufOff+int64(b.bufLen) {
 		rel := int(b.pos - b.bufOff)
@@ -329,12 +338,32 @@ func (b *bufferedReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return b.pos, nil
 }
 
+func isSparseTarHeader(hdr *stdtar.Header) bool {
+	if hdr.Typeflag == stdtar.TypeGNUSparse {
+		return true
+	}
+	for k := range hdr.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeTarRelPath(p string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"), "/")
+}
+
 type archiveReader struct {
 	src         io.ReaderAt
 	size        int64
 	streamCodec codec.StreamCodec
 	concurrency int
 	entries     []vfs.Entry
+
+	// sparseHeaderOff stores the exact header block start offset for GNU & PAX sparse entries
+	// inside uncompressed .tar archives so stdtar.NewReader reconstructs sparse holes accurately.
+	sparseHeaderOff map[vfs.EntryID]int64
 
 	// Contiguous arena cache populated during indexEntries for compressed .tar.* archives
 	// so GUI preview & random reads of small files hit RAM in O(1) instead of re-decompressing from byte 0.
@@ -412,6 +441,9 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if rawRS != nil {
+			rawRS.resetHeaderCapture()
+		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
@@ -423,21 +455,29 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			continue
 		}
 
+		id := vfs.EntryID(len(list))
 		physOff := int64(len(list))
 		var compSize int64 = -1
 		if rawRS != nil {
-			// Exact payload byte offset inside uncompressed .tar for O(1) random-access parallel extraction!
-			physOff = rawRS.Pos()
-			compSize = hdr.Size
+			if isSparseTarHeader(hdr) && rawRS.firstAlignedReadOff >= 0 {
+				if r.sparseHeaderOff == nil {
+					r.sparseHeaderOff = make(map[vfs.EntryID]int64)
+				}
+				r.sparseHeaderOff[id] = rawRS.firstAlignedReadOff
+				physOff = rawRS.firstAlignedReadOff
+			} else {
+				// Exact payload byte offset inside uncompressed .tar for O(1) random-access parallel extraction!
+				physOff = rawRS.Pos()
+				compSize = hdr.Size
+			}
 		}
 
-		id := vfs.EntryID(len(list))
 		entry := tarHeaderToEntry(id, hdr, method, physOff, compSize)
 		list = append(list, entry)
 
 		// Capture small regular files into our contiguous 32 MiB arena during the initial compressed scan
 		// (tr.Next() would otherwise decompress and discard these exact bytes!).
-		if r.streamCodec != nil && entry.Mode.IsRegular() && hdr.Size >= 0 && hdr.Size <= tarArenaCacheMaxEntry {
+		if r.streamCodec != nil && entry.Mode.IsRegular() && !entry.IsHardlink() && hdr.Size >= 0 && hdr.Size <= tarArenaCacheMaxEntry {
 			need := int(hdr.Size)
 			if len(r.cacheArena)+need <= tarArenaCacheMaxTotal {
 				if r.cacheSpans == nil {
@@ -491,6 +531,7 @@ func (r *archiveReader) Entries() []vfs.Entry { return r.entries }
 func (r *archiveReader) Close() error {
 	r.cacheArena = nil
 	r.cacheSpans = nil
+	r.sparseHeaderOff = nil
 	r.lastMu.Lock()
 	r.lastPayload = nil
 	r.lastValid = false
@@ -502,15 +543,78 @@ func (r *archiveReader) Open(name string) (fs.File, error) {
 	return vfs.OpenFSByPath(r, name)
 }
 
+func (r *archiveReader) resolveHardlinkTarget(id vfs.EntryID) (vfs.EntryID, bool) {
+	cur := id
+	for range 8 {
+		if int(cur) >= len(r.entries) {
+			return 0, false
+		}
+		e := &r.entries[cur]
+		if !e.IsHardlink() {
+			return cur, true
+		}
+		want := normalizeTarRelPath(e.LinkTarget)
+		if want == "" {
+			return 0, false
+		}
+		found := -1
+		for i := range r.entries {
+			if vfs.EntryID(i) == cur {
+				continue
+			}
+			if normalizeTarRelPath(r.entries[i].Path) == want {
+				found = i
+				if !r.entries[i].IsHardlink() {
+					break
+				}
+			}
+		}
+		if found < 0 {
+			return 0, false
+		}
+		cur = vfs.EntryID(found)
+	}
+	return 0, false
+}
+
+func (r *archiveReader) openUncompressedSparseEntry(hdrOff int64) (io.ReadCloser, error) {
+	if hdrOff < 0 || hdrOff >= r.size {
+		return nil, vfs.ErrCorruptArchive
+	}
+	sec := io.NewSectionReader(r.src, hdrOff, r.size-hdrOff)
+	tr := stdtar.NewReader(sec)
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Typeflag == stdtar.TypeXGlobalHeader || hdr.Typeflag == stdtar.TypeXHeader {
+			continue
+		}
+		return io.NopCloser(tr), nil
+	}
+}
+
 func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadCloser, error) {
 	if int(id) >= len(r.entries) {
 		return nil, vfs.ErrEntryNotFound
 	}
-	// O(1) direct random-access slice for uncompressed .tar!
+	if r.entries[id].IsHardlink() {
+		targetID, ok := r.resolveHardlinkTarget(id)
+		if !ok {
+			return nil, vfs.ErrEntryNotFound
+		}
+		id = targetID
+	}
+
+	// O(1) direct random-access slice for uncompressed .tar (with stdtar sparse decoding for GNU/PAX sparse entries)!
 	if r.streamCodec == nil {
 		e := &r.entries[id]
 		if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
 			return io.NopCloser(strings.NewReader("")), nil
+		}
+		if hdrOff, isSparse := r.sparseHeaderOff[id]; isSparse {
+			return r.openUncompressedSparseEntry(hdrOff)
 		}
 		return io.NopCloser(io.NewSectionReader(r.src, e.PhysicalOffset, e.UncompressedSize)), nil
 	}
@@ -594,9 +698,25 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 				continue
 			}
 			e := r.entries[id]
-			if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
-				if err := sink.ConsumeEntry(ctx, &e, nil); err != nil {
+			if !e.Mode.IsRegular() || e.IsHardlink() || e.UncompressedSize <= 0 {
+				var payload io.Reader
+				if e.Mode.IsRegular() && !e.IsHardlink() && e.UncompressedSize == 0 {
+					payload = bytes.NewReader(nil)
+				}
+				if err := sink.ConsumeEntry(ctx, &e, payload); err != nil {
 					return err
+				}
+				continue
+			}
+			if hdrOff, isSparse := r.sparseHeaderOff[id]; isSparse {
+				rc, err := r.openUncompressedSparseEntry(hdrOff)
+				if err != nil {
+					return err
+				}
+				cErr := sink.ConsumeEntry(ctx, &e, rc)
+				_ = rc.Close()
+				if cErr != nil {
+					return cErr
 				}
 				continue
 			}
@@ -699,6 +819,7 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 		cw, err := c.NewWriter(outerBuf, codec.Options{
 			Level:       opts.Level,
 			Concurrency: opts.Concurrency,
+			SizeHint:    opts.SizeHint,
 		})
 		if err != nil {
 			outerBuf.Reset(nil)

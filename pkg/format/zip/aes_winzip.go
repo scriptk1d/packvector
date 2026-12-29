@@ -307,7 +307,7 @@ func OpenWinZipAES(f *kpzip.File, password []byte) (io.ReadCloser, error) {
 		remaining: cipherLen,
 	}
 
-	decomp, err := wrapInnerDecompressor(authDec, ae.ActualMethod)
+	decomp, err := wrapInnerDecompressorSized(authDec, ae.ActualMethod, int64(f.UncompressedSize64))
 	if err != nil {
 		return nil, err
 	}
@@ -396,23 +396,27 @@ func (c *crc32VerifyCloser) Read(p []byte) (int, error) {
 func (c *crc32VerifyCloser) Close() error { return c.rc.Close() }
 
 func wrapInnerDecompressor(r io.Reader, method uint16) (io.ReadCloser, error) {
+	return wrapInnerDecompressorSized(r, method, -1)
+}
+
+func wrapInnerDecompressorSized(r io.Reader, method uint16, uncompSize int64) (io.ReadCloser, error) {
 	switch method {
 	case MethodStore:
 		return io.NopCloser(r), nil
 	case MethodDeflate:
 		return acquireFlateReader(r), nil
-	case MethodZstd:
-		if pooled, _ := zstdDecPool.Get().(*zstd.Decoder); pooled != nil {
-			if err := pooled.Reset(r); err == nil {
-				return &pooledZstdReader{dec: pooled}, nil
-			}
-			pooled.Close()
-		}
-		dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
-		if err != nil {
-			return nil, err
-		}
-		return dec.IOReadCloser(), nil
+	case MethodDeflate64:
+		return newDeflate64Reader(r), nil
+	case MethodBZip2:
+		return newZipBZip2Reader(r), nil
+	case MethodLZMA:
+		return newZipLZMAReader(r), nil
+	case MethodZstd, MethodZstdLegacy:
+		return newZipZstdReader(r), nil
+	case MethodXZ:
+		return newZipXZReader(r), nil
+	case MethodPPMd:
+		return newZipPPMdReader(r, uncompSize), nil
 	default:
 		return nil, fmt.Errorf("%w: method %d", ErrUnsupportedCodec, method)
 	}

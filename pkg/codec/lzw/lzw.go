@@ -86,6 +86,13 @@ type unixZReader struct {
 	err       error
 }
 
+func maxCodeForBits(nBits, maxBits uint) int {
+	if nBits >= maxBits {
+		return 1 << maxBits
+	}
+	return (1 << nBits) - 1
+}
+
 func newUnixZReader(r io.Reader) (*unixZReader, error) {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
@@ -110,7 +117,7 @@ func newUnixZReader(r io.Reader) (*unixZReader, error) {
 		maxBits:   maxBits,
 		blockMode: blockMode,
 		nBits:     zInitBits,
-		maxCode:   (1 << zInitBits) - 1,
+		maxCode:   maxCodeForBits(zInitBits, maxBits),
 		freeEnt:   256,
 		firstCode: true,
 		inBuf:     make([]byte, zMaxBitsCap),
@@ -132,14 +139,14 @@ func (z *unixZReader) readCode() (int, error) {
 		if z.freeEnt > z.maxCode {
 			z.nBits++
 			if z.nBits == z.maxBits {
-				z.maxCode = (1 << z.maxBits) - 1
+				z.maxCode = 1 << z.maxBits
 			} else {
 				z.maxCode = (1 << z.nBits) - 1
 			}
 		}
 		if z.clearFlag {
 			z.nBits = zInitBits
-			z.maxCode = (1 << zInitBits) - 1
+			z.maxCode = maxCodeForBits(zInitBits, z.maxBits)
 			z.clearFlag = false
 		}
 		// Read a group of nBits bytes (8 codes).

@@ -103,9 +103,6 @@ func (wb *Workbench) SetUpdateChannel(ch updater.Channel, triggerCheck bool) {
 
 // CheckForUpdatesAsync checks GitHub Releases for the latest PackVector version without blocking UI.
 func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
-	if openAbout {
-		wb.AboutModal.Set(true)
-	}
 	u := wb.Updater
 	ch := wb.EffectiveUpdateChannel()
 
@@ -129,14 +126,19 @@ func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
 	gen := u.checkGen.Add(1)
 	u.checkMu.Unlock()
 
-	u.Checking.Set(true)
-	u.DownloadError.Set("")
-	u.ApplyError.Set("")
-	u.Downloaded.Set(nil)
-	u.Result.Set(updater.Result{
-		Status:         updater.StatusChecking,
-		Channel:        ch,
-		CurrentVersion: updater.AppVersion,
+	wb.postUI(func() {
+		if openAbout {
+			wb.AboutModal.Set(true)
+		}
+		u.Checking.Set(true)
+		u.DownloadError.Set("")
+		u.ApplyError.Set("")
+		u.Downloaded.Set(nil)
+		u.Result.Set(updater.Result{
+			Status:         updater.StatusChecking,
+			Channel:        ch,
+			CurrentVersion: updater.AppVersion,
+		})
 	})
 
 	run := func() {

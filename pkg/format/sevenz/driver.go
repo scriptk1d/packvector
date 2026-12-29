@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+	"sync"
 
 	"github.com/bodgit/sevenzip"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -56,18 +57,38 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	var multiCloser io.Closer
 	volCount := 1
 	isSFX := false
+	isSplit001 := strings.HasSuffix(strings.ToLower(opts.Name), ".001")
 
 	// Automatically stitch .7z.001, .7z.002, ... when a VolumeOpener is available.
-	if strings.HasSuffix(strings.ToLower(opts.Name), ".001") && opts.Volumes != nil {
+	if isSplit001 && opts.Volumes != nil {
 		base := opts.Name[:len(opts.Name)-4]
 		parts := []vfs.VolumePart{{Name: opts.Name, Reader: r, Size: opts.Size}}
+		missingSeq := 0
 		for seq := 2; seq < 10000; seq++ {
 			nextName := fmt.Sprintf("%s.%03d", base, seq)
 			vp, err := opts.Volumes.OpenVolume(nextName)
 			if err != nil {
+				missingSeq = seq
 				break
 			}
 			parts = append(parts, vp)
+		}
+		// Probe ahead to detect missing volume gaps (e.g. .001 and .003 exist without .002).
+		if missingSeq > 0 {
+			for ahead := missingSeq + 1; ahead <= missingSeq+4; ahead++ {
+				probeName := fmt.Sprintf("%s.%03d", base, ahead)
+				if vp, err := opts.Volumes.OpenVolume(probeName); err == nil {
+					if vp.Closer != nil {
+						_ = vp.Closer.Close()
+					}
+					for _, p := range parts[1:] {
+						if p.Closer != nil {
+							_ = p.Closer.Close()
+						}
+					}
+					return nil, fmt.Errorf("%w: missing volume %s.%03d", vfs.ErrMissingVolume, base, missingSeq)
+				}
+			}
 		}
 		if len(parts) > 1 {
 			mv := vfs.NewMultiVolumeReaderAt(parts)
@@ -97,6 +118,12 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	if err == nil {
 		szReader = r0
 	} else {
+		if isSplit001 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			if multiCloser != nil {
+				_ = multiCloser.Close()
+			}
+			return nil, fmt.Errorf("%w: %v", vfs.ErrMissingVolume, err)
+		}
 		var rErr *sevenzip.ReadError
 		isEnc := errors.As(err, &rErr) && rErr.Encrypted
 		if !isEnc && !strings.Contains(strings.ToLower(err.Error()), "encrypt") && !strings.Contains(strings.ToLower(err.Error()), "password") {
@@ -112,7 +139,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 			}
 			return nil, vfs.ErrPasswordRequired
 		}
-		for attempt := 1; attempt <= 3; attempt++ {
+		for attempt := 1; attempt <= 32; attempt++ {
 			pwdBytes, pErr := opts.Password(ctx, vfs.PasswordRequest{
 				ArchiveName: opts.Name,
 				Scope:       vfs.PasswordForHeader,
@@ -160,9 +187,23 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 }
 
 func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) []vfs.Entry {
+	streamCounts := make(map[int]int, len(sz.File))
+	for _, f := range sz.File {
+		if !f.Mode().IsDir() && f.UncompressedSize > 0 {
+			streamCounts[f.Stream]++
+		}
+	}
+
 	entries := make([]vfs.Entry, len(sz.File))
 	for i, f := range sz.File {
-		flags := vfs.EntryFlagRawUTF8 | vfs.EntryFlagSolid | vfs.EntryFlagHasCRC32
+		var flags vfs.EntryFlags = vfs.EntryFlagRawUTF8
+		isSolid := !f.Mode().IsDir() && f.UncompressedSize > 0 && streamCounts[f.Stream] > 1
+		if isSolid {
+			flags |= vfs.EntryFlagSolid
+		}
+		if f.CRC32 != 0 {
+			flags |= vfs.EntryFlagHasCRC32
+		}
 		if headerCrypted {
 			flags |= vfs.EntryFlagHeaderCrypt | vfs.EntryFlagEncrypted
 		}
@@ -173,6 +214,10 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 		mode := f.Mode()
 		if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
 			flags |= vfs.EntryFlagNestedHint
+		}
+		method := "7z"
+		if isSolid {
+			method = "7z/Solid"
 		}
 		entries[i] = vfs.Entry{
 			ID:               vfs.EntryID(i),
@@ -187,7 +232,7 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 			UID:              -1,
 			GID:              -1,
 			CRC32:            f.CRC32,
-			Method:           "7z/Solid",
+			Method:           method,
 			Flags:            flags,
 		}
 	}
@@ -197,6 +242,7 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 type archiveReader struct {
 	src           io.ReaderAt
 	size          int64
+	mu            sync.Mutex
 	sz            *sevenzip.Reader
 	entries       []vfs.Entry
 	headerCrypted bool
@@ -235,13 +281,19 @@ func (r *archiveReader) Open(name string) (fs.File, error) {
 }
 
 func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadCloser, error) {
-	if int(id) >= len(r.sz.File) {
+	r.mu.Lock()
+	sz := r.sz
+	hasPwd := r.headerCrypted || r.activePwd != ""
+	r.mu.Unlock()
+
+	if int(id) >= len(sz.File) {
 		return nil, vfs.ErrEntryNotFound
 	}
-	f := r.sz.File[id]
+	f := sz.File[id]
+	isEncEntry := hasPwd || (r.entries[id].Flags&vfs.EntryFlagEncrypted != 0)
 	rc, err := f.Open()
 	if err == nil {
-		return wrapSevenZipCRC(rc, f.CRC32, f.UncompressedSize), nil
+		return wrapSevenZipCRC(rc, f.CRC32, f.UncompressedSize, isEncEntry), nil
 	}
 
 	var rErr *sevenzip.ReadError
@@ -249,7 +301,7 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 		if r.pwdProv == nil {
 			return nil, vfs.ErrPasswordRequired
 		}
-		for attempt := 1; attempt <= 3; attempt++ {
+		for attempt := 1; attempt <= 32; attempt++ {
 			pwdBytes, pErr := r.pwdProv(ctx, vfs.PasswordRequest{
 				ArchiveName: r.archName,
 				EntryPath:   f.Name,
@@ -265,11 +317,13 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 			if nErr != nil {
 				continue
 			}
-			r.sz = szWithPwd
-			r.activePwd = pwdStr
-			rc2, oErr := r.sz.File[id].Open()
+			rc2, oErr := szWithPwd.File[id].Open()
 			if oErr == nil {
-				return wrapSevenZipCRC(rc2, f.CRC32, f.UncompressedSize), nil
+				r.mu.Lock()
+				r.sz = szWithPwd
+				r.activePwd = pwdStr
+				r.mu.Unlock()
+				return wrapSevenZipCRC(rc2, f.CRC32, f.UncompressedSize, true), nil
 			}
 		}
 		return nil, vfs.ErrInvalidPassword
@@ -277,14 +331,15 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	return nil, err
 }
 
-func wrapSevenZipCRC(rc io.ReadCloser, expected uint32, size uint64) io.ReadCloser {
+func wrapSevenZipCRC(rc io.ReadCloser, expected uint32, size uint64, encrypted bool) io.ReadCloser {
 	if size == 0 {
 		return rc
 	}
 	return &szCRCVerifyCloser{
-		rc:       rc,
-		h:        crc32.NewIEEE(),
-		expected: expected,
+		rc:        rc,
+		h:         crc32.NewIEEE(),
+		expected:  expected,
+		encrypted: encrypted,
 	}
 }
 
@@ -294,7 +349,8 @@ type szCRCVerifyCloser struct {
 		io.Writer
 		Sum32() uint32
 	}
-	expected uint32
+	expected  uint32
+	encrypted bool
 }
 
 func (c *szCRCVerifyCloser) Read(p []byte) (int, error) {
@@ -303,7 +359,10 @@ func (c *szCRCVerifyCloser) Read(p []byte) (int, error) {
 		_, _ = c.h.Write(p[:n])
 	}
 	if errors.Is(err, io.EOF) && c.expected != 0 && c.h.Sum32() != c.expected {
-		return n, vfs.ErrInvalidPassword
+		if c.encrypted {
+			return n, vfs.ErrInvalidPassword
+		}
+		return n, vfs.ErrCorruptArchive
 	}
 	return n, err
 }
@@ -317,8 +376,6 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			targets[i] = vfs.EntryID(i)
 		}
 	}
-	// Reuse r.sz directly since sevenzip.Reader maintains per-folder thread-safe solid stream pools.
-	batchReader := r.sz
 
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {
@@ -334,6 +391,11 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			}
 			continue
 		}
+		r.mu.Lock()
+		batchReader := r.sz
+		hasPwd := r.headerCrypted || r.activePwd != ""
+		r.mu.Unlock()
+
 		zf := batchReader.File[id]
 		rc, err := zf.Open()
 		if err != nil {
@@ -343,7 +405,8 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 				return err
 			}
 		} else {
-			rc = wrapSevenZipCRC(rc, zf.CRC32, zf.UncompressedSize)
+			isEnc := hasPwd || (entry.Flags&vfs.EntryFlagEncrypted != 0)
+			rc = wrapSevenZipCRC(rc, zf.CRC32, zf.UncompressedSize, isEnc)
 		}
 		err = sink.ConsumeEntry(ctx, &entry, rc)
 		_ = rc.Close()

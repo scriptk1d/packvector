@@ -61,7 +61,9 @@ func InspectLinuxContextMenus(dataHome, configHome, execPath string) Integration
 	}
 
 	desktopPath := filepath.Join(dataHome, "applications", "packvector.desktop")
+	icon256Path := filepath.Join(dataHome, "icons", "hicolor", "256x256", "apps", "packvector.png")
 	dolphinPath := filepath.Join(dataHome, "kio", "servicemenus", "packvector.desktop")
+	dolphinCompressPath := filepath.Join(dataHome, "kio", "servicemenus", "packvector-compress.desktop")
 	nautilusPath := filepath.Join(dataHome, "nautilus", "scripts", "PackVector - Extract Here")
 	nemoPath := filepath.Join(dataHome, "nemo", "actions", "packvector-extract.nemo_action")
 	thunarPath := filepath.Join(configHome, "Thunar", "uca.xml")
@@ -76,15 +78,15 @@ func InspectLinuxContextMenus(dataHome, configHome, execPath string) Integration
 			ID:        "xdg-desktop",
 			Name:      "XDG Desktop Entry & Hicolor Icons",
 			Path:      desktopPath,
-			Installed: fileExists(desktopPath),
+			Installed: fileExists(desktopPath) && fileExists(icon256Path),
 			Detail:    "MIME associations, launcher icon & Open With entry",
 		},
 		{
 			ID:        "kde-dolphin",
 			Name:      "KDE Dolphin / Konqueror ServiceMenu",
 			Path:      dolphinPath,
-			Installed: fileExists(dolphinPath),
-			Detail:    "Submenu: Extract Here, Extract To, Compress, Audit",
+			Installed: fileExists(dolphinPath) && fileExists(dolphinCompressPath),
+			Detail:    "Archive-scoped Extract/Open/Audit + universal Compress action",
 		},
 		{
 			ID:        "gnome-nautilus",
@@ -98,7 +100,7 @@ func InspectLinuxContextMenus(dataHome, configHome, execPath string) Integration
 			Name:      "Cinnamon Nemo Actions",
 			Path:      nemoPath,
 			Installed: fileExists(nemoPath),
-			Detail:    "Native right-click Extract, Open & Compress actions",
+			Detail:    "Native right-click Extract, Open, Audit & Compress actions",
 		},
 		{
 			ID:        "xfce-thunar",
@@ -136,18 +138,25 @@ func InstallLinuxContextMenus(dataHome, configHome, execPath string) (Integratio
 		}
 	}
 
-	// 2. KDE Dolphin / Konqueror ServiceMenus (KF6 kio/servicemenus + KF5 fallback if present).
-	dolphinBody := buildDolphinServiceMenu(quotedExec)
-	dolphinPath := filepath.Join(dataHome, "kio", "servicemenus", "packvector.desktop")
-	if err := os.MkdirAll(filepath.Dir(dolphinPath), 0o755); err != nil {
+	// 2. KDE Dolphin / Konqueror ServiceMenus:
+	//    - packvector.desktop: archive-scoped Extract/Open/Audit actions
+	//    - packvector-compress.desktop: all/all Compress action
+	dolphinArcBody := buildDolphinArchiveServiceMenu(quotedExec)
+	dolphinPackBody := buildDolphinCompressServiceMenu(quotedExec)
+	dolphinDir := filepath.Join(dataHome, "kio", "servicemenus")
+	if err := os.MkdirAll(dolphinDir, 0o755); err != nil {
 		return IntegrationReport{}, err
 	}
-	if err := os.WriteFile(dolphinPath, []byte(dolphinBody), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dolphinDir, "packvector.desktop"), []byte(dolphinArcBody), 0o755); err != nil {
+		return IntegrationReport{}, err
+	}
+	if err := os.WriteFile(filepath.Join(dolphinDir, "packvector-compress.desktop"), []byte(dolphinPackBody), 0o755); err != nil {
 		return IntegrationReport{}, err
 	}
 	kf5Dir := filepath.Join(dataHome, "kservices5", "ServiceMenus")
 	if st, err := os.Stat(kf5Dir); err == nil && st.IsDir() {
-		_ = os.WriteFile(filepath.Join(kf5Dir, "packvector.desktop"), []byte(dolphinBody), 0o755)
+		_ = os.WriteFile(filepath.Join(kf5Dir, "packvector.desktop"), []byte(dolphinArcBody), 0o755)
+		_ = os.WriteFile(filepath.Join(kf5Dir, "packvector-compress.desktop"), []byte(dolphinPackBody), 0o755)
 	}
 
 	// 3. GNOME Files (Nautilus) Scripts.
@@ -156,9 +165,11 @@ func InstallLinuxContextMenus(dataHome, configHome, execPath string) (Integratio
 		return IntegrationReport{}, err
 	}
 	nautilusScripts := map[string]string{
-		"PackVector - Extract Here": fmt.Sprintf("#!/usr/bin/env bash\nfor f in \"$@\"; do\n  %s --hud \"$f\"\ndone\n", shExec),
-		"PackVector - Open":         fmt.Sprintf("#!/usr/bin/env bash\nexec %s \"$1\"\n", shExec),
-		"PackVector - Compress...":  fmt.Sprintf("#!/usr/bin/env bash\nexec %s --pack-dialog \"$@\"\n", shExec),
+		"PackVector - Extract Here":      fmt.Sprintf("#!/usr/bin/env bash\nfor f in \"$@\"; do\n  %s --hud \"$f\"\ndone\n", shExec),
+		"PackVector - Extract To Folder": fmt.Sprintf("#!/usr/bin/env bash\nfor f in \"$@\"; do\n  %s --extract-to \"$f\" &\ndone\n", shExec),
+		"PackVector - Open":              fmt.Sprintf("#!/usr/bin/env bash\nexec %s \"$1\"\n", shExec),
+		"PackVector - Security Audit":    fmt.Sprintf("#!/usr/bin/env bash\nexec %s --view=audit \"$1\"\n", shExec),
+		"PackVector - Compress...":       fmt.Sprintf("#!/usr/bin/env bash\nexec %s --pack-dialog \"$@\"\n", shExec),
 	}
 	for name, body := range nautilusScripts {
 		if err := os.WriteFile(filepath.Join(nautilusDir, name), []byte(body), 0o755); err != nil {
@@ -191,17 +202,26 @@ func InstallLinuxContextMenus(dataHome, configHome, execPath string) (Integratio
 	return rep, nil
 }
 
-// UninstallLinuxContextMenus removes all PackVector Linux context menu files and uca.xml entries.
+// UninstallLinuxContextMenus removes all PackVector Linux context menu files, hicolor icons, and uca.xml entries.
 func UninstallLinuxContextMenus(dataHome, configHome, execPath string) (IntegrationReport, error) {
 	removals := []string{
 		filepath.Join(dataHome, "applications", "packvector.desktop"),
+		filepath.Join(dataHome, "icons", "hicolor", "64x64", "apps", "packvector.png"),
+		filepath.Join(dataHome, "icons", "hicolor", "256x256", "apps", "packvector.png"),
+		filepath.Join(dataHome, "icons", "hicolor", "scalable", "apps", "packvector.svg"),
 		filepath.Join(dataHome, "kio", "servicemenus", "packvector.desktop"),
+		filepath.Join(dataHome, "kio", "servicemenus", "packvector-compress.desktop"),
 		filepath.Join(dataHome, "kservices5", "ServiceMenus", "packvector.desktop"),
+		filepath.Join(dataHome, "kservices5", "ServiceMenus", "packvector-compress.desktop"),
 		filepath.Join(dataHome, "nautilus", "scripts", "PackVector - Extract Here"),
+		filepath.Join(dataHome, "nautilus", "scripts", "PackVector - Extract To Folder"),
 		filepath.Join(dataHome, "nautilus", "scripts", "PackVector - Open"),
+		filepath.Join(dataHome, "nautilus", "scripts", "PackVector - Security Audit"),
 		filepath.Join(dataHome, "nautilus", "scripts", "PackVector - Compress..."),
 		filepath.Join(dataHome, "nemo", "actions", "packvector-extract.nemo_action"),
+		filepath.Join(dataHome, "nemo", "actions", "packvector-extract-to.nemo_action"),
 		filepath.Join(dataHome, "nemo", "actions", "packvector-open.nemo_action"),
+		filepath.Join(dataHome, "nemo", "actions", "packvector-audit.nemo_action"),
 		filepath.Join(dataHome, "nemo", "actions", "packvector-pack.nemo_action"),
 	}
 	for _, p := range removals {
@@ -211,15 +231,16 @@ func UninstallLinuxContextMenus(dataHome, configHome, execPath string) (Integrat
 		_ = removeThunarUCA(filepath.Join(configHome, "Thunar", "uca.xml"))
 	}
 	rep := InspectLinuxContextMenus(dataHome, configHome, execPath)
-	rep.Notes = append(rep.Notes, "Removed PackVector context menu integrations cleanly.")
+	rep.Notes = append(rep.Notes, "Removed PackVector context menu integrations and hicolor icons cleanly.")
 	return rep, nil
 }
 
-func buildDolphinServiceMenu(quotedExec string) string {
+func buildDolphinArchiveServiceMenu(quotedExec string) string {
+	mimes := strings.Join(supportedMIMETypes, ";") + ";"
 	return fmt.Sprintf(`[Desktop Entry]
 Type=Service
-MimeType=all/all;
-Actions=PackVectorExtractHere;PackVectorExtractTo;PackVectorOpen;PackVectorPack;PackVectorAudit;
+MimeType=%s
+Actions=PackVectorExtractHere;PackVectorExtractTo;PackVectorOpen;PackVectorAudit;
 X-KDE-Submenu=PackVector
 Icon=packvector
 
@@ -238,20 +259,29 @@ Name=Open in PackVector
 Icon=packvector
 Exec=%s %%f
 
-[Desktop Action PackVectorPack]
-Name=Compress with PackVector...
-Icon=packvector
-Exec=%s --pack-dialog %%F
-
 [Desktop Action PackVectorAudit]
 Name=YAML Security Audit
 Icon=packvector
 Exec=%s --view=audit %%f
-`, quotedExec, quotedExec, quotedExec, quotedExec, quotedExec)
+`, mimes, quotedExec, quotedExec, quotedExec, quotedExec)
+}
+
+func buildDolphinCompressServiceMenu(quotedExec string) string {
+	return fmt.Sprintf(`[Desktop Entry]
+Type=Service
+MimeType=all/all;
+Actions=PackVectorPack;
+Icon=packvector
+
+[Desktop Action PackVectorPack]
+Name=Compress with PackVector...
+Icon=packvector
+Exec=%s --pack-dialog %%F
+`, quotedExec)
 }
 
 func buildNemoActions(quotedExec string) map[string]string {
-	archiveExts := "zip;tar;zst;tzst;gz;tgz;xz;txz;bz2;tbz2;lz4;br;7z;rar;deb;rpm;cpio;ar;001;"
+	archiveExts := strings.Join(supportedArchiveExtensions, ";") + ";"
 	return map[string]string{
 		"packvector-extract.nemo_action": fmt.Sprintf(`[Nemo Action]
 Name=PackVector: Extract Here
@@ -261,10 +291,26 @@ Icon-Name=packvector
 Selection=s
 Extensions=%s
 `, quotedExec, archiveExts),
+		"packvector-extract-to.nemo_action": fmt.Sprintf(`[Nemo Action]
+Name=PackVector: Extract To Folder...
+Comment=Choose destination folder and extract archive
+Exec=%s --extract-to %%F
+Icon-Name=packvector
+Selection=s
+Extensions=%s
+`, quotedExec, archiveExts),
 		"packvector-open.nemo_action": fmt.Sprintf(`[Nemo Action]
 Name=Open in PackVector
 Comment=Inspect archive in memory without extracting
 Exec=%s %%F
+Icon-Name=packvector
+Selection=s
+Extensions=%s
+`, quotedExec, archiveExts),
+		"packvector-audit.nemo_action": fmt.Sprintf(`[Nemo Action]
+Name=PackVector: Security Audit
+Comment=Run YAML malware and stream hash audit in PackVector
+Exec=%s --view=audit %%F
 Icon-Name=packvector
 Selection=s
 Extensions=%s
@@ -278,48 +324,6 @@ Selection=notnone
 Extensions=any;
 `, quotedExec),
 	}
-}
-
-const (
-	thunarMarkerStart = "<!-- packvector-uca-begin -->"
-	thunarMarkerEnd   = "<!-- packvector-uca-end -->"
-)
-
-func buildThunarBlock(quotedExec string) string {
-	return fmt.Sprintf(`%s
-<action>
-	<icon>packvector</icon>
-	<name>PackVector: Extract Here</name>
-	<unique-id>packvector-uca-extract</unique-id>
-	<command>%s --hud %%f</command>
-	<description>Extract archive safely via PackVector SmartRoot HUD</description>
-	<patterns>*.zip;*.tar;*.tar.zst;*.tar.gz;*.tgz;*.tar.xz;*.txz;*.tar.bz2;*.7z;*.rar;*.deb;*.rpm;*.001</patterns>
-	<other-files/>
-</action>
-<action>
-	<icon>packvector</icon>
-	<name>PackVector: Open Archive</name>
-	<unique-id>packvector-uca-open</unique-id>
-	<command>%s %%f</command>
-	<description>Browse and inspect archive in PackVector</description>
-	<patterns>*.zip;*.tar;*.tar.zst;*.tar.gz;*.tgz;*.tar.xz;*.txz;*.tar.bz2;*.7z;*.rar;*.deb;*.rpm;*.001</patterns>
-	<other-files/>
-</action>
-<action>
-	<icon>packvector</icon>
-	<name>PackVector: Compress...</name>
-	<unique-id>packvector-uca-pack</unique-id>
-	<command>%s --pack-dialog %%F</command>
-	<description>Compress selected files or folders with PackVector</description>
-	<patterns>*</patterns>
-	<directories/>
-	<audio-files/>
-	<image-files/>
-	<other-files/>
-	<text-files/>
-	<video-files/>
-</action>
-%s`, thunarMarkerStart, quotedExec, quotedExec, quotedExec, thunarMarkerEnd)
 }
 
 func stripThunarBlock(xmlBody string) string {

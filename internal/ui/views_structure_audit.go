@@ -484,7 +484,7 @@ func (wb *Workbench) renderDuplicatesSubTab() {
 	})
 }
 
-// TriggerExportSHA256SUMS writes computed stream SHA-256 hashes to a standard SHA256SUMS.txt manifest file.
+// TriggerExportSHA256SUMS writes computed stream SHA-256 hashes to a standard SHA256SUMS.txt manifest file off the UI thread.
 func (wb *Workbench) TriggerExportSHA256SUMS() {
 	rows := wb.HashRows.Peek()
 	if len(rows) == 0 {
@@ -497,24 +497,49 @@ func (wb *Workbench) TriggerExportSHA256SUMS() {
 			fmt.Fprintf(&sb, "%s  %s\n", strings.ToLower(r.SHA256), r.Path)
 		}
 	}
-	defaultOut := filepath.Join(wb.LastDir, "SHA256SUMS.txt")
+	payload := []byte(sb.String())
+	defaultOut := filepath.Join(wb.getLastDir(), "SHA256SUMS.txt")
 	if diskP := wb.activeRootDiskPath(); diskP != "" {
 		defaultOut = diskP + ".sha256sums.txt"
 	}
-	outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-		Parent:            wb.MainWin,
-		Title:             wb.tPeek("audit.stream.export_sums"),
-		DefaultPath:       defaultOut,
-		CreateDirectories: true,
-	})
-	if err != nil || strings.TrimSpace(outPath) == "" {
-		return
+	title := wb.tPeek("audit.stream.export_sums")
+
+	run := func() {
+		var (
+			outPath string
+			err     error
+		)
+		if wb.PickExportSHA256Path != nil {
+			outPath, err = wb.PickExportSHA256Path(defaultOut)
+		} else if wb.MainWin != nil {
+			outPath, err = mygo.Dialog.Save(mygo.SaveDialogOptions{
+				Parent:            wb.MainWin,
+				Title:             title,
+				DefaultPath:       defaultOut,
+				CreateDirectories: true,
+			})
+		} else {
+			return
+		}
+		if err != nil || strings.TrimSpace(outPath) == "" {
+			return
+		}
+		wb.setLastDir(filepath.Dir(outPath))
+		if wErr := os.WriteFile(outPath, payload, 0o644); wErr != nil {
+			wb.postUI(func() {
+				wb.ToastMgr.Push(wb.tPeek("audit.stream.export_sums"), wErr.Error(), feedback.ToneDanger)
+			})
+			return
+		}
+		wb.postUI(func() {
+			wb.ToastMgr.Push(wb.tPeek("audit.stream.export_sums"), filepath.Base(outPath), feedback.ToneSuccess)
+		})
 	}
-	if wErr := os.WriteFile(outPath, []byte(sb.String()), 0o644); wErr != nil {
-		wb.ToastMgr.Push(wb.tPeek("audit.stream.export_sums"), wErr.Error(), feedback.ToneDanger)
-		return
+	if wb.MainWin == nil {
+		run()
+	} else {
+		go run()
 	}
-	wb.ToastMgr.Push(wb.tPeek("audit.stream.export_sums"), filepath.Base(outPath), feedback.ToneSuccess)
 }
 
 // renderAuditView renders a 100% bounded, virtualized YAML Malware & Security Audit studio.

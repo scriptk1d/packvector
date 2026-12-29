@@ -9,8 +9,11 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"path"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nwaples/rardecode/v2"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -80,7 +83,9 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		size:     totalSize,
 		archName: opts.Name,
 		pwdProv:  opts.Password,
+		volumes:  opts.Volumes,
 		isSFX:    isSFX,
+		volCount: 1,
 	}
 	if err := ar.indexEntries(ctx, opts.OnEntryIndexed); err != nil {
 		return nil, err
@@ -93,26 +98,142 @@ type archiveReader struct {
 	size          int64
 	archName      string
 	pwdProv       vfs.PasswordProvider
+	volumes       vfs.VolumeOpener
+	pwdMu         sync.Mutex
 	activePwd     string
 	headerCrypted bool
 	hasSolid      bool
 	isSFX         bool
+	volCount      int
 	entries       []vfs.Entry
 }
 
-func (r *archiveReader) newDecoder(pwd string) (*rardecode.Reader, error) {
+// rarVolumeFS adapts primary r.src + vfs.VolumeOpener into an fs.FS for rardecode multi-volume
+// (.part1.rar/.part2.rar and .rar/.r00/.r01) stitching.
+type rarVolumeFS struct {
+	primaryName string
+	primarySrc  io.ReaderAt
+	primarySize int64
+	volumes     vfs.VolumeOpener
+	mu          sync.Mutex
+	seen        map[string]struct{}
+}
+
+func newRarVolumeFS(archName string, src io.ReaderAt, size int64, volumes vfs.VolumeOpener) *rarVolumeFS {
+	base := path.Base(strings.ReplaceAll(archName, "\\", "/"))
+	if base == "" || base == "." || base == "/" {
+		base = "archive.rar"
+	}
+	return &rarVolumeFS{
+		primaryName: base,
+		primarySrc:  src,
+		primarySize: size,
+		volumes:     volumes,
+		seen:        make(map[string]struct{}),
+	}
+}
+
+func (f *rarVolumeFS) volumeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return max(len(f.seen), 1)
+}
+
+func (f *rarVolumeFS) Open(name string) (fs.File, error) {
+	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
+	if strings.EqualFold(base, f.primaryName) {
+		f.mu.Lock()
+		f.seen[strings.ToLower(f.primaryName)] = struct{}{}
+		f.mu.Unlock()
+		return &rarVolumeFile{
+			name:          f.primaryName,
+			SectionReader: io.NewSectionReader(f.primarySrc, 0, f.primarySize),
+			size:          f.primarySize,
+		}, nil
+	}
+	if f.volumes == nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	vp, err := f.volumes.OpenVolume(base)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	f.mu.Lock()
+	f.seen[strings.ToLower(base)] = struct{}{}
+	f.mu.Unlock()
+	return &rarVolumeFile{
+		name:          base,
+		SectionReader: io.NewSectionReader(vp.Reader, 0, vp.Size),
+		closer:        vp.Closer,
+		size:          vp.Size,
+	}, nil
+}
+
+type rarVolumeFile struct {
+	name string
+	*io.SectionReader
+	closer io.Closer
+	size   int64
+}
+
+func (vf *rarVolumeFile) Stat() (fs.FileInfo, error) {
+	return rarVolFileInfo{name: vf.name, size: vf.size}, nil
+}
+
+func (vf *rarVolumeFile) Close() error {
+	if vf.closer != nil {
+		return vf.closer.Close()
+	}
+	return nil
+}
+
+type rarVolFileInfo struct {
+	name string
+	size int64
+}
+
+func (fi rarVolFileInfo) Name() string       { return fi.name }
+func (fi rarVolFileInfo) Size() int64        { return fi.size }
+func (fi rarVolFileInfo) Mode() fs.FileMode  { return 0o444 }
+func (fi rarVolFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi rarVolFileInfo) IsDir() bool        { return false }
+func (fi rarVolFileInfo) Sys() any           { return nil }
+
+func (r *archiveReader) newDecoder(pwd string) (*rardecode.Reader, io.Closer, *rarVolumeFS, error) {
 	var rOpts []rardecode.Option
 	if pwd != "" {
 		rOpts = append(rOpts, rardecode.Password(pwd))
 	}
-	return rardecode.NewReader(io.NewSectionReader(r.src, 0, r.size), rOpts...)
+	if r.volumes != nil && r.archName != "" {
+		vfsAdapter := newRarVolumeFS(r.archName, r.src, r.size, r.volumes)
+		rOpts = append(rOpts, rardecode.FileSystem(vfsAdapter))
+		rc, err := rardecode.OpenReader(vfsAdapter.primaryName, rOpts...)
+		if err != nil {
+			return nil, nil, vfsAdapter, err
+		}
+		return &rc.Reader, rc, vfsAdapter, nil
+	}
+	dec, err := rardecode.NewReader(io.NewSectionReader(r.src, 0, r.size), rOpts...)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return dec, io.NopCloser(nil), nil, nil
 }
 
 func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) error {
-	dec, err := r.newDecoder(r.activePwd)
+	dec, closer, volFS, err := r.newDecoder(r.getActivePwd())
 	if err != nil {
+		if isRarPasswordErr(err) {
+			r.headerCrypted = true
+			if r.pwdProv == nil {
+				return vfs.ErrPasswordRequired
+			}
+			return r.retryIndexWithPassword(ctx)
+		}
 		return err
 	}
+	defer closer.Close()
+
 	var list []vfs.Entry
 	for {
 		if err := ctx.Err(); err != nil {
@@ -143,6 +264,14 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			r.headerCrypted = true
 		}
 	}
+	if volFS != nil {
+		r.volCount = volFS.volumeCount()
+		if r.volCount > 1 {
+			for i := range list {
+				list[i].Flags |= vfs.EntryFlagMultiVolume
+			}
+		}
+	}
 	if onIndexed != nil && len(list) > 0 {
 		onIndexed(len(list))
 	}
@@ -151,7 +280,7 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 }
 
 func (r *archiveReader) retryIndexWithPassword(ctx context.Context) error {
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= 32; attempt++ {
 		pwdBytes, err := r.pwdProv(ctx, vfs.PasswordRequest{
 			ArchiveName: r.archName,
 			Scope:       vfs.PasswordForHeader,
@@ -163,7 +292,7 @@ func (r *archiveReader) retryIndexWithPassword(ctx context.Context) error {
 		cand := string(pwdBytes)
 		clear(pwdBytes)
 
-		dec, err := r.newDecoder(cand)
+		dec, closer, volFS, err := r.newDecoder(cand)
 		if err != nil {
 			continue
 		}
@@ -183,13 +312,34 @@ func (r *archiveReader) retryIndexWithPassword(ctx context.Context) error {
 				r.hasSolid = true
 			}
 		}
+		_ = closer.Close()
 		if !failed {
-			r.activePwd = cand
+			if volFS != nil {
+				r.volCount = volFS.volumeCount()
+				if r.volCount > 1 {
+					for i := range list {
+						list[i].Flags |= vfs.EntryFlagMultiVolume
+					}
+				}
+			}
+			r.setActivePwd(cand)
 			r.entries = list
 			return nil
 		}
 	}
 	return vfs.ErrInvalidPassword
+}
+
+func (r *archiveReader) getActivePwd() string {
+	r.pwdMu.Lock()
+	defer r.pwdMu.Unlock()
+	return r.activePwd
+}
+
+func (r *archiveReader) setActivePwd(p string) {
+	r.pwdMu.Lock()
+	r.activePwd = p
+	r.pwdMu.Unlock()
 }
 
 func rarHeaderToEntry(id vfs.EntryID, hdr *rardecode.FileHeader) vfs.Entry {
@@ -249,12 +399,18 @@ func isRarPasswordErr(err error) bool {
 }
 
 func (r *archiveReader) Caps() vfs.ReaderCaps {
+	topo := vfs.TopologySequential
+	if r.hasSolid {
+		topo = vfs.TopologySolidStream
+	}
+	vc := max(r.volCount, 1)
 	return vfs.ReaderCaps{
 		FormatID:        "rar",
-		Topology:        vfs.TopologySequential,
+		Topology:        topo,
 		HeaderEncrypted: r.headerCrypted,
+		IsMultiVolume:   vc > 1,
 		IsSFX:           r.isSFX,
-		VolumeCount:     1,
+		VolumeCount:     vc,
 		SupportsFastIdx: false,
 	}
 }
@@ -267,55 +423,113 @@ func (r *archiveReader) Open(name string) (fs.File, error) {
 	return vfs.OpenFSByPath(r, name)
 }
 
+type rarEntryReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (c *rarEntryReadCloser) Close() error {
+	if c.closer != nil {
+		return c.closer.Close()
+	}
+	return nil
+}
+
 func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadCloser, error) {
 	if int(id) >= len(r.entries) {
 		return nil, vfs.ErrEntryNotFound
 	}
-	if err := r.ensureEntryPassword(ctx, r.entries[id]); err != nil {
+	entry := r.entries[id]
+	if err := r.ensureEntryPassword(ctx, entry); err != nil {
 		return nil, err
 	}
-	dec, err := r.newDecoder(r.activePwd)
-	if err != nil {
-		return nil, err
+
+	maxAttempts := 1
+	if entry.Flags&vfs.EntryFlagEncrypted != 0 && r.pwdProv != nil {
+		maxAttempts = 32
 	}
-	var cur vfs.EntryID
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			pwdBytes, pErr := r.pwdProv(ctx, vfs.PasswordRequest{
+				ArchiveName: r.archName,
+				EntryPath:   entry.Path,
+				Scope:       vfs.PasswordForEntry,
+				Attempt:     attempt,
+			})
+			if pErr != nil {
+				return nil, pErr
+			}
+			r.setActivePwd(string(pwdBytes))
+			clear(pwdBytes)
 		}
-		_, err := dec.Next()
+
+		dec, closer, _, err := r.newDecoder(r.getActivePwd())
 		if err != nil {
+			if isRarPasswordErr(err) && attempt < maxAttempts {
+				r.setActivePwd("")
+				continue
+			}
 			if isRarPasswordErr(err) {
 				return nil, vfs.ErrInvalidPassword
 			}
 			return nil, err
 		}
-		if cur == id {
-			return io.NopCloser(dec), nil
+
+		var cur vfs.EntryID
+		var seekErr error
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = closer.Close()
+				return nil, err
+			}
+			_, seekErr = dec.Next()
+			if seekErr != nil {
+				break
+			}
+			if cur == id {
+				return &rarEntryReadCloser{Reader: dec, closer: closer}, nil
+			}
+			cur++
 		}
-		cur++
+		_ = closer.Close()
+		if isRarPasswordErr(seekErr) {
+			r.setActivePwd("")
+			if attempt < maxAttempts {
+				continue
+			}
+			return nil, vfs.ErrInvalidPassword
+		}
+		return nil, seekErr
 	}
+	return nil, vfs.ErrInvalidPassword
 }
 
 func (r *archiveReader) ensureEntryPassword(ctx context.Context, e vfs.Entry) error {
-	if e.Flags&vfs.EntryFlagEncrypted == 0 || r.activePwd != "" {
+	if e.Flags&vfs.EntryFlagEncrypted == 0 || r.getActivePwd() != "" {
 		return nil
 	}
 	if r.pwdProv == nil {
 		return vfs.ErrPasswordRequired
 	}
-	sec, err := r.pwdProv(ctx, vfs.PasswordRequest{
-		ArchiveName: r.archName,
-		EntryPath:   e.Path,
-		Scope:       vfs.PasswordForEntry,
-		Attempt:     1,
-	})
-	if err != nil {
-		return err
+	for attempt := 1; attempt <= 32; attempt++ {
+		sec, err := r.pwdProv(ctx, vfs.PasswordRequest{
+			ArchiveName: r.archName,
+			EntryPath:   e.Path,
+			Scope:       vfs.PasswordForEntry,
+			Attempt:     attempt,
+		})
+		if err != nil {
+			return err
+		}
+		if len(sec) == 0 {
+			continue
+		}
+		r.setActivePwd(string(sec))
+		clear(sec)
+		return nil
 	}
-	r.activePwd = string(sec)
-	clear(sec)
-	return nil
+	return vfs.ErrInvalidPassword
 }
 
 func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
@@ -335,10 +549,12 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		slices.Sort(sorted)
 	}
 
-	dec, err := r.newDecoder(r.activePwd)
+	dec, closer, _, err := r.newDecoder(r.getActivePwd())
 	if err != nil {
 		return err
 	}
+	defer closer.Close()
+
 	var (
 		curID vfs.EntryID
 		pos   int

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -131,9 +132,120 @@ func ScanEntriesWithEngine(entries []vfs.Entry, maxRatio float64, eng *RuleEngin
 		}
 	}
 
-	// Cross-entry static check for CVE-2025-4517 / CVE-2025-11001 chained symlink escapes and cycles.
+	// Cross-entry static checks for chained symlink escapes (CVE-2025-4517 / CVE-2025-11001)
+	// and overlapping-extent archive bombs (zbsm / CVE-2019-13232).
 	scanChainedSymlinks(entries, &merged)
+	scanOverlappingExtents(entries, &merged, maxRatio)
 	return merged
+}
+
+func scanOverlappingExtents(entries []vfs.Entry, rep *AuditReport, maxRatio float64) {
+	type extentSpan struct {
+		idx   int
+		start int64
+		end   int64
+	}
+	var spans []extentSpan
+	for i := range entries {
+		e := &entries[i]
+		if e.IsDir() || e.IsSymlink() || e.IsHardlink() || e.Flags&vfs.EntryFlagSolid != 0 {
+			continue
+		}
+		if e.PhysicalOffset <= 0 || e.CompressedSize <= 0 {
+			continue
+		}
+		end := e.PhysicalOffset + e.CompressedSize
+		if end <= e.PhysicalOffset {
+			continue
+		}
+		spans = append(spans, extentSpan{
+			idx:   i,
+			start: e.PhysicalOffset,
+			end:   end,
+		})
+	}
+	if len(spans) < 2 {
+		return
+	}
+	slices.SortFunc(spans, func(a, b extentSpan) int {
+		if a.start != b.start {
+			return cmp.Compare(a.start, b.start)
+		}
+		if a.end != b.end {
+			return cmp.Compare(a.end, b.end)
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+
+	var totalUnionBytes int64
+	i := 0
+	for i < len(spans) {
+		grpStart := spans[i].start
+		grpEnd := spans[i].end
+		j := i + 1
+		for j < len(spans) && spans[j].start < grpEnd {
+			if spans[j].end > grpEnd {
+				grpEnd = spans[j].end
+			}
+			j++
+		}
+		unionLen := grpEnd - grpStart
+		totalUnionBytes += unionLen
+
+		if j-i > 1 {
+			var grpUncomp int64
+			anyCompressedDiff := false
+			for k := i; k < j; k++ {
+				e := &entries[spans[k].idx]
+				if e.UncompressedSize > 0 {
+					grpUncomp += e.UncompressedSize
+				}
+				if e.CompressedSize != e.UncompressedSize {
+					anyCompressedDiff = true
+				}
+			}
+			if anyCompressedDiff || (unionLen > 0 && float64(grpUncomp)/float64(unionLen) > 2.0) {
+				rep.BombSuspectCount++
+				rep.Level = RiskBlocked
+				rep.Issues = append(rep.Issues, ThreatIssue{
+					EntryID:  entries[spans[i].idx].ID,
+					Path:     entries[spans[i].idx].Path,
+					RuleID:   "PV-CORE-OVERLAP-BOMB",
+					Category: "archive-safety",
+					Kind:     "Overlapping Extent Archive Bomb",
+					Severity: RiskBlocked,
+					Detail: fmt.Sprintf(
+						"%d entries share overlapping physical extent [0x%x..0x%x) expanding to %d bytes",
+						j-i, grpStart, grpEnd, grpUncomp,
+					),
+				})
+				for k := i; k < j; k++ {
+					entries[spans[k].idx].Flags |= vfs.EntryFlagThreatFlagged
+				}
+			}
+		}
+		i = j
+	}
+
+	if totalUnionBytes > 0 && rep.TotalUncompressed > bombGraceBytes {
+		aggRatio := float64(rep.TotalUncompressed) / float64(totalUnionBytes)
+		if aggRatio > rep.MaxRatio {
+			rep.MaxRatio = aggRatio
+		}
+		if aggRatio > maxRatio {
+			rep.BombSuspectCount++
+			rep.Level = RiskBlocked
+			rep.Issues = append(rep.Issues, ThreatIssue{
+				EntryID:  entries[spans[0].idx].ID,
+				Path:     entries[spans[0].idx].Path,
+				RuleID:   "PV-CORE-BOMB",
+				Category: "archive-safety",
+				Kind:     "Aggregate Expansion Bomb",
+				Severity: RiskBlocked,
+				Detail:   fmt.Sprintf("aggregate ratio %.1fx over physical extents exceeds %.0fx threshold", aggRatio, maxRatio),
+			})
+		}
+	}
 }
 
 func scanChainedSymlinks(entries []vfs.Entry, rep *AuditReport) {
@@ -209,13 +321,37 @@ func scanEntryChunk(entries []vfs.Entry, maxRatio float64, rules []CompiledRule)
 			rawStr = e.Path
 		}
 		cleanPath, err := SanitizeRelPath(rawStr)
+		badPath := rawStr
+		if err != nil {
+			normRaw := strings.ReplaceAll(rawStr, "\\", "/")
+			rawDangerous := strings.IndexByte(rawStr, 0) >= 0 ||
+				strings.HasPrefix(normRaw, "/") ||
+				strings.ContainsRune(normRaw, ':') ||
+				strings.Contains(normRaw, "..")
+			if !rawDangerous && e.Path != "" {
+				if cleanDecoded, dErr := SanitizeRelPath(e.Path); dErr == nil {
+					cleanPath = cleanDecoded
+					err = nil
+				} else {
+					badPath = e.Path
+					err = dErr
+				}
+			}
+		} else if e.Path != "" && e.Path != rawStr {
+			if cleanDecoded, dErr := SanitizeRelPath(e.Path); dErr != nil {
+				badPath = e.Path
+				err = dErr
+			} else {
+				cleanPath = cleanDecoded
+			}
+		}
 		if err != nil {
 			e.Flags |= vfs.EntryFlagThreatFlagged
 			rep.TraversalCount++
 			rep.Level = RiskBlocked
 			rep.Issues = append(rep.Issues, ThreatIssue{
 				EntryID:  e.ID,
-				Path:     rawStr,
+				Path:     badPath,
 				RuleID:   "PV-CORE-ZIPSLIP",
 				Category: "archive-safety",
 				Kind:     "ZipSlip / Path Traversal",
@@ -362,10 +498,12 @@ func AuditStreamWithRules(
 	}
 
 	sink := &parallelAuditSink{
-		rules:        rules,
-		maxSampleCap: maxRuleBytes,
-		totalTargets: len(targets),
-		onProgress:   onProgress,
+		rules:         rules,
+		maxSampleCap:  maxRuleBytes,
+		maxTotalBytes: 64 << 30,
+		maxBombRatio:  200.0,
+		totalTargets:  len(targets),
+		onProgress:    onProgress,
 	}
 
 	workers := max(runtime.GOMAXPROCS(0), 1)
@@ -522,11 +660,14 @@ func auditSolidParallel(
 }
 
 type parallelAuditSink struct {
-	rules        []CompiledRule
-	maxSampleCap int64
-	totalTargets int
-	doneCount    atomic.Int64
-	onProgress   func(done, total int)
+	rules         []CompiledRule
+	maxSampleCap  int64
+	maxTotalBytes int64
+	maxBombRatio  float64
+	totalTargets  int
+	doneCount     atomic.Int64
+	totalReadAll  atomic.Int64
+	onProgress    func(done, total int)
 
 	mu     sync.Mutex
 	rows   []HashAuditRow
@@ -534,6 +675,8 @@ type parallelAuditSink struct {
 }
 
 func (s *parallelAuditSink) ThreadSafe() bool { return true }
+
+const auditOverlapWindow = 2048
 
 func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
 	if r == nil || !entry.Mode.IsRegular() {
@@ -545,6 +688,7 @@ func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 
 	crcH := crc32.NewIEEE()
 	shaH := sha256.New()
+	var hist [256]uint64
 
 	useLarge := entry.UncompressedSize >= 256<<10 || entry.UncompressedSize < 0
 	var buf []byte
@@ -556,27 +700,85 @@ func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 		defer vfs.PutSmallBuf(buf)
 	}
 
-	var sample []byte
-	sampleCap := s.maxSampleCap
-	if sampleCap <= 0 {
-		sampleCap = 64 << 10 // Capture 64 KiB for entropy metric even if no payload rules active
+	const headCap = 64 << 10
+	headLen := int(headCap)
+	if entry.UncompressedSize > 0 && entry.UncompressedSize < headCap {
+		headLen = int(entry.UncompressedSize)
 	}
-	if entry.UncompressedSize > 0 && entry.UncompressedSize < sampleCap {
-		sample = make([]byte, 0, entry.UncompressedSize)
+	headSample := make([]byte, 0, headLen)
+
+	streamScanner := newStreamPayloadScanner(s.rules, entry)
+	var (
+		tailBuf     []byte
+		scanScratch []byte
+		wideScratch []byte
+		chunkIdx    int
+	)
+	if streamScanner != nil {
+		tailBuf = make([]byte, 0, auditOverlapWindow)
+		scanScratch = make([]byte, 0, len(buf)+auditOverlapWindow)
 	}
 
-	var totalRead int64
+	compFloor := entry.CompressedSize
+	if compFloor <= 0 && entry.UncompressedSize > 0 {
+		compFloor = max(entry.UncompressedSize, 1)
+	}
+
+	var (
+		totalRead   int64
+		peakEnt     float64
+		bombAborted bool
+		bombDetail  string
+	)
 	for {
 		n, rErr := r.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			_, _ = crcH.Write(chunk)
 			_, _ = shaH.Write(chunk)
+			simd.ByteHistogram256(chunk, &hist)
 			totalRead += int64(n)
-			if int64(len(sample)) < sampleCap {
-				rem := int(min(sampleCap-int64(len(sample)), int64(n)))
-				sample = append(sample, chunk[:rem]...)
+			globalTotal := s.totalReadAll.Add(int64(n))
+
+			if int64(len(headSample)) < headCap {
+				rem := int(min(headCap-int64(len(headSample)), int64(n)))
+				headSample = append(headSample, chunk[:rem]...)
 			}
+
+			if s.maxTotalBytes > 0 && globalTotal > s.maxTotalBytes {
+				bombAborted = true
+				bombDetail = fmt.Sprintf("audit stream exceeded total %d byte quota", s.maxTotalBytes)
+				break
+			}
+			if totalRead > bombGraceBytes && compFloor > 0 && s.maxBombRatio > 0 {
+				if ratio := float64(totalRead) / float64(compFloor); ratio > s.maxBombRatio {
+					bombAborted = true
+					bombDetail = fmt.Sprintf("audit stream expansion %.1fx exceeds %.0fx threshold", ratio, s.maxBombRatio)
+					break
+				}
+			}
+
+			if len(chunk) >= 4096 {
+				if winEnt := simd.PeakWindowEntropy(chunk, 4096); winEnt > peakEnt {
+					peakEnt = winEnt
+				}
+			}
+
+			if streamScanner != nil {
+				var scanView []byte
+				if len(tailBuf) > 0 {
+					scanScratch = append(scanScratch[:0], tailBuf...)
+					scanScratch = append(scanScratch, chunk...)
+					scanView = scanScratch
+				} else {
+					scanView = chunk
+				}
+				wideScratch = extractUTF16LEASCII(scanView, wideScratch)
+				streamScanner.Feed(scanView, wideScratch, chunkIdx == 0)
+				tailKeep := min(len(scanView), auditOverlapWindow)
+				tailBuf = append(tailBuf[:0], scanView[len(scanView)-tailKeep:]...)
+			}
+			chunkIdx++
 		}
 		if rErr == io.EOF {
 			break
@@ -589,18 +791,38 @@ func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 	actualCRC := crcH.Sum32()
 	status := "OK"
 	hdrCRC := "-"
-	if entry.Flags&vfs.EntryFlagHasCRC32 != 0 && entry.CRC32 != 0 {
+	if entry.Flags&vfs.EntryFlagHasCRC32 != 0 {
 		hdrCRC = fmt.Sprintf("%08X", entry.CRC32)
 		if actualCRC != entry.CRC32 {
 			status = "CRC_MISMATCH"
 		}
 	}
 
-	ent := ShannonEntropy(sample)
-	hits := matchPayloadRulesSlice(s.rules, entry, sample, ent)
-	if spoof, ok := DetectExtensionSpoofing(entry, sample); ok {
+	fullEnt := shannonEntropyFromHist(&hist, totalRead)
+	if peakEnt == 0 {
+		peakEnt = fullEnt
+	}
+	effectiveEnt := max(fullEnt, peakEnt)
+
+	var hits []ThreatIssue
+	if bombAborted {
+		status = "BOMB_BLOCKED"
+		hits = append(hits, ThreatIssue{
+			EntryID:  entry.ID,
+			Path:     entry.Path,
+			RuleID:   "PV-CORE-AUDIT-BOMB",
+			Category: "archive-safety",
+			Kind:     "Stream Expansion Bomb",
+			Severity: RiskBlocked,
+			Detail:   bombDetail,
+		})
+	} else if streamScanner != nil {
+		hits = append(hits, streamScanner.Finalize(entry, effectiveEnt)...)
+	}
+	if spoof, ok := DetectExtensionSpoofing(entry, headSample); ok {
 		hits = append(hits, spoof)
 	}
+
 	matchedLabel := "-"
 	if len(hits) > 0 {
 		matchedLabel = hits[0].RuleID
@@ -619,7 +841,7 @@ func (s *parallelAuditSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 		HeaderCRC:   hdrCRC,
 		ActualCRC:   fmt.Sprintf("%08X", actualCRC),
 		SHA256:      hex.EncodeToString(shaH.Sum(nil)),
-		Entropy:     ent,
+		Entropy:     fullEnt,
 		MatchedRule: matchedLabel,
 		Status:      status,
 	}

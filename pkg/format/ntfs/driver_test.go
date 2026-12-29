@@ -67,6 +67,7 @@ func buildNonResidentDataAttr(realSize uint64, runList []byte) []byte {
 	buf[8] = 1 // non-resident
 	binary.LittleEndian.PutUint16(buf[32:34], 64)
 	binary.LittleEndian.PutUint64(buf[48:56], realSize)
+	binary.LittleEndian.PutUint64(buf[56:64], realSize)
 	copy(buf[64:], runList)
 	return buf
 }

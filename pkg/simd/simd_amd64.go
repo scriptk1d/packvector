@@ -26,19 +26,25 @@ func init() {
 	hasAVX = archsimd.X86.AVX()
 
 	var feats []string
-	primary := "SSE/128 (archsimd)"
-	bits := 128
+	primary := "Scalar"
+	vecBits := 64
+
+	switch {
+	case hasAVX512:
+		primary = "AVX-512 (archsimd)"
+		vecBits = 512
+	case hasAVX2:
+		primary = "AVX2 (archsimd)"
+		vecBits = 256
+	case hasAVX:
+		primary = "AVX (archsimd)"
+		vecBits = 128
+	}
 
 	if hasAVX512 {
-		primary = "AVX-512 (archsimd)"
-		bits = 512
 		feats = append(feats, "AVX-512")
 	}
 	if hasAVX2 {
-		if !hasAVX512 {
-			primary = "AVX2 (archsimd)"
-			bits = 256
-		}
 		feats = append(feats, "AVX2")
 	}
 	if hasAVX {
@@ -63,9 +69,16 @@ func init() {
 	activeCaps = CapabilityInfo{
 		Arch:        runtime.GOARCH,
 		PrimarySIMD: primary,
-		VectorBits:  bits,
+		VectorBits:  vecBits,
 		Features:    feats,
 	}
+}
+
+// splat16 constructs a 128-bit vector filled with c using pure AVX1 VMOVDQU (LoadUint8x16Array),
+// avoiding BroadcastUint8x16 which emits AVX2 VPBROADCASTB.
+func splat16(c byte) archsimd.Uint8x16 {
+	arr := [16]byte{c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c}
+	return archsimd.LoadUint8x16Array(&arr)
 }
 
 func mulAddGF256Arch(dst, src []byte, low, high *[16]byte) {
@@ -138,7 +151,7 @@ func mulAddGF256AVX2OrTail(dst, src []byte, low, high *[16]byte) {
 	if hasAVX && n >= 16 {
 		vLow := archsimd.LoadUint8x16Array(low)
 		vHigh := archsimd.LoadUint8x16Array(high)
-		mask0F := archsimd.BroadcastUint8x16(0x0f)
+		mask0F := splat16(0x0f)
 		i := 0
 		for ; i+16 <= n; i += 16 {
 			s0 := archsimd.LoadUint8x16(src[i:])
@@ -207,7 +220,7 @@ func mulGF256AVX2OrTail(dst, src []byte, low, high *[16]byte) {
 	if hasAVX && n >= 16 {
 		vLow := archsimd.LoadUint8x16Array(low)
 		vHigh := archsimd.LoadUint8x16Array(high)
-		mask0F := archsimd.BroadcastUint8x16(0x0f)
+		mask0F := splat16(0x0f)
 		i := 0
 		for ; i+16 <= n; i += 16 {
 			s0 := archsimd.LoadUint8x16(src[i:])
@@ -240,8 +253,10 @@ func xorBytesArch(dst, a, b []byte) {
 			archsimd.LoadUint8x32(a[i:]).Xor(archsimd.LoadUint8x32(b[i:])).Store(dst[i:])
 		}
 	}
-	for ; i+16 <= n; i += 16 {
-		archsimd.LoadUint8x16(a[i:]).Xor(archsimd.LoadUint8x16(b[i:])).Store(dst[i:])
+	if hasAVX {
+		for ; i+16 <= n; i += 16 {
+			archsimd.LoadUint8x16(a[i:]).Xor(archsimd.LoadUint8x16(b[i:])).Store(dst[i:])
+		}
 	}
 	if i < n {
 		xorBytesScalar(dst[i:], a[i:], b[i:])
@@ -312,7 +327,7 @@ func hasZeroByteArch(data []byte) bool {
 		}
 	}
 	if hasAVX && n-i >= 16 {
-		zero := archsimd.BroadcastUint8x16(0)
+		zero := splat16(0)
 		for ; i+16 <= n; i += 16 {
 			if archsimd.LoadUint8x16(data[i:]).Equal(zero).ToBits() != 0 {
 				return true
@@ -377,7 +392,7 @@ func indexByteArch(data []byte, c byte) int {
 		}
 	}
 	if hasAVX && n-i >= 16 {
-		needle := archsimd.BroadcastUint8x16(c)
+		needle := splat16(c)
 		for ; i+16 <= n; i += 16 {
 			if mask := archsimd.LoadUint8x16(data[i:]).Equal(needle).ToBits(); mask != 0 {
 				return i + bits.TrailingZeros16(mask)
@@ -390,59 +405,190 @@ func indexByteArch(data []byte, c byte) int {
 	return -1
 }
 
-func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
-	m := len(lowerNeedle)
-	limit := len(haystack) - m + 1
-	firstLo := lowerNeedle[0]
-	isLetter := firstLo >= 'a' && firstLo <= 'z'
-	firstHi := firstLo
-	if isLetter {
-		firstHi = firstLo - 0x20
+func indexNewlinesArch(data []byte, dst []int, baseOffset int) []int {
+	n := len(data)
+	i := 0
+	if hasAVX512 && n >= 64 {
+		nl := archsimd.BroadcastUint8x64('\n')
+		for ; i+64 <= n; i += 64 {
+			mask := archsimd.LoadUint8x64(data[i:]).Equal(nl).ToBits()
+			for mask != 0 {
+				dst = append(dst, baseOffset+i+bits.TrailingZeros64(mask))
+				mask &= mask - 1
+			}
+		}
 	}
+	if hasAVX2 && n-i >= 32 {
+		nl := archsimd.BroadcastUint8x32('\n')
+		for ; i+32 <= n; i += 32 {
+			mask := archsimd.LoadUint8x32(data[i:]).Equal(nl).ToBits()
+			for mask != 0 {
+				dst = append(dst, baseOffset+i+bits.TrailingZeros32(mask))
+				mask &= mask - 1
+			}
+		}
+	}
+	if hasAVX && n-i >= 16 {
+		nl := splat16('\n')
+		for ; i+16 <= n; i += 16 {
+			mask := archsimd.LoadUint8x16(data[i:]).Equal(nl).ToBits()
+			for mask != 0 {
+				dst = append(dst, baseOffset+i+bits.TrailingZeros16(mask))
+				mask &= mask - 1
+			}
+		}
+	}
+	if i < n {
+		dst = indexNewlinesScalar(data[i:], dst, baseOffset+i)
+	}
+	return dst
+}
+
+func containsFoldASCIIArch(haystack, needle []byte) bool {
+	m := len(needle)
+	firstLo, firstHi, firstIsLetter := asciiCasePair(needle[0])
+	if m == 1 {
+		if !firstIsLetter {
+			return indexByteArch(haystack, firstLo) >= 0
+		}
+		n := len(haystack)
+		i := 0
+		if hasAVX512 && n >= 64 {
+			vLo := archsimd.BroadcastUint8x64(firstLo)
+			vHi := archsimd.BroadcastUint8x64(firstHi)
+			for ; i+64 <= n; i += 64 {
+				v := archsimd.LoadUint8x64(haystack[i:])
+				if v.Equal(vLo).Or(v.Equal(vHi)).ToBits() != 0 {
+					return true
+				}
+			}
+		}
+		if hasAVX2 && n-i >= 32 {
+			vLo := archsimd.BroadcastUint8x32(firstLo)
+			vHi := archsimd.BroadcastUint8x32(firstHi)
+			for ; i+32 <= n; i += 32 {
+				v := archsimd.LoadUint8x32(haystack[i:])
+				if v.Equal(vLo).Or(v.Equal(vHi)).ToBits() != 0 {
+					return true
+				}
+			}
+		}
+		if hasAVX && n-i >= 16 {
+			vLo := splat16(firstLo)
+			vHi := splat16(firstHi)
+			for ; i+16 <= n; i += 16 {
+				v := archsimd.LoadUint8x16(haystack[i:])
+				if v.Equal(vLo).Or(v.Equal(vHi)).ToBits() != 0 {
+					return true
+				}
+			}
+		}
+		if i < n {
+			return containsFoldASCIIScalar(haystack[i:], needle)
+		}
+		return false
+	}
+
+	limit := len(haystack) - m + 1
+	lastLo, lastHi, lastIsLetter := asciiCasePair(needle[m-1])
+	midNeedle := needle[1 : m-1]
 
 	i := 0
 	if hasAVX512 && limit >= 64 {
-		vLo := archsimd.BroadcastUint8x64(firstLo)
-		vHi := archsimd.BroadcastUint8x64(firstHi)
+		vFirstLo := archsimd.BroadcastUint8x64(firstLo)
+		vFirstHi := archsimd.BroadcastUint8x64(firstHi)
+		vLastLo := archsimd.BroadcastUint8x64(lastLo)
+		vLastHi := archsimd.BroadcastUint8x64(lastHi)
 		for ; i+64 <= limit; i += 64 {
-			v := archsimd.LoadUint8x64(haystack[i:])
-			eq := v.Equal(vLo)
-			if isLetter {
-				eq = eq.Or(v.Equal(vHi))
+			vf := archsimd.LoadUint8x64(haystack[i:])
+			eqF := vf.Equal(vFirstLo)
+			if firstIsLetter {
+				eqF = eqF.Or(vf.Equal(vFirstHi))
 			}
-			mask := eq.ToBits()
-			for mask != 0 {
-				tz := bits.TrailingZeros64(mask)
-				pos := i + tz
-				if m == 1 || equalFoldASCIIScalar(haystack[pos+1:pos+m], lowerNeedle[1:]) {
+			vl := archsimd.LoadUint8x64(haystack[i+m-1:])
+			eqL := vl.Equal(vLastLo)
+			if lastIsLetter {
+				eqL = eqL.Or(vl.Equal(vLastHi))
+			}
+			mask := eqF.And(eqL).ToBits()
+			if mask != 0 {
+				if m == 2 {
 					return true
 				}
-				mask &= mask - 1
+				for mask != 0 {
+					pos := i + bits.TrailingZeros64(mask)
+					if equalFoldASCIIScalar(haystack[pos+1:pos+m-1], midNeedle) {
+						return true
+					}
+					mask &= mask - 1
+				}
 			}
 		}
 	}
 	if hasAVX2 && limit-i >= 32 {
-		vLo := archsimd.BroadcastUint8x32(firstLo)
-		vHi := archsimd.BroadcastUint8x32(firstHi)
+		vFirstLo := archsimd.BroadcastUint8x32(firstLo)
+		vFirstHi := archsimd.BroadcastUint8x32(firstHi)
+		vLastLo := archsimd.BroadcastUint8x32(lastLo)
+		vLastHi := archsimd.BroadcastUint8x32(lastHi)
 		for ; i+32 <= limit; i += 32 {
-			v := archsimd.LoadUint8x32(haystack[i:])
-			eq := v.Equal(vLo)
-			if isLetter {
-				eq = eq.Or(v.Equal(vHi))
+			vf := archsimd.LoadUint8x32(haystack[i:])
+			eqF := vf.Equal(vFirstLo)
+			if firstIsLetter {
+				eqF = eqF.Or(vf.Equal(vFirstHi))
 			}
-			mask := eq.ToBits()
-			for mask != 0 {
-				tz := bits.TrailingZeros32(mask)
-				pos := i + tz
-				if m == 1 || equalFoldASCIIScalar(haystack[pos+1:pos+m], lowerNeedle[1:]) {
+			vl := archsimd.LoadUint8x32(haystack[i+m-1:])
+			eqL := vl.Equal(vLastLo)
+			if lastIsLetter {
+				eqL = eqL.Or(vl.Equal(vLastHi))
+			}
+			mask := eqF.And(eqL).ToBits()
+			if mask != 0 {
+				if m == 2 {
 					return true
 				}
-				mask &= mask - 1
+				for mask != 0 {
+					pos := i + bits.TrailingZeros32(mask)
+					if equalFoldASCIIScalar(haystack[pos+1:pos+m-1], midNeedle) {
+						return true
+					}
+					mask &= mask - 1
+				}
+			}
+		}
+	}
+	if hasAVX && limit-i >= 16 {
+		vFirstLo := splat16(firstLo)
+		vFirstHi := splat16(firstHi)
+		vLastLo := splat16(lastLo)
+		vLastHi := splat16(lastHi)
+		for ; i+16 <= limit; i += 16 {
+			vf := archsimd.LoadUint8x16(haystack[i:])
+			eqF := vf.Equal(vFirstLo)
+			if firstIsLetter {
+				eqF = eqF.Or(vf.Equal(vFirstHi))
+			}
+			vl := archsimd.LoadUint8x16(haystack[i+m-1:])
+			eqL := vl.Equal(vLastLo)
+			if lastIsLetter {
+				eqL = eqL.Or(vl.Equal(vLastHi))
+			}
+			mask := eqF.And(eqL).ToBits()
+			if mask != 0 {
+				if m == 2 {
+					return true
+				}
+				for mask != 0 {
+					pos := i + bits.TrailingZeros16(mask)
+					if equalFoldASCIIScalar(haystack[pos+1:pos+m-1], midNeedle) {
+						return true
+					}
+					mask &= mask - 1
+				}
 			}
 		}
 	}
 	if i < limit {
-		return containsFoldASCIIScalar(haystack[i:], lowerNeedle)
+		return containsFoldASCIIScalar(haystack[i:], needle)
 	}
 	return false
 }
@@ -469,7 +615,7 @@ func countByteArch(data []byte, c byte) int {
 		}
 	}
 	if hasAVX && n-i >= 16 {
-		needle := archsimd.BroadcastUint8x16(c)
+		needle := splat16(c)
 		for ; i+16 <= n; i += 16 {
 			total += bits.OnesCount16(archsimd.LoadUint8x16(data[i:]).Equal(needle).ToBits())
 		}
@@ -537,7 +683,7 @@ func isValidASCIIArch(data []byte) bool {
 		}
 	}
 	if hasAVX && n-i >= 16 {
-		msb := archsimd.BroadcastUint8x16(0x80)
+		msb := splat16(0x80)
 		for ; i+16 <= n; i += 16 {
 			if !archsimd.LoadUint8x16(data[i:]).And(msb).IsZero() {
 				return false
@@ -576,10 +722,10 @@ func hasControlOrNonASCIIArch(data []byte) bool {
 		}
 	}
 	if hasAVX && n-i >= 16 {
-		v20 := archsimd.BroadcastUint8x16(0x20)
-		v5E := archsimd.BroadcastUint8x16(0x5e)
+		v20 := splat16(0x20)
+		v5E := splat16(0x5e)
 		for ; i+16 <= n; i += 16 {
-			if archsimd.LoadUint8x16(data[i:]).Sub(v20).Greater(v5E).ToBits() != 0 {
+			if !archsimd.LoadUint8x16(data[i:]).Sub(v20).SubSaturated(v5E).IsZero() {
 				return true
 			}
 		}

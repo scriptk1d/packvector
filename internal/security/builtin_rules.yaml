@@ -6,18 +6,18 @@ rules:
     name: Double-Extension Executable Masquerade
     category: masquerade
     severity: high
-    description: Detects executable or script payloads disguised with benign document or media extensions (e.g. invoice.pdf.exe).
+    description: Detects executable or script payloads disguised with benign document or media extensions, including whitespace-padded spoofing (e.g. invoice.pdf   .exe).
     tags: [attack.t1036.007, masquerading, dropper]
-    path_regex: '(?i)\.(pdf|doc|docx|xls|xlsx|ppt|pptx|RTF|txt|jpg|jpeg|png|gif|mp4|zip)\.(exe|scr|pif|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|cpl|msi)$'
+    path_regex: '(?i)\.(pdf|doc|docx|xls|xlsx|ppt|pptx|rtf|txt|jpg|jpeg|png|gif|mp4|zip)\s*\.(exe|scr|pif|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|cpl|msi|lnk|com)$'
 
   - id: PV-MAL-002
     name: Binary Executable Disguised as Document or Image
     category: masquerade
     severity: high
-    description: Detects Windows PE (MZ) or Linux ELF binary headers hidden inside non-executable document, text, or image files.
+    description: Detects Windows PE (MZ+DOS stub header) or Linux ELF binary headers hidden inside non-executable document, text, or image files.
     tags: [attack.t1036, header-mismatch, pe, elf]
     target_extensions: [".txt", ".md", ".csv", ".json", ".xml", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".doc", ".docx"]
-    hex_magic: ["4D5A", "7F454C46"]
+    hex_magic: ["4D5A9000", "7F454C46"]
 
   - id: PV-MAL-003
     name: High-Risk Windows Script or Shortcut Dropper
@@ -114,3 +114,52 @@ rules:
       - "mshta.exe"
       - "certutil -urlcache -split -f"
     case_insensitive: true
+
+  - id: PV-MAL-009
+    name: Malicious Windows Shortcut (.lnk) Command Dropper
+    category: script-dropper
+    severity: high
+    description: Detects Windows Shell Link (.lnk) files invoking PowerShell, cmd, mshta, or LOLBins in ASCII or UTF-16LE command-line arguments.
+    tags: [attack.t1204.002, lnk, dropper, phishing]
+    target_extensions: [".lnk"]
+    words:
+      - "powershell"
+      - "pwsh"
+      - "cmd.exe"
+      - "mshta"
+      - "wscript"
+      - "cscript"
+      - "rundll32"
+      - "regsvr32"
+      - "certutil"
+      - "bitsadmin"
+      - "msiexec"
+      - "-EncodedCommand"
+      - "DownloadString("
+    case_insensitive: true
+
+  - id: PV-MAL-010
+    name: UNC / SMB NTLM Hash-Leak Lure (.url / .scf / .library-ms)
+    category: credential-theft
+    severity: high
+    description: Detects Windows Internet Shortcut, Explorer Command, or Library descriptor files referencing remote UNC/SMB shares or search-ms/ms-msdt handlers to leak NTLMv2 hashes.
+    tags: [attack.t1187, ntlm-leak, phishing, unc]
+    target_extensions: [".url", ".scf", ".library-ms", ".searchconnector-ms", ".website", ".settingcontent-ms"]
+    regex:
+      - '(?i)(\\\\[0-9a-z._\-]+\\|file://[0-9a-z._\-]+/|iconfile\s*=\s*\\\\|search-ms:|ms-msdt:)'
+
+  - id: PV-MAL-011
+    name: OneNote Phishing Lure Document (.one)
+    category: phishing-lure
+    severity: medium
+    description: Flags Microsoft OneNote section files (.one/.onetoc2) frequently abused in archive-based phishing campaigns to embed hidden executables or scripts.
+    tags: [attack.t1204.002, onenote, phishing]
+    extensions: [".one", ".onetoc2"]
+
+  - id: PV-MAL-012
+    name: Macro-Enabled Office Document Lure
+    category: phishing-lure
+    severity: medium
+    description: Flags macro-enabled Microsoft Office documents and Excel web/SYLK query lures (.docm/.xlsm/.pptm/.slk/.iqy) inside archives.
+    tags: [attack.t1566.001, macro, office, phishing]
+    extensions: [".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm", ".xlam", ".ppam", ".slk", ".iqy"]

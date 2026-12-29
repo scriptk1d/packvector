@@ -179,6 +179,10 @@ func (wb *Workbench) renderGlobalSearchModal() {
 								Placeholder: wb.tPeek("search.placeholder"),
 								OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 								OnSubmit: func() {
+									if wb.SearchContentMode.Peek() {
+										wb.RunContentSearchActive()
+										return
+									}
 									locateSelected(true)
 								},
 							})
@@ -192,21 +196,38 @@ func (wb *Workbench) renderGlobalSearchModal() {
 							).Children(func() {
 								ui.Dynamic(func() {
 									_ = wb.Language.Get()
+									contentMode := wb.SearchContentMode.Get()
 									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-										renderSquareSegmented([]input.SegmentOption{
-											{Key: string(engine.SearchScopeAll), Label: wb.tPeek("search.scope.all")},
-											{Key: string(engine.SearchScopeFiles), Label: wb.tPeek("search.scope.files")},
-											{Key: string(engine.SearchScopeDirs), Label: wb.tPeek("search.scope.dirs")},
-										}, wb.SearchScope, nil)
+										renderSquareFilterChip("Grep Contents", wb.SearchContentMode)
+										if contentMode {
+											renderSquareFilterChip("Aa Case", wb.SearchContentCase)
+											renderSquareFilterChip(wb.tPeek("search.chip.regex"), wb.SearchContentRegex)
+											renderSquareToolbarButton("Grep", "Search archive file contents", icons.Search, true, func() {
+												wb.RunContentSearchActive()
+											})
+										} else {
+											renderSquareSegmented([]input.SegmentOption{
+												{Key: string(engine.SearchScopeAll), Label: wb.tPeek("search.scope.all")},
+												{Key: string(engine.SearchScopeFiles), Label: wb.tPeek("search.scope.files")},
+												{Key: string(engine.SearchScopeDirs), Label: wb.tPeek("search.scope.dirs")},
+											}, wb.SearchScope, nil)
 
-										renderSquareFilterChip(wb.tPeek("search.chip.regex"), wb.SearchRegex)
-										renderSquareFilterChip(wb.tPeek("search.chip.encrypted"), wb.SearchEncrypted)
-										renderSquareFilterChip(wb.tPeek("search.chip.nested"), wb.SearchNested)
+											renderSquareFilterChip(wb.tPeek("search.chip.regex"), wb.SearchRegex)
+											renderSquareFilterChip(wb.tPeek("search.chip.encrypted"), wb.SearchEncrypted)
+											renderSquareFilterChip(wb.tPeek("search.chip.nested"), wb.SearchNested)
+										}
 									})
 								})
 
 								ui.Text(func() string {
 									_ = wb.Language.Get()
+									if wb.SearchContentMode.Get() {
+										cres := wb.SearchContentResults.Get()
+										if cres.QueryError != "" {
+											return cres.QueryError
+										}
+										return fmt.Sprintf("%d line hits · %d files scanned (%.1f ms)", len(cres.Matches), cres.FilesScanned, float64(cres.Elapsed.Microseconds())/1000.0)
+									}
 									res := searchResMemo.Get()
 									if res.QueryError != "" {
 										return res.QueryError
@@ -225,6 +246,12 @@ func (wb *Workbench) renderGlobalSearchModal() {
 									s.Font("monospace"),
 									s.FontSize(10.5),
 									s.Dynamic(func() s.Attr {
+										if wb.SearchContentMode.Get() {
+											if wb.SearchContentResults.Get().QueryError != "" {
+												return s.TextColor(s.Palette.Danger)
+											}
+											return s.TextColor(s.Palette.TextMuted)
+										}
 										if searchResMemo.Get().QueryError != "" {
 											return s.TextColor(s.Palette.Danger)
 										}
@@ -243,6 +270,62 @@ func (wb *Workbench) renderGlobalSearchModal() {
 							s.Background(s.Palette.Background),
 						).Children(func() {
 							ui.Dynamic(func() {
+								if wb.SearchContentMode.Get() {
+									cres := wb.SearchContentResults.Get()
+									if cres.QueryError != "" {
+										ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
+											ui.Icon(icons.Warning).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Danger))
+											ui.Text(cres.QueryError).Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger))
+										})
+										return
+									}
+									if len(cres.Matches) == 0 {
+										ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
+											ui.Icon(icons.Search).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.TextMuted))
+											ui.Text(wb.tPeek("search.empty")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+										})
+										return
+									}
+									ui.List(
+										func() []engine.SearchContentLineMatch { return wb.SearchContentResults.Get().Matches },
+										func(m engine.SearchContentLineMatch) string {
+											return fmt.Sprintf("id:%d:%d", m.EntryID, m.LineNumber)
+										},
+										func(m engine.SearchContentLineMatch, _ ui.ListRow) {
+											cm := m
+											rowKey := fmt.Sprintf("id:%d:%d", cm.EntryID, cm.LineNumber)
+											ui.Row().
+												OnClick(func() {
+													wb.SearchSelectedKey.Set(rowKey)
+													if wb.DblClick.RegisterClick("grep:" + rowKey) {
+														wb.SearchModal.Set(false)
+														wb.SelectEntryByPath(cm.Path)
+														wb.OpenPreviewForEntry(cm.EntryID, false)
+													}
+												}).
+												Style(
+													s.Width(s.Fill), s.Height(28), s.Padding(0, 12), s.Gap(8), s.Align(s.Center),
+													s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border.Alpha(0.55)),
+													s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)),
+													s.Dynamic(func() s.Attr {
+														if wb.SearchSelectedKey.Get() == rowKey {
+															return s.Background(s.Palette.Accent.Alpha(0.18))
+														}
+														return s.Background(s.Transparent)
+													}),
+												).
+												Children(func() {
+													ui.Icon(icons.File).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.Shrink(0))
+													ui.Text(fmt.Sprintf("%s:%d", cm.Path, cm.LineNumber)).
+														Style(s.Font("monospace"), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Width(240), s.SingleLine(true), s.Shrink(0))
+													ui.Text(strings.TrimSpace(cm.LineText)).
+														Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+												})
+										},
+									).RowHeight(28).Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0))
+									return
+								}
+
 								res := searchResMemo.Get()
 								if res.QueryError != "" {
 									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
@@ -357,9 +440,32 @@ func (wb *Workbench) renderGlobalSearchModal() {
 										wb.SearchModal.Set(false)
 									})
 									renderSquareToolbarButton(wb.tPeek("search.locate"), wb.tPeek("search.locate"), icons.FolderOpen, false, func() {
+										if wb.SearchContentMode.Peek() {
+											selKey := wb.SearchSelectedKey.Peek()
+											for _, cm := range wb.SearchContentResults.Peek().Matches {
+												if fmt.Sprintf("id:%d:%d", cm.EntryID, cm.LineNumber) == selKey {
+													wb.SearchModal.Set(false)
+													wb.SelectEntryByPath(cm.Path)
+													return
+												}
+											}
+											return
+										}
 										locateSelected(false)
 									})
 									renderSquareToolbarButton(wb.tPeek("search.locate_preview"), wb.tPeek("search.locate_preview"), icons.Eye, true, func() {
+										if wb.SearchContentMode.Peek() {
+											selKey := wb.SearchSelectedKey.Peek()
+											for _, cm := range wb.SearchContentResults.Peek().Matches {
+												if fmt.Sprintf("id:%d:%d", cm.EntryID, cm.LineNumber) == selKey {
+													wb.SearchModal.Set(false)
+													wb.SelectEntryByPath(cm.Path)
+													wb.OpenPreviewForEntry(cm.EntryID, false)
+													return
+												}
+											}
+											return
+										}
 										locateSelected(true)
 									})
 								})

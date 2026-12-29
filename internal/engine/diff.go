@@ -38,6 +38,8 @@ type ArchiveDiffEntry struct {
 	SizeDelta  int64
 	CRC32A     uint32
 	CRC32B     uint32
+	ModTimeA   int64
+	ModTimeB   int64
 	MethodA    string
 	MethodB    string
 	ModeA      string
@@ -141,6 +143,7 @@ func DiffEntrySlices(nameA string, entriesA []vfs.Entry, nameB string, entriesB 
 				SizeB:      szB,
 				SizeDelta:  szB,
 				CRC32B:     eb.CRC32,
+				ModTimeB:   eb.ModTime.Unix(),
 				MethodB:    eb.Method,
 				ModeB:      eb.Mode.String(),
 				LinkB:      eb.LinkTarget,
@@ -164,6 +167,7 @@ func DiffEntrySlices(nameA string, entriesA []vfs.Entry, nameB string, entriesB 
 				SizeA:      szA,
 				SizeDelta:  -szA,
 				CRC32A:     ea.CRC32,
+				ModTimeA:   ea.ModTime.Unix(),
 				MethodA:    ea.Method,
 				ModeA:      ea.Mode.String(),
 				LinkA:      ea.LinkTarget,
@@ -188,8 +192,12 @@ func DiffEntrySlices(nameA string, entriesA []vfs.Entry, nameB string, entriesB 
 			if ea.UncompressedSize != eb.UncompressedSize {
 				reasons = append(reasons, fmt.Sprintf("size %d->%d", ea.UncompressedSize, eb.UncompressedSize))
 			}
-			if ea.CRC32 != 0 && eb.CRC32 != 0 && ea.CRC32 != eb.CRC32 {
+			hasMatchingCRC := ea.Flags&vfs.EntryFlagHasCRC32 != 0 && eb.Flags&vfs.EntryFlagHasCRC32 != 0 && ea.CRC32 == eb.CRC32
+			if ea.Flags&vfs.EntryFlagHasCRC32 != 0 && eb.Flags&vfs.EntryFlagHasCRC32 != 0 && ea.CRC32 != eb.CRC32 {
 				reasons = append(reasons, fmt.Sprintf("crc %08X->%08X", ea.CRC32, eb.CRC32))
+			}
+			if !ea.IsDir() && !eb.IsDir() && !hasMatchingCRC && !ea.ModTime.IsZero() && !eb.ModTime.IsZero() && ea.ModTime.Unix() != eb.ModTime.Unix() {
+				reasons = append(reasons, fmt.Sprintf("mtime %s->%s", ea.ModTime.Format("2006-01-02 15:04:05"), eb.ModTime.Format("2006-01-02 15:04:05")))
 			}
 			if ea.LinkTarget != eb.LinkTarget {
 				reasons = append(reasons, fmt.Sprintf("link %q->%q", ea.LinkTarget, eb.LinkTarget))
@@ -222,6 +230,8 @@ func DiffEntrySlices(nameA string, entriesA []vfs.Entry, nameB string, entriesB 
 				SizeDelta:  delta,
 				CRC32A:     ea.CRC32,
 				CRC32B:     eb.CRC32,
+				ModTimeA:   ea.ModTime.Unix(),
+				ModTimeB:   eb.ModTime.Unix(),
 				MethodA:    ea.Method,
 				MethodB:    eb.Method,
 				ModeA:      ea.Mode.String(),
@@ -377,6 +387,12 @@ func ComputeUnifiedLineDiff(oldText, newText string, contextLines int) []Unified
 		}
 	}
 	if !anyChange {
+		if truncated {
+			return []UnifiedDiffLine{{
+				Op:   '@',
+				Text: fmt.Sprintf("... first %d lines match; files exceed diff preview cap (%d lines) ...", maxDiffLines, maxDiffLines),
+			}}
+		}
 		return nil
 	}
 

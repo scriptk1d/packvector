@@ -7,6 +7,7 @@
 package simd
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"runtime"
@@ -164,10 +165,10 @@ func HasControlOrNonASCII(data []byte) bool {
 	return hasControlOrNonASCIIArch(data)
 }
 
-// ContainsFoldASCII reports whether haystack contains lowerNeedle using ASCII case-insensitive
-// matching with zero heap allocations. lowerNeedle must already be ASCII-lowercased.
-func ContainsFoldASCII(haystack, lowerNeedle []byte) bool {
-	m := len(lowerNeedle)
+// ContainsFoldASCII reports whether haystack contains needle using symmetric ASCII
+// case-insensitive matching with zero heap allocations. needle may contain arbitrary case.
+func ContainsFoldASCII(haystack, needle []byte) bool {
+	m := len(needle)
 	if m == 0 {
 		return true
 	}
@@ -175,16 +176,30 @@ func ContainsFoldASCII(haystack, lowerNeedle []byte) bool {
 	if m > n {
 		return false
 	}
-	return containsFoldASCIIArch(haystack, lowerNeedle)
+	return containsFoldASCIIArch(haystack, needle)
 }
 
-func equalFoldASCIIScalar(a, lowerB []byte) bool {
-	for i, want := range lowerB {
-		c := a[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 0x20
-		}
-		if c != want {
+// IndexNewlines appends the byte offset (baseOffset + i) of every '\n' byte in data
+// to dst using hardware SIMD vector bitmasks and returns the extended slice.
+func IndexNewlines(data []byte, dst []int, baseOffset int) []int {
+	if len(data) == 0 {
+		return dst
+	}
+	return indexNewlinesArch(data, dst, baseOffset)
+}
+
+func asciiCasePair(b byte) (lo, hi byte, isLetter bool) {
+	folded := b | 0x20
+	if folded >= 'a' && folded <= 'z' {
+		return folded, folded - 0x20, true
+	}
+	return b, b, false
+}
+
+func equalFoldASCIIScalar(a, b []byte) bool {
+	for i := range b {
+		d := a[i] ^ b[i]
+		if d != 0 && (d != 0x20 || (a[i]|0x20)-'a' >= 26) {
 			return false
 		}
 	}
@@ -198,6 +213,15 @@ func indexByteScalar(data []byte, c byte) int {
 		}
 	}
 	return -1
+}
+
+func indexNewlinesScalar(data []byte, dst []int, baseOffset int) []int {
+	for i, b := range data {
+		if b == '\n' {
+			dst = append(dst, baseOffset+i)
+		}
+	}
+	return dst
 }
 
 func countByteScalar(data []byte, c byte) int {
@@ -237,19 +261,28 @@ func hasControlOrNonASCIIScalar(data []byte) bool {
 	return false
 }
 
-func containsFoldASCIIScalar(haystack, lowerNeedle []byte) bool {
-	m := len(lowerNeedle)
+func containsFoldASCIIScalar(haystack, needle []byte) bool {
+	m := len(needle)
 	limit := len(haystack) - m
-	firstLo := lowerNeedle[0]
-	firstHi := firstLo
-	if firstLo >= 'a' && firstLo <= 'z' {
-		firstHi = firstLo - 0x20
+	firstLo, firstHi, _ := asciiCasePair(needle[0])
+	if m == 1 {
+		for i := 0; i <= limit; i++ {
+			c := haystack[i]
+			if c == firstLo || c == firstHi {
+				return true
+			}
+		}
+		return false
 	}
+	lastLo, lastHi, _ := asciiCasePair(needle[m-1])
 	for i := 0; i <= limit; i++ {
 		c := haystack[i]
 		if c == firstLo || c == firstHi {
-			if m == 1 || equalFoldASCIIScalar(haystack[i+1:i+m], lowerNeedle[1:]) {
-				return true
+			cl := haystack[i+m-1]
+			if cl == lastLo || cl == lastHi {
+				if m == 2 || equalFoldASCIIScalar(haystack[i+1:i+m-1], needle[1:m-1]) {
+					return true
+				}
 			}
 		}
 	}
@@ -283,7 +316,7 @@ func IsLikelyBinary(data []byte) bool {
 }
 
 // ByteHistogram256 accumulates byte frequency counts using 4 independent counter banks
-// to eliminate store-to-load forwarding pipeline stalls on superscalar CPUs.
+// and a SIMD uniform-run fast path to eliminate store-to-load forwarding pipeline stalls.
 func ByteHistogram256(data []byte, counts *[256]uint64) {
 	n := len(data)
 	if n == 0 {
@@ -298,6 +331,45 @@ func ByteHistogram256(data []byte, counts *[256]uint64) {
 
 	var b0, b1, b2, b3 [256]uint64
 	i := 0
+	for i+64 <= n {
+		c := data[i]
+		if c == data[i+7] && c == data[i+63] {
+			if c == 0 && isAllZeroArch(data[i:i+64]) {
+				b0[0] += 64
+				i += 64
+				for i+64 <= n && isAllZeroArch(data[i:i+64]) {
+					b0[0] += 64
+					i += 64
+				}
+				continue
+			}
+			w := uint64(c) * 0x0101010101010101
+			if binary.LittleEndian.Uint64(data[i:]) == w &&
+				binary.LittleEndian.Uint64(data[i+8:]) == w &&
+				binary.LittleEndian.Uint64(data[i+16:]) == w &&
+				binary.LittleEndian.Uint64(data[i+24:]) == w &&
+				binary.LittleEndian.Uint64(data[i+32:]) == w &&
+				binary.LittleEndian.Uint64(data[i+40:]) == w &&
+				binary.LittleEndian.Uint64(data[i+48:]) == w &&
+				binary.LittleEndian.Uint64(data[i+56:]) == w {
+				b0[c] += 64
+				i += 64
+				continue
+			}
+		}
+		for range 8 {
+			b0[data[i]]++
+			b1[data[i+1]]++
+			b2[data[i+2]]++
+			b3[data[i+3]]++
+			b0[data[i+4]]++
+			b1[data[i+5]]++
+			b2[data[i+6]]++
+			b3[data[i+7]]++
+			i += 8
+		}
+	}
+
 	limit := n - 7
 	for ; i < limit; i += 8 {
 		b0[data[i]]++
@@ -317,16 +389,11 @@ func ByteHistogram256(data []byte, counts *[256]uint64) {
 	}
 }
 
-// ShannonEntropy computes the 0.0..8.0 bits/byte Shannon entropy of data using
-// bank-unrolled byte histogram accumulation.
-func ShannonEntropy(data []byte) float64 {
-	if len(data) == 0 {
+func entropyFromCounts(counts *[256]uint64, n int) float64 {
+	if n <= 0 {
 		return 0
 	}
-	var counts [256]uint64
-	ByteHistogram256(data, &counts)
-
-	invN := 1.0 / float64(len(data))
+	invN := 1.0 / float64(n)
 	var ent float64
 	for _, c := range counts {
 		if c == 0 {
@@ -336,6 +403,125 @@ func ShannonEntropy(data []byte) float64 {
 		ent -= p * math.Log2(p)
 	}
 	return ent
+}
+
+// ShannonEntropy computes the 0.0..8.0 bits/byte Shannon entropy of data using
+// bank-unrolled byte histogram accumulation.
+func ShannonEntropy(data []byte) float64 {
+	if len(data) == 0 {
+		return 0
+	}
+	var counts [256]uint64
+	ByteHistogram256(data, &counts)
+	return entropyFromCounts(&counts, len(data))
+}
+
+// PeakWindowEntropy computes the maximum 0.0..8.0 bits/byte Shannon entropy across
+// sliding windowSize chunks of data (defaulting to 4096 bytes when windowSize <= 0),
+// catching high-entropy packed or encrypted payloads regardless of alignment or padding.
+func PeakWindowEntropy(data []byte, windowSize int) float64 {
+	if len(data) == 0 {
+		return 0
+	}
+	if windowSize <= 0 {
+		windowSize = 4096
+	}
+	if len(data) <= windowSize {
+		return ShannonEntropy(data)
+	}
+
+	// For huge window sizes (> 64 KiB), evaluate quarter-overlapping windows via ByteHistogram256.
+	if windowSize > 65536 {
+		step := max(windowSize/4, 1)
+		var peak float64
+		var counts [256]uint64
+		lastStart := 0
+		for off := 0; off+windowSize <= len(data); off += step {
+			lastStart = off
+			win := data[off : off+windowSize]
+			if IsAllZero(win) {
+				continue
+			}
+			clear(counts[:])
+			ByteHistogram256(win, &counts)
+			if ent := entropyFromCounts(&counts, windowSize); ent > peak {
+				peak = ent
+			}
+		}
+		if tailStart := len(data) - windowSize; tailStart > lastStart {
+			win := data[tailStart:]
+			if !IsAllZero(win) {
+				clear(counts[:])
+				ByteHistogram256(win, &counts)
+				if ent := entropyFromCounts(&counts, windowSize); ent > peak {
+					peak = ent
+				}
+			}
+		}
+		return peak
+	}
+
+	// Precompute c * log2(c) for 0..windowSize so each sliding step uses zero math.Log2 calls
+	// and zero incremental floating-point drift.
+	cLogC := make([]float64, windowSize+1)
+	for c := 2; c <= windowSize; c++ {
+		fc := float64(c)
+		cLogC[c] = fc * math.Log2(fc)
+	}
+	logW := math.Log2(float64(windowSize))
+	invW := 1.0 / float64(windowSize)
+
+	var counts [256]uint64
+	ByteHistogram256(data[:windowSize], &counts)
+
+	evalCurrent := func() float64 {
+		if counts[0] == uint64(windowSize) {
+			return 0
+		}
+		var sum float64
+		for _, c := range counts {
+			sum += cLogC[c]
+		}
+		ent := logW - sum*invW
+		if ent < 0 {
+			return 0
+		}
+		return ent
+	}
+
+	peak := evalCurrent()
+	stride := max(min(windowSize/64, 64), 1)
+	off := 0
+	for off+stride+windowSize <= len(data) {
+		// Fast-skip zero runs where both leaving and entering slices are all zero.
+		if stride >= 16 && counts[0] == uint64(windowSize) && isAllZeroArch(data[off+windowSize:off+windowSize+stride]) {
+			off += stride
+			continue
+		}
+		leaving := data[off : off+stride]
+		entering := data[off+windowSize : off+windowSize+stride]
+		for k := range stride {
+			counts[leaving[k]]--
+			counts[entering[k]]++
+		}
+		off += stride
+		if ent := evalCurrent(); ent > peak {
+			peak = ent
+		}
+	}
+	if off < len(data)-windowSize {
+		rem := (len(data) - windowSize) - off
+		leaving := data[off : off+rem]
+		entering := data[off+windowSize : off+windowSize+rem]
+		for k := range rem {
+			counts[leaving[k]]--
+			counts[entering[k]]++
+		}
+		if ent := evalCurrent(); ent > peak {
+			peak = ent
+		}
+	}
+	return peak
 }
 
 // --- Portable scalar reference implementations (used as tails, fallbacks, and differential test oracles) ---

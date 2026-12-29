@@ -23,6 +23,7 @@ import (
 
 	"github.com/scriptk1d/packvector/pkg/vfs"
 	uxz "github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 const (
@@ -31,7 +32,10 @@ const (
 	maxEntriesLimit = 1_000_000
 )
 
-var xarMagic = []byte{'x', 'a', 'r', '!'}
+var (
+	xarMagic = []byte{'x', 'a', 'r', '!'}
+	xzMagic  = []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}
+)
 
 func init() {
 	vfs.Register(Driver{})
@@ -116,12 +120,17 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		return nil, vfs.ErrCorruptArchive
 	}
 
-	hdrSize := int64(binary.BigEndian.Uint16(hdr[4:6]))
-	tocCompLen := int64(binary.BigEndian.Uint64(hdr[8:16]))
-	tocUncompLen := int64(binary.BigEndian.Uint64(hdr[16:24]))
-	if hdrSize < xarHeaderMinLen || tocCompLen <= 0 || hdrSize+tocCompLen > opts.Size || tocUncompLen > maxTOCBytes {
+	hdrSizeU := uint64(binary.BigEndian.Uint16(hdr[4:6]))
+	tocCompLenU := binary.BigEndian.Uint64(hdr[8:16])
+	tocUncompLenU := binary.BigEndian.Uint64(hdr[16:24])
+	sizeU := uint64(opts.Size)
+	if hdrSizeU < xarHeaderMinLen || tocCompLenU == 0 ||
+		tocCompLenU > sizeU || hdrSizeU > sizeU-tocCompLenU ||
+		tocUncompLenU > maxTOCBytes {
 		return nil, vfs.ErrCorruptArchive
 	}
+	hdrSize := int64(hdrSizeU)
+	tocCompLen := int64(tocCompLenU)
 
 	zr, err := zlib.NewReader(io.NewSectionReader(r, hdrSize, tocCompLen))
 	if err != nil {
@@ -219,6 +228,11 @@ func (xr *xarReader) walkFiles(prefix string, files []xmlFile, depth int, onInde
 			flags |= vfs.EntryFlagNestedHint
 		}
 
+		physOff := int64(0)
+		if loc.offset >= 0 && loc.offset <= xr.size-xr.heapOffset {
+			physOff = xr.heapOffset + loc.offset
+		}
+
 		id := vfs.EntryID(len(xr.entries))
 		xr.entries = append(xr.entries, vfs.Entry{
 			ID:               id,
@@ -228,7 +242,7 @@ func (xr *xarReader) walkFiles(prefix string, files []xmlFile, depth int, onInde
 			LinkTarget:       strings.TrimSpace(f.Link),
 			UncompressedSize: uncompSize,
 			CompressedSize:   compSize,
-			PhysicalOffset:   xr.heapOffset + loc.offset,
+			PhysicalOffset:   physOff,
 			Mode:             mode,
 			ModTime:          modTime,
 			Method:           method,
@@ -251,8 +265,10 @@ func formatXARMethod(style string) string {
 		return "XAR/Zlib"
 	case strings.Contains(style, "bzip2"):
 		return "XAR/Bzip2"
-	case strings.Contains(style, "xz"), strings.Contains(style, "lzma"):
+	case strings.Contains(style, "xz"):
 		return "XAR/XZ"
+	case strings.Contains(style, "lzma"):
+		return "XAR/LZMA"
 	default:
 		return "XAR/Store"
 	}
@@ -283,8 +299,11 @@ func (xr *xarReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	loc := xr.locs[id]
+	if loc.offset < 0 || loc.compLen < 0 || loc.offset > xr.size-xr.heapOffset {
+		return nil, vfs.ErrCorruptArchive
+	}
 	absOff := xr.heapOffset + loc.offset
-	if absOff < 0 || absOff > xr.size || loc.compLen < 0 || absOff+loc.compLen > xr.size {
+	if loc.compLen > xr.size-absOff {
 		return nil, vfs.ErrCorruptArchive
 	}
 	sec := io.NewSectionReader(xr.r, absOff, loc.compLen)
@@ -301,11 +320,20 @@ func (xr *xarReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	case strings.Contains(loc.encoding, "bzip2"):
 		return io.NopCloser(bzip2.NewReader(sec)), nil
 	case strings.Contains(loc.encoding, "xz"), strings.Contains(loc.encoding, "lzma"):
-		r, err := uxz.NewReader(sec)
+		var magic [6]byte
+		n, _ := sec.ReadAt(magic[:], 0)
+		if n == 6 && bytes.Equal(magic[:], xzMagic) {
+			r, err := uxz.NewReader(sec)
+			if err != nil {
+				return nil, err
+			}
+			return io.NopCloser(r), nil
+		}
+		lr, err := lzma.NewReader(sec)
 		if err != nil {
 			return nil, err
 		}
-		return io.NopCloser(r), nil
+		return io.NopCloser(lr), nil
 	default:
 		return io.NopCloser(sec), nil
 	}

@@ -224,7 +224,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 
 	fatStart := partOff + reserved*bps
 	fatBytes := fatSz * bps
-	if fatStart+fatBytes > opts.Size || fatBytes > 64<<20 {
+	if fatStart+fatBytes > opts.Size || fatBytes > 256<<20 {
 		return nil, vfs.ErrCorruptArchive
 	}
 	fatTable := make([]byte, fatBytes)
@@ -371,7 +371,12 @@ func (fr *fatReader) walkClusterDir(prefix string, startCluster uint32, depth in
 }
 
 func (fr *fatReader) parseDirBuffer(prefix string, raw []byte, depth int, visited map[uint32]bool, onIndexed func(int)) error {
-	var lfnParts []string
+	type lfnChunk struct {
+		seq      byte
+		checksum byte
+		text     string
+	}
+	var lfnParts []lfnChunk
 
 	for pos := 0; pos+32 <= len(raw); pos += 32 {
 		if len(fr.entries) >= maxEntriesLimit {
@@ -388,7 +393,15 @@ func (fr *fatReader) parseDirBuffer(prefix string, raw []byte, depth int, visite
 		attr := ent[11]
 		if attr == 0x0f {
 			// VFAT Long File Name entry (stored in reverse order before the 8.3 entry).
-			lfnParts = append(lfnParts, decodeLFNChunk(ent))
+			seq := ent[0]
+			if seq&0x40 != 0 {
+				lfnParts = lfnParts[:0]
+			}
+			lfnParts = append(lfnParts, lfnChunk{
+				seq:      seq & 0x1f,
+				checksum: ent[13],
+				text:     decodeLFNChunk(ent),
+			})
 			continue
 		}
 		if attr&0x08 != 0 {
@@ -397,16 +410,43 @@ func (fr *fatReader) parseDirBuffer(prefix string, raw []byte, depth int, visite
 			continue
 		}
 
+		expectedSum := lfnShortNameChecksum(ent[0:11])
+		lfnValid := len(lfnParts) > 0
+		if lfnValid {
+			allZeroSum := true
+			for _, part := range lfnParts {
+				if part.checksum != 0 {
+					allZeroSum = false
+					break
+				}
+			}
+			for idx, part := range lfnParts {
+				wantSeq := byte(len(lfnParts) - idx)
+				if part.seq != wantSeq || (!allZeroSum && part.checksum != expectedSum) {
+					lfnValid = false
+					break
+				}
+			}
+		}
+
 		var name string
-		if len(lfnParts) > 0 {
+		isUTF8 := true
+		if lfnValid {
 			var sb strings.Builder
 			for i := len(lfnParts) - 1; i >= 0; i-- {
-				sb.WriteString(lfnParts[i])
+				sb.WriteString(lfnParts[i].text)
 			}
 			name = strings.TrimRight(sb.String(), "\x00")
 			lfnParts = nil
 		} else {
+			lfnParts = nil
 			name = decodeShortName(ent[0:11], ent[12])
+			for i := 0; i < 11; i++ {
+				if ent[i] >= 0x80 || ent[i] == 0x05 {
+					isUTF8 = false
+					break
+				}
+			}
 		}
 		if name == "" || name == "." || name == ".." {
 			continue
@@ -438,7 +478,10 @@ func (fr *fatReader) parseDirBuffer(prefix string, raw []byte, depth int, visite
 			fileSize = 0
 		}
 
-		flags := vfs.EntryFlagRawUTF8
+		var flags vfs.EntryFlags
+		if isUTF8 {
+			flags |= vfs.EntryFlagRawUTF8
+		}
 		if !isDir && vfs.LooksLikeNestedArchive(fullPath) {
 			flags |= vfs.EntryFlagNestedHint
 		}
@@ -484,6 +527,18 @@ func (fr *fatReader) parseDirBuffer(prefix string, raw []byte, depth int, visite
 	return nil
 }
 
+func lfnShortNameChecksum(short11 []byte) byte {
+	var sum byte
+	for i := 0; i < 11 && i < len(short11); i++ {
+		if sum&1 != 0 {
+			sum = 0x80 + (sum >> 1) + short11[i]
+		} else {
+			sum = (sum >> 1) + short11[i]
+		}
+	}
+	return sum
+}
+
 func decodeLFNChunk(ent []byte) string {
 	var u16 [13]uint16
 	idx := 0
@@ -499,7 +554,12 @@ func decodeLFNChunk(ent []byte) string {
 }
 
 func decodeShortName(raw []byte, ntRes byte) string {
-	base := strings.TrimRight(string(raw[0:8]), " ")
+	var rawBase [8]byte
+	copy(rawBase[:], raw[0:8])
+	if rawBase[0] == 0x05 {
+		rawBase[0] = 0xe5
+	}
+	base := strings.TrimRight(string(rawBase[:]), " ")
 	ext := strings.TrimRight(string(raw[8:11]), " ")
 	if ntRes&0x08 != 0 {
 		base = strings.ToLower(base)

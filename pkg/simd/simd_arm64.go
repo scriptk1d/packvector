@@ -176,33 +176,86 @@ func indexByteArch(data []byte, c byte) int {
 	return -1
 }
 
-func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
-	m := len(lowerNeedle)
-	limit := len(haystack) - m + 1
-	firstLo := lowerNeedle[0]
-	isLetter := firstLo >= 'a' && firstLo <= 'z'
-	firstHi := firstLo
-	if isLetter {
-		firstHi = firstLo - 0x20
+func indexNewlinesArch(data []byte, dst []int, baseOffset int) []int {
+	n := len(data)
+	i := 0
+	if n >= 16 {
+		nl := archsimd.BroadcastUint8x16('\n')
+		for ; i+16 <= n; i += 16 {
+			if archsimd.LoadUint8x16(data[i:]).Xor(nl).ReduceMin() == 0 {
+				for j := range 16 {
+					if data[i+j] == '\n' {
+						dst = append(dst, baseOffset+i+j)
+					}
+				}
+			}
+		}
 	}
+	if i < n {
+		dst = indexNewlinesScalar(data[i:], dst, baseOffset+i)
+	}
+	return dst
+}
+
+func containsFoldASCIIArch(haystack, needle []byte) bool {
+	m := len(needle)
+	firstLo, firstHi, firstIsLetter := asciiCasePair(needle[0])
+	if m == 1 {
+		if !firstIsLetter {
+			return indexByteArch(haystack, firstLo) >= 0
+		}
+		n := len(haystack)
+		i := 0
+		if n >= 16 {
+			vLo := archsimd.BroadcastUint8x16(firstLo)
+			vHi := archsimd.BroadcastUint8x16(firstHi)
+			for ; i+16 <= n; i += 16 {
+				v := archsimd.LoadUint8x16(haystack[i:])
+				if v.Xor(vLo).Min(v.Xor(vHi)).ReduceMin() == 0 {
+					return true
+				}
+			}
+		}
+		if i < n {
+			return containsFoldASCIIScalar(haystack[i:], needle)
+		}
+		return false
+	}
+
+	limit := len(haystack) - m + 1
+	lastLo, lastHi, lastIsLetter := asciiCasePair(needle[m-1])
+	midNeedle := needle[1 : m-1]
 
 	i := 0
 	if limit >= 16 {
-		vLo := archsimd.BroadcastUint8x16(firstLo)
-		vHi := archsimd.BroadcastUint8x16(firstHi)
+		vFirstLo := archsimd.BroadcastUint8x16(firstLo)
+		vFirstHi := archsimd.BroadcastUint8x16(firstHi)
+		vLastLo := archsimd.BroadcastUint8x16(lastLo)
+		vLastHi := archsimd.BroadcastUint8x16(lastHi)
 		for ; i+16 <= limit; i += 16 {
-			v := archsimd.LoadUint8x16(haystack[i:])
-			d0 := v.Xor(vLo)
-			if isLetter {
-				d0 = d0.Min(v.Xor(vHi))
+			vf := archsimd.LoadUint8x16(haystack[i:])
+			df := vf.Xor(vFirstLo)
+			if firstIsLetter {
+				df = df.Min(vf.Xor(vFirstHi))
 			}
-			if d0.ReduceMin() == 0 {
+			vl := archsimd.LoadUint8x16(haystack[i+m-1:])
+			dl := vl.Xor(vLastLo)
+			if lastIsLetter {
+				dl = dl.Min(vl.Xor(vLastHi))
+			}
+			if df.Or(dl).ReduceMin() == 0 {
+				if m == 2 {
+					return true
+				}
 				for j := range 16 {
 					pos := i + j
-					c := haystack[pos]
-					if c == firstLo || c == firstHi {
-						if m == 1 || equalFoldASCIIScalar(haystack[pos+1:pos+m], lowerNeedle[1:]) {
-							return true
+					cf := haystack[pos]
+					if cf == firstLo || cf == firstHi {
+						cl := haystack[pos+m-1]
+						if cl == lastLo || cl == lastHi {
+							if equalFoldASCIIScalar(haystack[pos+1:pos+m-1], midNeedle) {
+								return true
+							}
 						}
 					}
 				}
@@ -210,7 +263,7 @@ func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
 		}
 	}
 	if i < limit {
-		return containsFoldASCIIScalar(haystack[i:], lowerNeedle)
+		return containsFoldASCIIScalar(haystack[i:], needle)
 	}
 	return false
 }
@@ -222,9 +275,15 @@ func countByteArch(data []byte, c byte) int {
 	if n >= 16 {
 		needle := archsimd.BroadcastUint8x16(c)
 		ones := archsimd.BroadcastUint8x16(1)
-		for ; i+16 <= n; i += 16 {
-			mask := archsimd.LoadUint8x16(data[i:]).Equal(needle)
-			total += int(ones.Masked(mask).ReduceSum())
+		for i+16 <= n {
+			acc := archsimd.BroadcastUint8x16(0)
+			batchEnd := min(i+255*16, n)
+			for ; i+16 <= batchEnd; i += 16 {
+				mask := archsimd.LoadUint8x16(data[i:]).Equal(needle)
+				acc = acc.Add(ones.Masked(mask))
+			}
+			sum16 := acc.ExtendLo8ToUint16().Add(acc.HiToLo().ExtendLo8ToUint16())
+			total += int(sum16.ReduceSum())
 		}
 	}
 	if i < n {

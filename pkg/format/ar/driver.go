@@ -18,7 +18,11 @@ import (
 
 var arMagic = []byte("!<arch>\n")
 
-const arHeaderSize = 60
+const (
+	arHeaderSize          = 60
+	maxArStringTableBytes = 16 << 20
+	maxArBSDNameBytes     = 4096
+)
 
 func init() {
 	vfs.Register(Driver{})
@@ -31,14 +35,14 @@ func (Driver) ID() string           { return "ar" }
 func (Driver) Extensions() []string { return []string{".ar", ".a"} }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
-	if strings.HasSuffix(strings.ToLower(p.Name), ".deb") {
-		// Defer .deb files to the specialized deb driver even though they share !<arch>\n.
+	lower := strings.ToLower(p.Name)
+	if strings.HasSuffix(lower, ".deb") || strings.HasSuffix(lower, ".udeb") || strings.HasSuffix(lower, ".ipk") {
+		// Defer .deb/.udeb/.ipk packages to the specialized deb driver even though they share !<arch>\n.
 		return 0
 	}
 	if len(p.Header) >= len(arMagic) && bytes.Equal(p.Header[:len(arMagic)], arMagic) {
 		return 92
 	}
-	lower := strings.ToLower(p.Name)
 	if strings.HasSuffix(lower, ".ar") || strings.HasSuffix(lower, ".a") {
 		return 35
 	}
@@ -99,7 +103,7 @@ func parseArArchive(r io.ReaderAt, totalSize int64) ([]arMember, error) {
 		gid, _ := strconv.Atoi(strings.TrimSpace(string(hdrBuf[34:40])))
 		modeOct, _ := strconv.ParseUint(strings.TrimSpace(string(hdrBuf[40:48])), 8, 32)
 		bodySize, err := strconv.ParseInt(strings.TrimSpace(string(hdrBuf[48:58])), 10, 64)
-		if err != nil || bodySize < 0 {
+		if err != nil || bodySize < 0 || bodySize > totalSize-off-arHeaderSize {
 			return nil, vfs.ErrCorruptArchive
 		}
 
@@ -108,9 +112,6 @@ func parseArArchive(r io.ReaderAt, totalSize int64) ([]arMember, error) {
 		if nextOff%2 != 0 {
 			nextOff++
 		}
-		if dataStart+bodySize > totalSize {
-			return nil, vfs.ErrCorruptArchive
-		}
 
 		// Skip symbol table "/" and capture GNU extended filename table "//".
 		if rawName == "/" || rawName == "/SYM64/" {
@@ -118,8 +119,13 @@ func parseArArchive(r io.ReaderAt, totalSize int64) ([]arMember, error) {
 			continue
 		}
 		if rawName == "//" {
+			if bodySize > maxArStringTableBytes {
+				return nil, vfs.ErrCorruptArchive
+			}
 			gnuStrs = make([]byte, bodySize)
-			_, _ = r.ReadAt(gnuStrs, dataStart)
+			if _, err := r.ReadAt(gnuStrs, dataStart); err != nil && err != io.EOF {
+				return nil, err
+			}
 			off = nextOff
 			continue
 		}
@@ -130,14 +136,17 @@ func parseArArchive(r io.ReaderAt, totalSize int64) ([]arMember, error) {
 
 		if strings.HasPrefix(rawName, "#1/") {
 			// BSD extended filename stored inline before payload.
-			extLen, _ := strconv.Atoi(rawName[3:])
-			if extLen > 0 && int64(extLen) <= bodySize {
-				nb := make([]byte, extLen)
-				_, _ = r.ReadAt(nb, dataStart)
-				name = strings.TrimRight(string(nb), "\x00")
-				actualOffset += int64(extLen)
-				actualSize -= int64(extLen)
+			extLen, convErr := strconv.Atoi(rawName[3:])
+			if convErr != nil || extLen <= 0 || extLen > maxArBSDNameBytes || int64(extLen) > bodySize {
+				return nil, vfs.ErrCorruptArchive
 			}
+			nb := make([]byte, extLen)
+			if _, err := r.ReadAt(nb, dataStart); err != nil && err != io.EOF {
+				return nil, err
+			}
+			name = strings.TrimRight(string(nb), "\x00")
+			actualOffset += int64(extLen)
+			actualSize -= int64(extLen)
 		} else if strings.HasPrefix(rawName, "/") && len(gnuStrs) > 0 {
 			idx, pErr := strconv.Atoi(rawName[1:])
 			if pErr == nil && idx >= 0 && idx < len(gnuStrs) {

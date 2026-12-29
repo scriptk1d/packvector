@@ -814,9 +814,17 @@ func (wb *Workbench) renderFullHeightEditPreview() {
 					_ = wb.Language.Get()
 					_ = wb.ArchiveEpoch.Get()
 					dirty := wb.PreviewEditText.Get() != wb.PreviewEditOrig.Get()
+					wrapOn := wb.PreviewEditWrap.Get()
 					writable, _, _ := wb.Session.CanMutateInPlace()
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+						wrapLbl := "Wrap: OFF"
+						if wrapOn {
+							wrapLbl = "Wrap: ON"
+						}
+						renderSquareHeaderBtn(wrapLbl, nil, "Toggle soft line wrap", func() {
+							wb.PreviewEditWrap.Set(!wb.PreviewEditWrap.Peek())
+						})
 						if dirty {
 							renderSquareHeaderBtn(wb.tPeek("preview.edit.revert"), icons.Refresh, wb.tPeek("preview.edit.revert"), func() {
 								wb.RevertPreviewEdits()
@@ -1049,6 +1057,22 @@ func (wb *Workbench) renderFullHeightImagePreview() {
 					)
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+					renderSquareHeaderBtn("", icons.ArrowLeft, "Previous Image", func() {
+						wb.OpenSiblingImagePreview(-1)
+					})
+					renderSquareHeaderBtn("", icons.ArrowRight, "Next Image", func() {
+						wb.OpenSiblingImagePreview(1)
+					})
+					ui.Dynamic(func() {
+						actual := wb.PreviewImageActual.Get()
+						lbl := "Fit"
+						if actual {
+							lbl = "100%"
+						}
+						renderSquareHeaderBtn(lbl, nil, "Toggle Fit / Actual Size", func() {
+							wb.PreviewImageActual.Set(!wb.PreviewImageActual.Peek())
+						})
+					})
 					ui.Text(func() string { return wb.t("preview.backdrop") }).Style(s.FontSize(9.5), s.TextColor(s.Palette.TextMuted))
 					ui.Dynamic(func() {
 						_ = wb.Language.Get()
@@ -1118,14 +1142,24 @@ func (wb *Workbench) renderFullHeightImagePreview() {
 					}),
 				).
 				Children(func() {
-					ui.Image(func() ui.ImageSource { return wb.PreviewImageSrc.Get() }).
-						Fit(ui.Contain).
-						Style(
-							s.Width(s.Fill),
-							s.Height(s.Fill),
-							s.MinWidth(0),
-							s.MinHeight(0),
-						)
+					ui.Dynamic(func() {
+						actual := wb.PreviewImageActual.Get()
+						if actual {
+							ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+								ui.Image(func() ui.ImageSource { return wb.PreviewImageSrc.Get() }).
+									Fit(ui.NaturalSize)
+							})
+							return
+						}
+						ui.Image(func() ui.ImageSource { return wb.PreviewImageSrc.Get() }).
+							Fit(ui.Contain).
+							Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.MinWidth(0),
+								s.MinHeight(0),
+							)
+					})
 				})
 		})
 }

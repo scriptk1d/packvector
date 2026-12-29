@@ -4,6 +4,7 @@
 package cpio
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
@@ -22,7 +24,9 @@ import (
 const (
 	newcMagic     = "070701"
 	crcMagic      = "070702"
+	odcMagic      = "070707"
 	newcHeaderLen = 110
+	odcHeaderLen  = 76
 	trailerName   = "TRAILER!!!"
 )
 
@@ -30,18 +34,30 @@ func init() {
 	vfs.Register(Driver{})
 }
 
+var cpioBufioPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, 256<<10) },
+}
+
 var cpioCompoundExts = []struct {
 	ext     string
 	codecID string
 }{
 	{".cpio.zst", "zstd"},
+	{".cpio.zstd", "zstd"},
 	{".cpio.gz", "gzip"},
+	{".cpio.gzip", "gzip"},
 	{".cpio.xz", "xz"},
+	{".cpio.lzma", "lzma"},
 	{".cpio.lz4", "lz4"},
 	{".cpio.bz2", "bzip2"},
+	{".cpio.bzip2", "bzip2"},
+	{".cpio.br", "brotli"},
+	{".cpio.s2", "s2"},
+	{".cpio.pbzx", "pbzx"},
 }
 
-// Driver implements pure-Go SVR4 newc/crc CPIO reading and writing (used by Linux initramfs and RPM payloads).
+// Driver implements pure-Go SVR4 newc/crc and POSIX odc CPIO reading and writing
+// (used by Linux initramfs, RPM payloads, and macOS .pkg Payload archives).
 type Driver struct{}
 
 func (Driver) ID() string { return "cpio" }
@@ -54,26 +70,81 @@ func (Driver) Extensions() []string {
 	return out
 }
 
+func isHexDigits(b []byte) bool {
+	for _, c := range b {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isOctalDigits(b []byte) bool {
+	for _, c := range b {
+		if c < '0' || c > '7' {
+			return false
+		}
+	}
+	return true
+}
+
 func hasCPIOMagic(b []byte) bool {
 	if len(b) < 6 {
 		return false
 	}
 	s := string(b[:6])
-	return s == newcMagic || s == crcMagic
+	switch s {
+	case newcMagic, crcMagic:
+		if len(b) >= 14 && !isHexDigits(b[6:14]) {
+			return false
+		}
+		return true
+	case odcMagic:
+		if len(b) >= 12 && !isOctalDigits(b[6:12]) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func matchCompoundCPIOExt(name string) (string, bool) {
+	lower := strings.ToLower(name)
+	for _, item := range cpioCompoundExts {
+		if strings.HasSuffix(lower, item.ext) {
+			return item.codecID, true
+		}
+	}
+	if strings.HasSuffix(lower, ".cpio") {
+		return "", true
+	}
+	return "", false
 }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if hasCPIOMagic(p.Header) {
 		return 100
 	}
-	lower := strings.ToLower(p.Name)
-	for _, item := range cpioCompoundExts {
-		if strings.HasSuffix(lower, item.ext) {
-			return 92
+	if cid, ok := matchCompoundCPIOExt(p.Name); ok {
+		if cid == "" {
+			return 60
 		}
+		if c, exists := codec.Get(cid); exists && c.MatchMagic(p.Header) {
+			return 98
+		}
+		return 92
 	}
-	if strings.HasSuffix(lower, ".cpio") {
-		return 60
+	if c, ok := codec.DefaultRegistry.Detect(p.Header, "", false); ok && p.Source != nil && p.Size > 0 {
+		rc, err := c.NewReader(io.NewSectionReader(p.Source, 0, min(p.Size, 64<<10)), 1)
+		if err == nil {
+			var inner [512]byte
+			n, _ := io.ReadFull(rc, inner[:])
+			_ = rc.Close()
+			if hasCPIOMagic(inner[:n]) {
+				return 96
+			}
+		}
 	}
 	return 0
 }
@@ -81,6 +152,11 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 func resolveCPIOStreamCodec(p vfs.ProbeContext) codec.StreamCodec {
 	if hasCPIOMagic(p.Header) {
 		return nil
+	}
+	if cid, ok := matchCompoundCPIOExt(p.Name); ok && cid != "" {
+		if c, exists := codec.Get(cid); exists && (len(p.Header) == 0 || c.MatchMagic(p.Header) || cid == "brotli" || cid == "lzma") {
+			return c
+		}
 	}
 	if c, ok := codec.DefaultRegistry.Detect(p.Header, p.Name, false); ok {
 		return c
@@ -104,19 +180,20 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 		streamCodec: sc,
 		concurrency: opts.Concurrency,
 	}
-	sr, closer, err := ar.openStream()
+	sr, closer, err := ar.openCompressedStream()
 	if err != nil {
 		return err
 	}
 	defer closer.Close()
 
+	scanner := &cpioScanner{r: sr}
 	method := "CPIO/" + strings.ToUpper(sc.ID())
 	var curID vfs.EntryID
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		hdr, isEnd, err := readNextCPIOHeader(sr)
+		hdr, isEnd, err := scanner.nextHeader()
 		if errors.Is(err, io.EOF) || isEnd {
 			break
 		}
@@ -124,10 +201,9 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 			return err
 		}
 		clean := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(hdr.name, "\\", "/"), "./"), "/")
-		dataPad := align4(hdr.filesize) - hdr.filesize
 		if clean == "" || clean == "." {
-			if hdr.filesize+dataPad > 0 {
-				if _, err := io.CopyN(io.Discard, sr, hdr.filesize+dataPad); err != nil {
+			if hdr.filesize+hdr.dataPad > 0 {
+				if _, err := io.CopyN(io.Discard, sr, hdr.filesize+hdr.dataPad); err != nil {
 					return err
 				}
 			}
@@ -193,8 +269,8 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 				return err
 			}
 		}
-		if dataPad > 0 {
-			if _, err := io.CopyN(io.Discard, sr, dataPad); err != nil {
+		if hdr.dataPad > 0 {
+			if _, err := io.CopyN(io.Discard, sr, hdr.dataPad); err != nil {
 				return err
 			}
 		}
@@ -218,60 +294,184 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	return ar, nil
 }
 
+type cpioByteReadReader interface {
+	io.Reader
+	io.ByteReader
+}
+
 type cpioHeader struct {
 	mode     uint32
 	uid      int
 	gid      int
 	mtime    int64
 	filesize int64
+	dataPad  int64
 	name     string
+	variant  string
 }
 
-func readNextCPIOHeader(r io.Reader) (cpioHeader, bool, error) {
-	var raw [newcHeaderLen]byte
-	if _, err := io.ReadFull(r, raw[:]); err != nil {
-		return cpioHeader{}, false, err
-	}
-	magic := string(raw[0:6])
-	if magic != newcMagic && magic != crcMagic {
-		return cpioHeader{}, false, vfs.ErrCorruptArchive
-	}
-	parseHex := func(start, end int) (uint64, error) {
-		return strconv.ParseUint(string(raw[start:end]), 16, 64)
-	}
-	mode, err := parseHex(14, 22)
-	if err != nil {
-		return cpioHeader{}, false, vfs.ErrCorruptArchive
-	}
-	uid, _ := parseHex(22, 30)
-	gid, _ := parseHex(30, 38)
-	mtime, _ := parseHex(46, 54)
-	filesize, err := parseHex(54, 62)
-	if err != nil {
-		return cpioHeader{}, false, vfs.ErrCorruptArchive
-	}
-	namesize, err := parseHex(94, 102)
-	if err != nil || namesize == 0 || namesize > 65536 {
-		return cpioHeader{}, false, vfs.ErrCorruptArchive
-	}
+type cpioScanner struct {
+	r           cpioByteReadReader
+	seenTrailer bool
+}
 
-	namePad := align4(newcHeaderLen+int64(namesize)) - (newcHeaderLen + int64(namesize))
-	nameBuf := make([]byte, int64(namesize)+namePad)
-	if _, err := io.ReadFull(r, nameBuf); err != nil {
-		return cpioHeader{}, false, err
+func (s *cpioScanner) skipBytes(n int64) error {
+	if n <= 0 {
+		return nil
 	}
-	name := strings.TrimRight(string(nameBuf[:namesize]), "\x00")
-	if name == trailerName {
-		return cpioHeader{}, true, nil
+	if sk, ok := s.r.(io.Seeker); ok {
+		_, err := sk.Seek(n, io.SeekCurrent)
+		return err
 	}
-	return cpioHeader{
-		mode:     uint32(mode),
-		uid:      int(uid),
-		gid:      int(gid),
-		mtime:    int64(mtime),
-		filesize: int64(filesize),
-		name:     name,
-	}, false, nil
+	_, err := io.CopyN(io.Discard, s.r, n)
+	return err
+}
+
+func (s *cpioScanner) nextHeader() (cpioHeader, bool, error) {
+	var magicBuf [6]byte
+	for {
+		if s.seenTrailer {
+			// Linux initramfs images frequently concatenate multiple CPIO archives
+			// separated by NUL alignment padding after TRAILER!!!.
+			var firstNonZero byte
+			found := false
+			for {
+				b, err := s.r.ReadByte()
+				if errors.Is(err, io.EOF) {
+					return cpioHeader{}, true, nil
+				}
+				if err != nil {
+					return cpioHeader{}, false, err
+				}
+				if b != 0 {
+					firstNonZero = b
+					found = true
+					break
+				}
+			}
+			if !found {
+				return cpioHeader{}, true, nil
+			}
+			magicBuf[0] = firstNonZero
+			if _, err := io.ReadFull(s.r, magicBuf[1:6]); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return cpioHeader{}, true, nil
+				}
+				return cpioHeader{}, false, err
+			}
+			m := string(magicBuf[:])
+			if m != newcMagic && m != crcMagic && m != odcMagic {
+				return cpioHeader{}, true, nil
+			}
+		} else {
+			if _, err := io.ReadFull(s.r, magicBuf[:]); err != nil {
+				if errors.Is(err, io.EOF) {
+					return cpioHeader{}, true, nil
+				}
+				return cpioHeader{}, false, err
+			}
+		}
+
+		magic := string(magicBuf[:])
+		var hdr cpioHeader
+		switch magic {
+		case newcMagic, crcMagic:
+			var rest [newcHeaderLen - 6]byte
+			if _, err := io.ReadFull(s.r, rest[:]); err != nil {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+			parseHex := func(start, end int) (uint64, error) {
+				return strconv.ParseUint(string(rest[start-6:end-6]), 16, 64)
+			}
+			mode, err := parseHex(14, 22)
+			if err != nil {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+			uid, _ := parseHex(22, 30)
+			gid, _ := parseHex(30, 38)
+			mtime, _ := parseHex(46, 54)
+			filesize, err := parseHex(54, 62)
+			if err != nil {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+			namesize, err := parseHex(94, 102)
+			if err != nil || namesize == 0 || namesize > 65536 {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+
+			namePad := align4(newcHeaderLen+int64(namesize)) - (newcHeaderLen + int64(namesize))
+			nameBuf := make([]byte, int64(namesize)+namePad)
+			if _, err := io.ReadFull(s.r, nameBuf); err != nil {
+				return cpioHeader{}, false, err
+			}
+			variant := "CPIO/newc"
+			if magic == crcMagic {
+				variant = "CPIO/crc"
+			}
+			hdr = cpioHeader{
+				mode:     uint32(mode),
+				uid:      int(uid),
+				gid:      int(gid),
+				mtime:    int64(mtime),
+				filesize: int64(filesize),
+				dataPad:  align4(int64(filesize)) - int64(filesize),
+				name:     strings.TrimRight(string(nameBuf[:namesize]), "\x00"),
+				variant:  variant,
+			}
+
+		case odcMagic:
+			var rest [odcHeaderLen - 6]byte
+			if _, err := io.ReadFull(s.r, rest[:]); err != nil {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+			parseOct := func(start, end int) (uint64, error) {
+				return strconv.ParseUint(strings.TrimSpace(string(rest[start-6:end-6])), 8, 64)
+			}
+			mode, err := parseOct(18, 24)
+			if err != nil {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+			uid, _ := parseOct(24, 30)
+			gid, _ := parseOct(30, 36)
+			mtime, _ := parseOct(48, 59)
+			namesize, err := parseOct(59, 65)
+			if err != nil || namesize == 0 || namesize > 65536 {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+			filesize, err := parseOct(65, 76)
+			if err != nil {
+				return cpioHeader{}, false, vfs.ErrCorruptArchive
+			}
+
+			nameBuf := make([]byte, namesize)
+			if _, err := io.ReadFull(s.r, nameBuf); err != nil {
+				return cpioHeader{}, false, err
+			}
+			hdr = cpioHeader{
+				mode:     uint32(mode),
+				uid:      int(uid),
+				gid:      int(gid),
+				mtime:    int64(mtime),
+				filesize: int64(filesize),
+				dataPad:  0, // POSIX odc has no 4-byte alignment padding
+				name:     strings.TrimRight(string(nameBuf), "\x00"),
+				variant:  "CPIO/odc",
+			}
+
+		default:
+			return cpioHeader{}, false, vfs.ErrCorruptArchive
+		}
+
+		if hdr.name == trailerName {
+			if err := s.skipBytes(hdr.filesize + hdr.dataPad); err != nil {
+				return cpioHeader{}, false, err
+			}
+			s.seenTrailer = true
+			continue
+		}
+		s.seenTrailer = false
+		return hdr, false, nil
+	}
 }
 
 func align4(n int64) int64 {
@@ -284,6 +484,15 @@ func align4(n int64) int64 {
 
 func cpioModeToFSMode(raw uint32) fs.FileMode {
 	perm := fs.FileMode(raw & 0o777)
+	if raw&0o4000 != 0 {
+		perm |= fs.ModeSetuid
+	}
+	if raw&0o2000 != 0 {
+		perm |= fs.ModeSetgid
+	}
+	if raw&0o1000 != 0 {
+		perm |= fs.ModeSticky
+	}
 	switch raw & 0o170000 {
 	case 0o040000:
 		return perm | fs.ModeDir
@@ -296,6 +505,129 @@ func cpioModeToFSMode(raw uint32) fs.FileMode {
 	}
 }
 
+type cpioBufferedReadSeeker struct {
+	src    io.ReaderAt
+	size   int64
+	pos    int64
+	buf    []byte
+	bufOff int64
+	bufLen int
+}
+
+func newCPIOBufferedReadSeeker(src io.ReaderAt, size int64) *cpioBufferedReadSeeker {
+	return &cpioBufferedReadSeeker{
+		src:    src,
+		size:   size,
+		buf:    vfs.GetLargeBuf(),
+		bufOff: -1,
+	}
+}
+
+func (b *cpioBufferedReadSeeker) release() {
+	if b.buf != nil {
+		vfs.PutLargeBuf(b.buf)
+		b.buf = nil
+	}
+}
+
+func (b *cpioBufferedReadSeeker) Pos() int64 { return b.pos }
+
+func (b *cpioBufferedReadSeeker) ReadByte() (byte, error) {
+	if b.pos >= b.size {
+		return 0, io.EOF
+	}
+	if b.bufOff >= 0 && b.pos >= b.bufOff && b.pos < b.bufOff+int64(b.bufLen) {
+		ch := b.buf[b.pos-b.bufOff]
+		b.pos++
+		return ch, nil
+	}
+	var one [1]byte
+	n, err := b.Read(one[:])
+	if n == 1 {
+		return one[0], nil
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	return 0, err
+}
+
+func (b *cpioBufferedReadSeeker) Read(p []byte) (int, error) {
+	if b.pos >= b.size {
+		return 0, io.EOF
+	}
+	if b.bufOff >= 0 && b.pos >= b.bufOff && b.pos < b.bufOff+int64(b.bufLen) {
+		rel := int(b.pos - b.bufOff)
+		n := copy(p, b.buf[rel:b.bufLen])
+		b.pos += int64(n)
+		return n, nil
+	}
+	rem := b.size - b.pos
+	if int64(len(p)) >= int64(len(b.buf)) {
+		toRead := min(int64(len(p)), rem)
+		n, err := b.src.ReadAt(p[:toRead], b.pos)
+		b.pos += int64(n)
+		if n > 0 && errors.Is(err, io.EOF) && b.pos < b.size {
+			err = nil
+		}
+		return n, err
+	}
+	fillMax := min(int64(len(b.buf)), rem)
+	n, err := b.src.ReadAt(b.buf[:fillMax], b.pos)
+	if n > 0 {
+		b.bufOff = b.pos
+		b.bufLen = n
+		copied := copy(p, b.buf[:n])
+		b.pos += int64(copied)
+		return copied, nil
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	return 0, err
+}
+
+func (b *cpioBufferedReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = b.pos + offset
+	case io.SeekEnd:
+		next = b.size + offset
+	default:
+		return b.pos, errors.New("cpio: invalid seek whence")
+	}
+	if next < 0 {
+		return b.pos, errors.New("cpio: negative seek offset")
+	}
+	if next > b.size {
+		return b.pos, io.ErrUnexpectedEOF
+	}
+	b.pos = next
+	return b.pos, nil
+}
+
+type pooledCPIOBufCloser struct {
+	br     *bufio.Reader
+	closer io.Closer
+}
+
+func (p *pooledCPIOBufCloser) Close() error {
+	var err error
+	if p.closer != nil {
+		err = p.closer.Close()
+		p.closer = nil
+	}
+	if p.br != nil {
+		p.br.Reset(nil)
+		cpioBufioPool.Put(p.br)
+		p.br = nil
+	}
+	return err
+}
+
 type archiveReader struct {
 	src         io.ReaderAt
 	size        int64
@@ -304,44 +636,49 @@ type archiveReader struct {
 	entries     []vfs.Entry
 }
 
-func (r *archiveReader) openStream() (io.Reader, io.Closer, error) {
-	if r.streamCodec == nil {
-		sec := io.NewSectionReader(r.src, 0, r.size)
-		return sec, io.NopCloser(sec), nil
-	}
+func (r *archiveReader) openCompressedStream() (*bufio.Reader, io.Closer, error) {
+	var rc io.ReadCloser
+	var err error
 	if raCodec, ok := r.streamCodec.(codec.RandomAccessStreamCodec); ok && r.concurrency != 1 {
-		rc, err := raCodec.NewReaderAt(r.src, r.size, r.concurrency)
-		if err != nil {
-			return nil, nil, err
-		}
-		return rc, rc, nil
+		rc, err = raCodec.NewReaderAt(r.src, r.size, r.concurrency)
+	} else {
+		sec := io.NewSectionReader(r.src, 0, r.size)
+		rc, err = r.streamCodec.NewReader(sec, r.concurrency)
 	}
-	sec := io.NewSectionReader(r.src, 0, r.size)
-	rc, err := r.streamCodec.NewReader(sec, r.concurrency)
 	if err != nil {
 		return nil, nil, err
 	}
-	return rc, rc, nil
+	br := cpioBufioPool.Get().(*bufio.Reader)
+	br.Reset(rc)
+	return br, &pooledCPIOBufCloser{br: br, closer: rc}, nil
 }
 
 func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) error {
-	sr, closer, err := r.openStream()
-	if err != nil {
-		return err
+	var (
+		scanner *cpioScanner
+		rawRS   *cpioBufferedReadSeeker
+		cleanup func()
+	)
+	if r.streamCodec == nil {
+		rawRS = newCPIOBufferedReadSeeker(r.src, r.size)
+		scanner = &cpioScanner{r: rawRS}
+		cleanup = rawRS.release
+	} else {
+		br, closer, err := r.openCompressedStream()
+		if err != nil {
+			return err
+		}
+		scanner = &cpioScanner{r: br}
+		cleanup = func() { _ = closer.Close() }
 	}
-	defer closer.Close()
-
-	method := "CPIO/newc"
-	if r.streamCodec != nil {
-		method = "CPIO/" + strings.ToUpper(r.streamCodec.ID())
-	}
+	defer cleanup()
 
 	var list []vfs.Entry
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		hdr, isEnd, err := readNextCPIOHeader(sr)
+		hdr, isEnd, err := scanner.nextHeader()
 		if errors.Is(err, io.EOF) || isEnd {
 			break
 		}
@@ -349,22 +686,27 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			return err
 		}
 
+		var dataOffset int64
+		if rawRS != nil {
+			dataOffset = rawRS.Pos()
+			if dataOffset+hdr.filesize > r.size {
+				return vfs.ErrCorruptArchive
+			}
+		}
+
 		mode := cpioModeToFSMode(hdr.mode)
 		var linkTarget string
-		dataPad := align4(hdr.filesize) - hdr.filesize
 		if mode&fs.ModeSymlink != 0 && hdr.filesize > 0 && hdr.filesize <= 4096 {
 			tb := make([]byte, hdr.filesize)
-			if _, err := io.ReadFull(sr, tb); err != nil {
+			if _, err := io.ReadFull(scanner.r, tb); err != nil {
 				return err
 			}
 			linkTarget = string(tb)
-			if dataPad > 0 {
-				_, _ = io.CopyN(io.Discard, sr, dataPad)
-			}
-		} else if hdr.filesize+dataPad > 0 {
-			if _, err := io.CopyN(io.Discard, sr, hdr.filesize+dataPad); err != nil {
+			if err := scanner.skipBytes(hdr.dataPad); err != nil {
 				return err
 			}
+		} else if err := scanner.skipBytes(hdr.filesize + hdr.dataPad); err != nil {
+			return err
 		}
 
 		clean := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(hdr.name, "\\", "/"), "./"), "/")
@@ -379,6 +721,16 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 		if mode&fs.ModeSymlink != 0 {
 			uncomp = 0
 		}
+
+		method := hdr.variant
+		compSize := uncomp
+		physOff := dataOffset
+		if r.streamCodec != nil {
+			method = "CPIO/" + strings.ToUpper(r.streamCodec.ID())
+			compSize = -1
+			physOff = int64(len(list))
+		}
+
 		list = append(list, vfs.Entry{
 			ID:               vfs.EntryID(len(list)),
 			StreamID:         0,
@@ -386,8 +738,8 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 			Path:             clean,
 			LinkTarget:       linkTarget,
 			UncompressedSize: uncomp,
-			CompressedSize:   -1,
-			PhysicalOffset:   int64(len(list)),
+			CompressedSize:   compSize,
+			PhysicalOffset:   physOff,
 			ModTime:          time.Unix(hdr.mtime, 0),
 			Mode:             mode,
 			UID:              hdr.uid,
@@ -407,12 +759,16 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 }
 
 func (r *archiveReader) Caps() vfs.ReaderCaps {
-	fid := "cpio"
-	if r.streamCodec != nil {
-		fid = "cpio." + r.streamCodec.ID()
+	if r.streamCodec == nil {
+		return vfs.ReaderCaps{
+			FormatID:        "cpio",
+			Topology:        vfs.TopologyRandomAccess,
+			VolumeCount:     1,
+			SupportsFastIdx: true,
+		}
 	}
 	return vfs.ReaderCaps{
-		FormatID:    fid,
+		FormatID:    "cpio." + r.streamCodec.ID(),
 		Topology:    vfs.TopologySequential,
 		VolumeCount: 1,
 	}
@@ -430,41 +786,44 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	if int(id) >= len(r.entries) {
 		return nil, vfs.ErrEntryNotFound
 	}
-	sr, closer, err := r.openStream()
+	e := &r.entries[id]
+	if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if r.streamCodec == nil {
+		return io.NopCloser(io.NewSectionReader(r.src, e.PhysicalOffset, e.UncompressedSize)), nil
+	}
+
+	br, closer, err := r.openCompressedStream()
 	if err != nil {
 		return nil, err
 	}
+	scanner := &cpioScanner{r: br}
 	var cur vfs.EntryID
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = closer.Close()
 			return nil, err
 		}
-		hdr, isEnd, err := readNextCPIOHeader(sr)
+		hdr, isEnd, err := scanner.nextHeader()
 		if err != nil || isEnd {
 			_ = closer.Close()
 			return nil, vfs.ErrEntryNotFound
 		}
 		clean := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(hdr.name, "\\", "/"), "./"), "/")
 		if clean == "" || clean == "." {
-			skip := align4(hdr.filesize)
-			if skip > 0 {
-				_, _ = io.CopyN(io.Discard, sr, skip)
-			}
+			_ = scanner.skipBytes(hdr.filesize + hdr.dataPad)
 			continue
 		}
 		if cur == id {
 			return &cpioLimitCloser{
-				Reader: io.LimitReader(sr, hdr.filesize),
+				Reader: io.LimitReader(br, hdr.filesize),
 				Closer: closer,
 			}, nil
 		}
-		skip := align4(hdr.filesize)
-		if skip > 0 {
-			if _, err := io.CopyN(io.Discard, sr, skip); err != nil {
-				_ = closer.Close()
-				return nil, err
-			}
+		if err := scanner.skipBytes(hdr.filesize + hdr.dataPad); err != nil {
+			_ = closer.Close()
+			return nil, err
 		}
 		cur++
 	}
@@ -476,6 +835,35 @@ type cpioLimitCloser struct {
 }
 
 func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if r.streamCodec == nil {
+		if len(targets) == 0 {
+			targets = make([]vfs.EntryID, len(r.entries))
+			for i := range r.entries {
+				targets[i] = vfs.EntryID(i)
+			}
+		}
+		for _, id := range targets {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if int(id) >= len(r.entries) {
+				continue
+			}
+			e := r.entries[id]
+			if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
+				if err := sink.ConsumeEntry(ctx, &e, nil); err != nil {
+					return err
+				}
+				continue
+			}
+			sec := io.NewSectionReader(r.src, e.PhysicalOffset, e.UncompressedSize)
+			if err := sink.ConsumeEntry(ctx, &e, sec); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	wantAll := len(targets) == 0
 	var sorted []vfs.EntryID
 	if !wantAll {
@@ -483,12 +871,13 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		slices.Sort(sorted)
 	}
 
-	sr, closer, err := r.openStream()
+	br, closer, err := r.openCompressedStream()
 	if err != nil {
 		return err
 	}
 	defer closer.Close()
 
+	scanner := &cpioScanner{r: br}
 	var (
 		curID vfs.EntryID
 		pos   int
@@ -500,7 +889,7 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		if !wantAll && pos >= len(sorted) {
 			break
 		}
-		hdr, isEnd, err := readNextCPIOHeader(sr)
+		hdr, isEnd, err := scanner.nextHeader()
 		if errors.Is(err, io.EOF) || isEnd {
 			break
 		}
@@ -509,10 +898,7 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		}
 		clean := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(hdr.name, "\\", "/"), "./"), "/")
 		if clean == "" || clean == "." {
-			skip := align4(hdr.filesize)
-			if skip > 0 {
-				_, _ = io.CopyN(io.Discard, sr, skip)
-			}
+			_ = scanner.skipBytes(hdr.filesize + hdr.dataPad)
 			continue
 		}
 
@@ -527,32 +913,29 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			}
 		}
 
-		dataPad := align4(hdr.filesize) - hdr.filesize
 		if matched && int(curID) < len(r.entries) {
 			entry := r.entries[curID]
 			if entry.Mode.IsRegular() {
-				lim := &countingLimitReader{r: sr, rem: hdr.filesize}
+				lim := &countingLimitReader{r: br, rem: hdr.filesize}
 				if err := sink.ConsumeEntry(ctx, &entry, lim); err != nil {
 					return err
 				}
 				if lim.rem > 0 {
-					_, _ = io.CopyN(io.Discard, sr, lim.rem)
+					_ = scanner.skipBytes(lim.rem)
 				}
 			} else {
 				if hdr.filesize > 0 {
-					_, _ = io.CopyN(io.Discard, sr, hdr.filesize)
+					_ = scanner.skipBytes(hdr.filesize)
 				}
 				if err := sink.ConsumeEntry(ctx, &entry, nil); err != nil {
 					return err
 				}
 			}
-			if dataPad > 0 {
-				_, _ = io.CopyN(io.Discard, sr, dataPad)
+			if hdr.dataPad > 0 {
+				_ = scanner.skipBytes(hdr.dataPad)
 			}
-		} else if hdr.filesize+dataPad > 0 {
-			if _, err := io.CopyN(io.Discard, sr, hdr.filesize+dataPad); err != nil {
-				return err
-			}
+		} else if err := scanner.skipBytes(hdr.filesize + hdr.dataPad); err != nil {
+			return err
 		}
 		curID++
 	}

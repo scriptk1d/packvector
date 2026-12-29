@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/scriptk1d/nothing/badge"
+	"github.com/scriptk1d/nothing/code"
 	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
@@ -142,9 +143,11 @@ func (wb *Workbench) renderEncryptConvertModal() {
 									ui.Column().Style(s.Gap(4)).Children(func() {
 										ui.Text(wb.tPeek("enc.speed")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 										renderSquareSegmented([]input.SegmentOption{
-											{Key: "fast", Label: wb.tPeek("pack.speed.fast")},
-											{Key: "balanced", Label: wb.tPeek("pack.speed.balanced")},
-											{Key: "ultra", Label: wb.tPeek("pack.speed.ultra")},
+											{Key: "store", Label: wb.tPeek("settings.speed.store")},
+											{Key: "fast", Label: wb.tPeek("settings.speed.fast")},
+											{Key: "balanced", Label: wb.tPeek("settings.speed.balanced")},
+											{Key: "maximum", Label: wb.tPeek("settings.speed.maximum")},
+											{Key: "ultra", Label: wb.tPeek("settings.speed.ultra")},
 										}, wb.EncryptSpeed, nil)
 									})
 									ui.Column().Style(s.Gap(4)).Children(func() {
@@ -154,6 +157,8 @@ func (wb *Workbench) renderEncryptConvertModal() {
 											{Key: "100M", Label: "100M"},
 											{Key: "700M", Label: "700M"},
 											{Key: "2G", Label: "2G"},
+											{Key: "4092M", Label: "4092M"},
+											{Key: "4480M", Label: "4480M"},
 										}, wb.EncryptSplitSize, func(v string) {
 											if v != "0" {
 												wb.EncryptInPlace.Set(false)
@@ -180,13 +185,62 @@ func (wb *Workbench) renderEncryptConvertModal() {
 											renderSquareSwitch(wb.EncryptEnablePwd, wb.tPeek("enc.pwd_switch"), nil)
 										})
 										if wb.EncryptEnablePwd.Get() {
-											input.Password(wb.EncryptPassword, input.PasswordOptions{
-												Placeholder: wb.tPeek("enc.pwd_placeholder"),
-												AutoFocus:   true,
-												OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
-												OnSubmit: func() {
-													wb.ExecuteEncryptConvertModal()
-												},
+											ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+												ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+													input.Password(wb.EncryptPassword, input.PasswordOptions{
+														Placeholder: wb.tPeek("enc.pwd_placeholder"),
+														AutoFocus:   true,
+														OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+														OnSubmit: func() {
+															wb.ExecuteEncryptConvertModal()
+														},
+													})
+												})
+												ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+													input.Password(wb.EncryptPasswordConfirm, input.PasswordOptions{
+														Placeholder: wb.tPeek("enc.pwd_placeholder") + " (Confirm)",
+														OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+														OnSubmit: func() {
+															wb.ExecuteEncryptConvertModal()
+														},
+													})
+												})
+											})
+											ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Justify(s.End)).Children(func() {
+												if entries := wb.PasswordBook.Get(); len(entries) > 0 {
+													ui.ButtonBase().
+														Label("Pick Saved Encrypt Password").
+														PopoverMenu(func(m *ui.Menu) {
+															applySquareMenuTheme(m)
+															for _, pe := range entries {
+																entryCopy := pe
+																lbl := entryCopy.Label
+																if lbl == "" {
+																	lbl = "Saved Password"
+																}
+																m.Item(lbl).OnClick(func() {
+																	wb.EncryptPassword.Set(entryCopy.Password)
+																	wb.EncryptPasswordConfirm.Set(entryCopy.Password)
+																})
+															}
+														}).
+														Style(
+															s.Height(24), s.Padding(0, 8), s.Radius(0),
+															s.Align(s.Center), s.Justify(s.Center),
+															s.Background(s.Palette.Background),
+															s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong),
+															s.TextColor(s.Palette.Text),
+															s.Cursor(s.CursorPointer),
+														).
+														Children(func() {
+															ui.Text(wb.tPeek("pwdbook.pick")).Style(s.FontSize(10), s.FontWeight(s.Medium))
+														})
+												}
+												if curPwd := wb.EncryptPassword.Get(); len(curPwd) >= 4 {
+													renderSquareToolbarButton(wb.tPeek("pwdbook.save_this"), wb.tPeek("pwdbook.save_this"), icons.Lock, false, func() {
+														wb.AddPasswordBookEntry("Encrypt", wb.EncryptPassword.Peek(), true)
+													})
+												}
 											})
 										} else {
 											ui.Text(wb.tPeek("enc.pwd_unchecked")).
@@ -452,7 +506,7 @@ func (wb *Workbench) renderArchiveInfoModal() {
 									})
 								}
 
-								// Archive Comment Editor (supported on writable ZIP archives)
+								// Multiline Archive Comment Editor (editable on writable ZIP archives)
 								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 										ui.Text(wb.tPeek("info.comment")).
@@ -461,9 +515,23 @@ func (wb *Workbench) renderArchiveInfoModal() {
 											badge.Pill(wb.tPeek("info.editable"), badge.ToneAccent)
 										}
 									})
-									input.Text(wb.InfoCommentInput, input.TextOptions{
-										Placeholder: wb.tPeek("info.comment_placeholder"),
-										OuterStyle:  []s.Attr{s.Radius(0)},
+									edOpts := code.DefaultEditorOptions("txt")
+									edOpts.Height = 84
+									edOpts.SoftWrap = true
+									edOpts.HideLineNums = true
+									edOpts.ShowToolbar = false
+									edOpts.ShowStatusBar = false
+									edOpts.ShowMinimap = false
+									edOpts.ReadOnly = !(info.WritableInPlace && info.FormatID == "ZIP")
+									edOpts.Placeholder = wb.tPeek("info.comment_placeholder")
+									commentEd := code.NewEditorState(wb.InfoCommentInput.Peek(), edOpts)
+									code.BindEditorSignal(commentEd, wb.InfoCommentInput, nil)
+									ui.Box().Style(
+										s.Width(s.Fill), s.Radius(0),
+										s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong),
+										s.Background(s.Palette.Background),
+									).Children(func() {
+										code.Editor(commentEd, edOpts)
 									})
 								})
 							})

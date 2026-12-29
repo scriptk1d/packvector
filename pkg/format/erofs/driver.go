@@ -533,6 +533,12 @@ func (er *erofsReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadClos
 }
 
 func (er *erofsReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if len(targets) == 0 {
+		targets = make([]vfs.EntryID, len(er.entries))
+		for i := range er.entries {
+			targets[i] = vfs.EntryID(i)
+		}
+	}
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {
 			return err

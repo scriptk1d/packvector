@@ -88,7 +88,7 @@ type isoReader struct {
 	blockSize int64
 	comment   string
 	entries   []vfs.Entry
-	extents   []isoExtent
+	extents   [][]isoExtent
 }
 
 type isoExtent struct {
@@ -246,6 +246,13 @@ func (ir *isoReader) walkDir(
 		return err
 	}
 
+	var (
+		pendingExts  []isoExtent
+		pendingSize  int64
+		pendingPath  string
+		multiStarted bool
+	)
+
 	pos := 0
 	for pos < len(buf) {
 		if len(ir.entries) >= maxEntriesLimit {
@@ -277,6 +284,7 @@ func (ir *isoReader) walkDir(
 		}
 
 		isDir := rec.flags&0x02 != 0
+		isMultiExtent := !isDir && rec.flags&0x80 != 0
 		name := decodeISOName(rec, useJoliet, isDir)
 		if name == "" || name == "." || name == ".." {
 			continue
@@ -289,6 +297,39 @@ func (ir *isoReader) walkDir(
 		fullPath = path.Clean(fullPath)
 		if isDir && !strings.HasSuffix(fullPath, "/") {
 			fullPath += "/"
+		}
+
+		dataOffset := int64(rec.extentLBA) * ir.blockSize
+		extLen := int64(rec.dataLen)
+		if isMultiExtent {
+			if !multiStarted || pendingPath != fullPath {
+				pendingExts = nil
+				pendingSize = 0
+				pendingPath = fullPath
+				multiStarted = true
+			}
+			pendingExts = append(pendingExts, isoExtent{offset: dataOffset, length: extLen})
+			pendingSize += extLen
+			continue
+		}
+
+		var entryExts []isoExtent
+		fileSize := extLen
+		if multiStarted && pendingPath == fullPath {
+			pendingExts = append(pendingExts, isoExtent{offset: dataOffset, length: extLen})
+			pendingSize += extLen
+			entryExts = pendingExts
+			fileSize = pendingSize
+			pendingExts = nil
+			pendingSize = 0
+			pendingPath = ""
+			multiStarted = false
+		} else {
+			multiStarted = false
+			pendingExts = nil
+			pendingSize = 0
+			pendingPath = ""
+			entryExts = []isoExtent{{offset: dataOffset, length: extLen}}
 		}
 
 		mode := fs.FileMode(0o644)
@@ -307,10 +348,9 @@ func (ir *isoReader) walkDir(
 			fullPath = strings.TrimSuffix(fullPath, "/")
 		}
 
-		dataOffset := int64(rec.extentLBA) * ir.blockSize
-		fileSize := int64(rec.dataLen)
 		if isDir || rec.rrSymlink != "" {
 			fileSize = 0
+			entryExts = []isoExtent{{offset: dataOffset, length: 0}}
 		}
 
 		var eFlags vfs.EntryFlags
@@ -333,17 +373,14 @@ func (ir *isoReader) walkDir(
 			Path:             fullPath,
 			UncompressedSize: fileSize,
 			CompressedSize:   fileSize,
-			PhysicalOffset:   dataOffset,
+			PhysicalOffset:   entryExts[0].offset,
 			Mode:             mode,
 			ModTime:          rec.modTime,
 			Method:           method,
 			Flags:            eFlags,
 			LinkTarget:       rec.rrSymlink,
 		})
-		ir.extents = append(ir.extents, isoExtent{
-			offset: dataOffset,
-			length: fileSize,
-		})
+		ir.extents = append(ir.extents, entryExts)
 
 		if onIndexed != nil && len(ir.entries)&0x3ff == 0 {
 			onIndexed(len(ir.entries))
@@ -564,12 +601,29 @@ func (ir *isoReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	if e.IsDir() || e.IsSymlink() {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	ext := ir.extents[id]
-	if ext.offset < 0 || ext.offset > ir.size {
-		return nil, vfs.ErrCorruptArchive
+	exts := ir.extents[id]
+	if len(exts) == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	avail := min(ext.length, ir.size-ext.offset)
-	return io.NopCloser(io.NewSectionReader(ir.r, ext.offset, max(avail, 0))), nil
+	if len(exts) == 1 {
+		ext := exts[0]
+		if ext.offset < 0 || ext.offset > ir.size {
+			return nil, vfs.ErrCorruptArchive
+		}
+		avail := min(ext.length, ir.size-ext.offset)
+		return io.NopCloser(io.NewSectionReader(ir.r, ext.offset, max(avail, 0))), nil
+	}
+	readers := make([]io.Reader, 0, len(exts))
+	for _, ext := range exts {
+		if ext.offset < 0 || ext.offset > ir.size {
+			return nil, vfs.ErrCorruptArchive
+		}
+		avail := min(ext.length, ir.size-ext.offset)
+		if avail > 0 {
+			readers = append(readers, io.NewSectionReader(ir.r, ext.offset, avail))
+		}
+	}
+	return io.NopCloser(io.MultiReader(readers...)), nil
 }
 
 func (ir *isoReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {

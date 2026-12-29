@@ -28,6 +28,7 @@ const (
 	maxDataShards   int    = 200
 	maxTotalShards  int    = 255
 	minShardBytes   int64  = 4 << 10
+	maxShardBytes   int64  = 64 << 30
 	stripeChunkSize int    = 64 << 10 // L2-cache-friendly stripe size for AVX2/NEON GF(2^8)
 )
 
@@ -108,7 +109,7 @@ func chooseGeometry(origSize int64, redundancyPct int) (k, m int, shardSize int6
 		return 1, 1, minShardBytes
 	}
 
-	// Pick K so small files still get multiple recoverable shards and large files stay <= 200 shards.
+	// Pick K so small files still get multiple recoverable shards and >1 GiB archives scale up to 200 shards.
 	switch {
 	case origSize <= 64<<10:
 		k = 4
@@ -118,15 +119,13 @@ func chooseGeometry(origSize int64, redundancyPct int) (k, m int, shardSize int6
 		k = 40
 	case origSize <= 128<<20:
 		k = 80
-	default:
+	case origSize <= 1<<30:
 		k = 160
+	default:
+		k = maxDataShards
 	}
 	if k > maxDataShards {
 		k = maxDataShards
-	}
-	m = max((k*redundancyPct+99)/100, 1)
-	if k+m > maxTotalShards {
-		m = maxTotalShards - k
 	}
 
 	shardSize = (origSize + int64(k) - 1) / int64(k)
@@ -134,6 +133,14 @@ func chooseGeometry(origSize int64, redundancyPct int) (k, m int, shardSize int6
 	shardSize = (shardSize + 63) &^ 63
 	if shardSize < 64 {
 		shardSize = 64
+	}
+	if k > 1 && origSize <= int64(k-1)*shardSize {
+		k = max(int((origSize+shardSize-1)/shardSize), 1)
+	}
+
+	m = max((k*redundancyPct+99)/100, 1)
+	if k+m > maxTotalShards {
+		m = maxTotalShards - k
 	}
 	return k, m, shardSize
 }
@@ -390,7 +397,7 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 	}, nil
 }
 
-// Verify checks every data and parity shard's SHA-256 digest and reports repairability.
+// Verify checks every data and parity shard's SHA-256 digest in parallel across CPU cores and reports repairability.
 func Verify(ctx context.Context, archivePath, recPath string) (VerifyReport, error) {
 	recFile, err := os.Open(recPath)
 	if err != nil {
@@ -412,6 +419,58 @@ func Verify(ctx context.Context, archivePath, recPath string) (VerifyReport, err
 		}
 	}
 
+	recStat, _ := recFile.Stat()
+	recSize := int64(0)
+	if recStat != nil {
+		recSize = recStat.Size()
+	}
+
+	totalShards := hdr.DataShards + hdr.ParityShards
+	healthy := make([]bool, totalShards)
+	workers := min(max(runtime.GOMAXPROCS(0), 1), max(totalShards, 1))
+	jobCh := make(chan int, totalShards)
+	for idx := range totalShards {
+		jobCh <- idx
+	}
+	close(jobCh)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, min(hdr.ShardSize, 256<<10))
+			for idx := range jobCh {
+				if ctx.Err() != nil {
+					return
+				}
+				if idx < hdr.DataShards {
+					if arcErr != nil {
+						continue
+					}
+					h, hErr := hashShardFromReader(ctx, arcFile, min(arcSize, hdr.OriginalSize), int64(idx)*hdr.ShardSize, hdr.ShardSize, buf)
+					if hErr == nil && h == hdr.ShardHashes[idx] {
+						healthy[idx] = true
+					}
+				} else {
+					p := idx - hdr.DataShards
+					off := hdr.ParityOffset + int64(p)*hdr.ShardSize
+					if off+hdr.ShardSize > recSize {
+						continue
+					}
+					h, hErr := hashShardFromReader(ctx, recFile, recSize, off, hdr.ShardSize, buf)
+					if hErr == nil && h == hdr.ShardHashes[idx] {
+						healthy[idx] = true
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return VerifyReport{}, err
+	}
+
 	rep := VerifyReport{
 		OriginalSize:   hdr.OriginalSize,
 		DataShards:     hdr.DataShards,
@@ -419,52 +478,87 @@ func Verify(ctx context.Context, archivePath, recPath string) (VerifyReport, err
 		ShardSize:      hdr.ShardSize,
 		OriginalSHA256: hdr.OriginalSHA256,
 	}
-
-	buf := make([]byte, min(hdr.ShardSize, 256<<10))
 	for s := range hdr.DataShards {
-		if err := ctx.Err(); err != nil {
-			return VerifyReport{}, err
-		}
-		if arcErr != nil {
-			rep.DamagedData = append(rep.DamagedData, s)
-			continue
-		}
-		h := hashShardFromReader(arcFile, arcSize, int64(s)*hdr.ShardSize, hdr.ShardSize, buf)
-		if h == hdr.ShardHashes[s] {
+		if healthy[s] {
 			rep.HealthyData++
 		} else {
 			rep.DamagedData = append(rep.DamagedData, s)
 		}
 	}
-
-	recStat, _ := recFile.Stat()
-	recSize := int64(0)
-	if recStat != nil {
-		recSize = recStat.Size()
-	}
 	for p := range hdr.ParityShards {
-		if err := ctx.Err(); err != nil {
-			return VerifyReport{}, err
-		}
-		off := hdr.ParityOffset + int64(p)*hdr.ShardSize
-		if off+hdr.ShardSize > recSize {
-			rep.DamagedParity = append(rep.DamagedParity, p)
-			continue
-		}
-		h := hashShardFromReader(recFile, recSize, off, hdr.ShardSize, buf)
-		if h == hdr.ShardHashes[hdr.DataShards+p] {
+		if healthy[hdr.DataShards+p] {
 			rep.HealthyParity++
 		} else {
 			rep.DamagedParity = append(rep.DamagedParity, p)
 		}
 	}
-
 	rep.Repairable = (rep.HealthyData + rep.HealthyParity) >= hdr.DataShards
 	return rep, nil
 }
 
-// Repair reconstructs all damaged/missing data shards using SIMD Reed-Solomon decoding,
-// verifies the reconstructed file's SHA-256 against the original, and writes outputPath atomically.
+type rsDecodePool struct {
+	wCount  int
+	stepChs []chan int
+	doneCh  chan struct{}
+}
+
+func newRSDecodePool(workers int, missing []int, k int, invMat [][]byte, inStripes, recovered [][]byte) *rsDecodePool {
+	if len(missing) == 0 {
+		return nil
+	}
+	wCount := min(max(workers, 1), len(missing))
+	pool := &rsDecodePool{
+		wCount:  wCount,
+		stepChs: make([]chan int, wCount),
+		doneCh:  make(chan struct{}, wCount),
+	}
+	for w := range wCount {
+		ch := make(chan int, 1)
+		pool.stepChs[w] = ch
+		workerID := w
+		go func() {
+			for stripeLen := range ch {
+				for idx := workerID; idx < len(missing); idx += wCount {
+					targetDataShard := missing[idx]
+					decodeRow := invMat[targetDataShard]
+					dst := recovered[idx][:stripeLen]
+					clear(dst)
+					for j := range k {
+						gfMulAddSlice(dst, inStripes[j][:stripeLen], decodeRow[j])
+					}
+				}
+				pool.doneCh <- struct{}{}
+			}
+		}()
+	}
+	return pool
+}
+
+func (p *rsDecodePool) DecodeStripe(stripeLen int) {
+	if p == nil {
+		return
+	}
+	for _, ch := range p.stepChs {
+		ch <- stripeLen
+	}
+	for range p.wCount {
+		<-p.doneCh
+	}
+}
+
+func (p *rsDecodePool) Close() {
+	if p == nil {
+		return
+	}
+	for _, ch := range p.stepChs {
+		close(ch)
+	}
+}
+
+// Repair reconstructs all damaged/missing data shards using SIMD Reed-Solomon decoding
+// and verifies the reconstructed file's SHA-256 against the original. When repairing in-place
+// (outputPath == archivePath) and the existing archive size is >= OriginalSize, only damaged
+// shards are patched in place without requiring 2x temporary disk space.
 func Repair(ctx context.Context, archivePath, recPath, outputPath string) (RepairReport, error) {
 	start := time.Now()
 	if outputPath == "" {
@@ -493,7 +587,11 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 	arcFile, arcErr := os.Open(archivePath)
 	var arcSize int64
 	if arcErr == nil {
-		defer arcFile.Close()
+		defer func() {
+			if arcFile != nil {
+				_ = arcFile.Close()
+			}
+		}()
 		if st, sErr := arcFile.Stat(); sErr == nil {
 			arcSize = st.Size()
 		}
@@ -540,6 +638,113 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 		return RepairReport{}, err
 	}
 
+	workers := max(runtime.GOMAXPROCS(0), 1)
+	missingData := vRep.DamagedData
+	inPlace := filepath.Clean(outputPath) == filepath.Clean(archivePath) && arcErr == nil && arcSize >= hdr.OriginalSize
+
+	// Pre-allocate stripe buffers and persistent worker goroutines once across the entire repair.
+	maxStripe := int(min(int64(stripeChunkSize), hdr.ShardSize))
+	inStripes := make([][]byte, k)
+	for i := range k {
+		inStripes[i] = make([]byte, maxStripe)
+	}
+	recovered := make([][]byte, len(missingData))
+	for i := range missingData {
+		recovered[i] = make([]byte, maxStripe)
+	}
+	pool := newRSDecodePool(workers, missingData, k, invMat, inStripes, recovered)
+	defer pool.Close()
+
+	loadSurvivingStripes := func(dataSrc io.ReaderAt, dataSize int64, stripeOff int64, stripeLen int) error {
+		for i, shardIdx := range surviving {
+			buf := inStripes[i][:stripeLen]
+			if shardIdx < k {
+				fileOff := int64(shardIdx)*hdr.ShardSize + stripeOff
+				if dataSrc != nil && fileOff < dataSize {
+					toRead := int(min(int64(stripeLen), dataSize-fileOff))
+					n, rErr := dataSrc.ReadAt(buf[:toRead], fileOff)
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						return rErr
+					}
+					if n < stripeLen {
+						clear(buf[n:])
+					}
+				} else {
+					clear(buf)
+				}
+			} else {
+				pIdx := shardIdx - k
+				recOff := hdr.ParityOffset + int64(pIdx)*hdr.ShardSize + stripeOff
+				n, rErr := recFile.ReadAt(buf, recOff)
+				if rErr != nil && !errors.Is(rErr, io.EOF) {
+					return rErr
+				}
+				if n < stripeLen {
+					return ErrInvalidRecord
+				}
+			}
+		}
+		return nil
+	}
+
+	if inPlace {
+		_ = arcFile.Close()
+		arcFile = nil
+
+		rwFile, err := os.OpenFile(archivePath, os.O_RDWR, 0)
+		if err != nil {
+			return RepairReport{}, err
+		}
+		defer rwFile.Close()
+
+		if len(missingData) > 0 {
+			for stripeOff := int64(0); stripeOff < hdr.ShardSize; stripeOff += int64(stripeChunkSize) {
+				if err := ctx.Err(); err != nil {
+					return RepairReport{}, err
+				}
+				stripeLen := int(min(int64(stripeChunkSize), hdr.ShardSize-stripeOff))
+				if err := loadSurvivingStripes(rwFile, min(arcSize, hdr.OriginalSize), stripeOff, stripeLen); err != nil {
+					return RepairReport{}, err
+				}
+				pool.DecodeStripe(stripeLen)
+
+				for idx, targetDataShard := range missingData {
+					outOff := int64(targetDataShard)*hdr.ShardSize + stripeOff
+					if outOff < hdr.OriginalSize {
+						wLen := int(min(int64(stripeLen), hdr.OriginalSize-outOff))
+						if _, err := rwFile.WriteAt(recovered[idx][:wLen], outOff); err != nil {
+							return RepairReport{}, err
+						}
+					}
+				}
+			}
+		}
+
+		if arcSize != hdr.OriginalSize {
+			if err := rwFile.Truncate(hdr.OriginalSize); err != nil {
+				return RepairReport{}, err
+			}
+		}
+
+		gotSHA, err := verifyReaderSHA256(ctx, io.NewSectionReader(rwFile, 0, hdr.OriginalSize), hdr.OriginalSHA256)
+		if err != nil {
+			return RepairReport{}, err
+		}
+		if err := rwFile.Close(); err != nil {
+			return RepairReport{}, err
+		}
+		return RepairReport{
+			ArchivePath:    archivePath,
+			RecordPath:     recPath,
+			OutputPath:     outputPath,
+			RecoveredCount: len(missingData),
+			OriginalSize:   hdr.OriginalSize,
+			OriginalSHA256: gotSHA,
+			SIMDUsed:       simd.Capabilities().PrimarySIMD,
+			Elapsed:        time.Since(start),
+		}, nil
+	}
+
 	tmpOut, err := os.CreateTemp(filepath.Dir(outputPath), ".pvrepair-tmp-*")
 	if err != nil {
 		return RepairReport{}, err
@@ -556,39 +761,18 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 		return RepairReport{}, err
 	}
 
-	workers := max(runtime.GOMAXPROCS(0), 1)
-	missingData := vRep.DamagedData
-
 	// Reconstruct stripe-by-stripe using AVX2/NEON SIMD MulAddGF256!
 	for stripeOff := int64(0); stripeOff < hdr.ShardSize; stripeOff += int64(stripeChunkSize) {
 		if err := ctx.Err(); err != nil {
 			return RepairReport{}, err
 		}
 		stripeLen := int(min(int64(stripeChunkSize), hdr.ShardSize-stripeOff))
-
-		// Load the K surviving stripes.
-		inStripes := make([][]byte, k)
-		for i, shardIdx := range surviving {
-			buf := make([]byte, stripeLen)
-			if shardIdx < k {
-				// Healthy data shard
-				fileOff := int64(shardIdx)*hdr.ShardSize + stripeOff
-				if arcErr == nil && fileOff < arcSize {
-					toRead := int(min(int64(stripeLen), arcSize-fileOff))
-					n, _ := arcFile.ReadAt(buf[:toRead], fileOff)
-					if n < toRead {
-						clear(buf[n:])
-					}
-				}
-			} else {
-				// Healthy parity shard
-				pIdx := shardIdx - k
-				recOff := hdr.ParityOffset + int64(pIdx)*hdr.ShardSize + stripeOff
-				if _, err := recFile.ReadAt(buf, recOff); err != nil && !errors.Is(err, io.EOF) {
-					return RepairReport{}, err
-				}
-			}
-			inStripes[i] = buf
+		var dataSrc io.ReaderAt
+		if arcErr == nil {
+			dataSrc = arcFile
+		}
+		if err := loadSurvivingStripes(dataSrc, min(arcSize, hdr.OriginalSize), stripeOff, stripeLen); err != nil {
+			return RepairReport{}, err
 		}
 
 		// Write healthy data stripes directly to output.
@@ -606,35 +790,7 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 
 		// Reconstruct all missing data shards in parallel via SIMD GF(2^8).
 		if len(missingData) > 0 {
-			recovered := make([][]byte, len(missingData))
-			for idx := range missingData {
-				recovered[idx] = make([]byte, stripeLen)
-			}
-
-			var wg sync.WaitGroup
-			jobCh := make(chan int, len(missingData))
-			for idx := range missingData {
-				jobCh <- idx
-			}
-			close(jobCh)
-
-			wCount := min(workers, len(missingData))
-			wg.Add(wCount)
-			for range wCount {
-				go func() {
-					defer wg.Done()
-					for idx := range jobCh {
-						targetDataShard := missingData[idx]
-						decodeRow := invMat[targetDataShard]
-						dst := recovered[idx]
-						for j := range k {
-							gfMulAddSlice(dst, inStripes[j], decodeRow[j])
-						}
-					}
-				}()
-			}
-			wg.Wait()
-
+			pool.DecodeStripe(stripeLen)
 			for idx, targetDataShard := range missingData {
 				outOff := int64(targetDataShard)*hdr.ShardSize + stripeOff
 				if outOff < hdr.OriginalSize {
@@ -648,17 +804,9 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 	}
 
 	// Verify reconstructed file's full SHA-256 matches original byte-for-byte!
-	if _, err := tmpOut.Seek(0, io.SeekStart); err != nil {
+	gotSHA, err := verifyReaderSHA256(ctx, io.NewSectionReader(tmpOut, 0, hdr.OriginalSize), hdr.OriginalSHA256)
+	if err != nil {
 		return RepairReport{}, err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, tmpOut); err != nil {
-		return RepairReport{}, err
-	}
-	var gotSHA [32]byte
-	copy(gotSHA[:], h.Sum(nil))
-	if !bytes.Equal(gotSHA[:], hdr.OriginalSHA256[:]) {
-		return RepairReport{}, ErrHashMismatch
 	}
 	if err := tmpOut.Close(); err != nil {
 		return RepairReport{}, err
@@ -666,6 +814,7 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 	// Close open source handles before atomic rename so Windows allows in-place replacement.
 	if arcFile != nil {
 		_ = arcFile.Close()
+		arcFile = nil
 	}
 	_ = recFile.Close()
 	if err := os.Rename(tmpPath, outputPath); err != nil {
@@ -683,6 +832,32 @@ func Repair(ctx context.Context, archivePath, recPath, outputPath string) (Repai
 		SIMDUsed:       simd.Capabilities().PrimarySIMD,
 		Elapsed:        time.Since(start),
 	}, nil
+}
+
+func verifyReaderSHA256(ctx context.Context, r io.Reader, want [32]byte) ([32]byte, error) {
+	h := sha256.New()
+	buf := make([]byte, 256<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return [32]byte{}, err
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return [32]byte{}, err
+		}
+	}
+	var got [32]byte
+	copy(got[:], h.Sum(nil))
+	if got != want {
+		return got, ErrHashMismatch
+	}
+	return got, nil
 }
 
 func marshalHeader(h recordHeader) []byte {
@@ -724,7 +899,10 @@ func parseHeader(r io.ReaderAt) (recordHeader, error) {
 	flags := binary.LittleEndian.Uint16(fixed[14:16])
 	origSize := int64(binary.LittleEndian.Uint64(fixed[16:24]))
 	shardSize := int64(binary.LittleEndian.Uint64(fixed[24:32]))
-	if origSize < 0 || shardSize <= 0 || shardSize > 4<<30 {
+	if shardSize <= 0 || shardSize > maxShardBytes {
+		return recordHeader{}, ErrInvalidRecord
+	}
+	if origSize < 0 || origSize > int64(k)*shardSize || (k > 1 && origSize <= int64(k-1)*shardSize) {
 		return recordHeader{}, ErrInvalidRecord
 	}
 	var origSHA [32]byte
@@ -751,17 +929,23 @@ func parseHeader(r io.ReaderAt) (recordHeader, error) {
 	}, nil
 }
 
-func hashShardFromReader(r io.ReaderAt, fileSize, off, shardSize int64, buf []byte) [32]byte {
+func hashShardFromReader(ctx context.Context, r io.ReaderAt, fileSize, off, shardSize int64, buf []byte) ([32]byte, error) {
 	h := sha256.New()
 	rem := shardSize
 	cur := off
 	for rem > 0 {
+		if err := ctx.Err(); err != nil {
+			return [32]byte{}, err
+		}
 		step := int(min(rem, int64(len(buf))))
 		chunk := buf[:step]
 		clear(chunk)
 		if cur < fileSize {
 			avail := int(min(int64(step), fileSize-cur))
-			n, _ := r.ReadAt(chunk[:avail], cur)
+			n, err := r.ReadAt(chunk[:avail], cur)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return [32]byte{}, err
+			}
 			if n < avail {
 				clear(chunk[n:])
 			}
@@ -772,7 +956,7 @@ func hashShardFromReader(r io.ReaderAt, fileSize, off, shardSize int64, buf []by
 	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
-	return out
+	return out, nil
 }
 
 type sha256State struct {

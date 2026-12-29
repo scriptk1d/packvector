@@ -8,12 +8,32 @@ import (
 	"strings"
 )
 
+// supportedArchiveExtensions enumerates all archive, compressed-stream, package,
+// and disk-image extensions (without leading dot) handled by PackVector.
+var supportedArchiveExtensions = []string{
+	"zip", "7z", "rar", "tar",
+	"zst", "tzst", "gz", "tgz", "xz", "txz", "lzma", "tlz",
+	"bz2", "tbz2", "lz4", "br", "s2", "z",
+	"iso", "udf", "hfs", "dmg",
+	"vhd", "vhdx", "qcow2", "vmdk",
+	"cab", "msi", "xar", "pkg",
+	"squashfs", "sqfs", "appimage", "erofs",
+	"deb", "rpm", "cpio", "ar",
+	"lzh", "lha", "arj",
+	"jar", "apk", "001",
+}
+
 var supportedMIMETypes = []string{
 	"application/zip",
+	"application/x-zip-compressed",
+	"application/java-archive",
+	"application/x-java-archive",
+	"application/vnd.android.package-archive",
 	"application/x-tar",
 	"application/x-compressed-tar",
 	"application/x-zstd-compressed-tar",
 	"application/x-xz-compressed-tar",
+	"application/x-lzma-compressed-tar",
 	"application/x-bzip-compressed-tar",
 	"application/x-lz4-compressed-tar",
 	"application/x-7z-compressed",
@@ -22,12 +42,53 @@ var supportedMIMETypes = []string{
 	"application/zstd",
 	"application/gzip",
 	"application/x-xz",
+	"application/x-lzma",
 	"application/x-bzip2",
 	"application/x-lz4",
+	"application/x-brotli",
+	"application/x-compress",
 	"application/x-cpio",
 	"application/x-archive",
 	"application/vnd.debian.binary-package",
 	"application/x-rpm",
+	"application/x-cd-image",
+	"application/x-iso9660-image",
+	"application/vnd.efi.iso",
+	"application/x-udf-image",
+	"application/x-apple-diskimage",
+	"application/x-hfs",
+	"application/x-raw-disk-image",
+	"application/x-vhd-disk",
+	"application/x-vhdx-disk",
+	"application/x-virtualbox-vhd",
+	"application/x-qemu-disk",
+	"application/x-vmdk-disk",
+	"application/x-virtualbox-vmdk",
+	"application/vnd.ms-cab-compressed",
+	"application/x-msi",
+	"application/x-xar",
+	"application/vnd.squashfs",
+	"application/x-iso9660-appimage",
+	"application/vnd.appimage",
+	"application/x-erofs",
+	"application/x-lha",
+	"application/x-lzh-compressed",
+	"application/x-arj",
+	"application/x-generic-split",
+}
+
+// SupportedArchiveExtensions returns a copy of all archive and disk-image extensions (without leading dot).
+func SupportedArchiveExtensions() []string {
+	out := make([]string, len(supportedArchiveExtensions))
+	copy(out, supportedArchiveExtensions)
+	return out
+}
+
+// SupportedMIMETypes returns a copy of all XDG MIME types registered for PackVector archives and disk images.
+func SupportedMIMETypes() []string {
+	out := make([]string, len(supportedMIMETypes))
+	copy(out, supportedMIMETypes)
+	return out
 }
 
 // FreedesktopEntry generates an XDG-compliant .desktop specification providing both

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/scriptk1d/packvector/pkg/format/ar"
+	"github.com/scriptk1d/packvector/pkg/format/arj"
 	"github.com/scriptk1d/packvector/pkg/format/cab"
 	"github.com/scriptk1d/packvector/pkg/format/cfb"
 	"github.com/scriptk1d/packvector/pkg/format/cpio"
@@ -17,10 +18,13 @@ import (
 	"github.com/scriptk1d/packvector/pkg/format/exfat"
 	"github.com/scriptk1d/packvector/pkg/format/ext4"
 	"github.com/scriptk1d/packvector/pkg/format/fat"
+	"github.com/scriptk1d/packvector/pkg/format/hfsplus"
 	"github.com/scriptk1d/packvector/pkg/format/iso"
+	"github.com/scriptk1d/packvector/pkg/format/lzh"
 	"github.com/scriptk1d/packvector/pkg/format/ntfs"
 	"github.com/scriptk1d/packvector/pkg/format/squashfs"
 	"github.com/scriptk1d/packvector/pkg/format/tar"
+	"github.com/scriptk1d/packvector/pkg/format/udf"
 	"github.com/scriptk1d/packvector/pkg/format/xar"
 	"github.com/scriptk1d/packvector/pkg/format/zip"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -74,6 +78,10 @@ func FuzzEXT4Open(f *testing.F)     { fuzzDriver(f, ext4.Driver{}, "fuzz.ext4", 
 func FuzzEROFSOpen(f *testing.F)    { fuzzDriver(f, erofs.Driver{}, "fuzz.erofs", false) }
 func FuzzNTFSOpen(f *testing.F)     { fuzzDriver(f, ntfs.Driver{}, "fuzz.ntfs", false) }
 func FuzzCFBOpen(f *testing.F)      { fuzzDriver(f, cfb.Driver{}, "fuzz.msi", false) }
+func FuzzARJOpen(f *testing.F)      { fuzzDriver(f, arj.Driver{}, "fuzz.arj", false) }
+func FuzzHFSPlusOpen(f *testing.F)  { fuzzDriver(f, hfsplus.Driver{}, "fuzz.hfs", false) }
+func FuzzLZHOpen(f *testing.F)      { fuzzDriver(f, lzh.Driver{}, "fuzz.lzh", false) }
+func FuzzUDFOpen(f *testing.F)      { fuzzDriver(f, udf.Driver{}, "fuzz.iso", false) }
 
 func FuzzVHD(f *testing.F) {
 	f.Add([]byte{})

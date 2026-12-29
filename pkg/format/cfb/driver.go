@@ -222,10 +222,10 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		return nil, vfs.ErrCorruptArchive
 	}
 
-	// Load MiniStream from Root Entry's sector chain (capped at 64 MiB).
+	// Load MiniStream from Root Entry's sector chain (bounded only by archive size).
 	if dirs[0].streamSize > 0 && dirs[0].startSect < fatSect {
-		msCap := min(dirs[0].streamSize, 64<<20)
-		if ms, mErr := cr.readFATChain(dirs[0].startSect, msCap); mErr == nil {
+		msLimit := min(dirs[0].streamSize, opts.Size)
+		if ms, mErr := cr.readFATChain(dirs[0].startSect, msLimit); mErr == nil {
 			cr.miniStream = ms
 		}
 	}
@@ -459,12 +459,67 @@ func (cr *cfbReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	if loc.useMini {
 		return io.NopCloser(bytes.NewReader(cr.readMiniChain(loc.startSect, loc.size))), nil
 	}
-	data, err := cr.readFATChain(loc.startSect, loc.size)
-	if err != nil {
-		return nil, err
-	}
-	return io.NopCloser(bytes.NewReader(data)), nil
+	return &cfbFATStreamReader{
+		cr:      cr,
+		curSect: loc.startSect,
+		rem:     loc.size,
+		seen:    make(map[uint32]bool),
+	}, nil
 }
+
+type cfbFATStreamReader struct {
+	cr      *cfbReader
+	curSect uint32
+	secOff  int64
+	rem     int64
+	steps   int
+	seen    map[uint32]bool
+}
+
+func (s *cfbFATStreamReader) Read(p []byte) (int, error) {
+	if s.rem <= 0 || len(p) == 0 {
+		if s.rem <= 0 {
+			return 0, io.EOF
+		}
+		return 0, nil
+	}
+	for s.curSect < fatSect && int(s.curSect) < len(s.cr.fat) && s.steps < maxChainSteps {
+		if s.secOff == 0 {
+			if s.seen[s.curSect] {
+				return 0, io.EOF
+			}
+			s.seen[s.curSect] = true
+		}
+		off := sectorOffset(s.curSect, s.cr.sectorSize) + s.secOff
+		if off < 0 || off >= s.cr.size {
+			return 0, io.EOF
+		}
+		secRem := s.cr.sectorSize - s.secOff
+		want := min(int64(len(p)), min(secRem, min(s.rem, s.cr.size-off)))
+		if want <= 0 {
+			return 0, io.EOF
+		}
+		n, err := s.cr.r.ReadAt(p[:want], off)
+		if n > 0 {
+			s.rem -= int64(n)
+			s.secOff += int64(n)
+			if s.secOff >= s.cr.sectorSize {
+				s.secOff = 0
+				s.curSect = s.cr.fat[s.curSect]
+				s.steps++
+			}
+		}
+		if err == io.EOF && s.rem > 0 && s.curSect < fatSect {
+			err = nil
+		}
+		if n > 0 || err != nil {
+			return n, err
+		}
+	}
+	return 0, io.EOF
+}
+
+func (s *cfbFATStreamReader) Close() error { return nil }
 
 func (cr *cfbReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
 	if len(targets) == 0 {

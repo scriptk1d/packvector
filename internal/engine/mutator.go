@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -87,7 +88,14 @@ func (s *Session) CanMutateInPlace() (writable bool, formatID string, reason str
 	if caps.IsMultiVolume {
 		return false, caps.FormatID, "multi-volume split archives cannot be modified in-place"
 	}
-	baseFmt, _ := inferRewriteFormat(cur.DiskPath, caps, cur.Entries)
+	if caps.IsSFX {
+		return false, caps.FormatID, "self-extracting (SFX) archives cannot be modified in-place (use Convert / Encrypt)"
+	}
+	baseFmt, wOpts := inferRewriteFormat(cur.DiskPath, caps, cur.Entries)
+	switch strings.ToLower(wOpts.CodecID) {
+	case "lzw", "compress", "lzma", "lz", "lzip":
+		return false, caps.FormatID, fmt.Sprintf("%s uses read-only %s compression (use Convert / Encrypt to save as .zip or .tar.zst)", strings.ToUpper(caps.FormatID), strings.ToUpper(wOpts.CodecID))
+	}
 	switch baseFmt {
 	case "zip", "tar", "cpio", "ar":
 		return true, caps.FormatID, ""
@@ -98,7 +106,10 @@ func (s *Session) CanMutateInPlace() (writable bool, formatID string, reason str
 
 func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entry) (formatID string, opts vfs.WriteOptions) {
 	fid := strings.ToLower(caps.FormatID)
+	lowerDisk := strings.ToLower(diskPath)
 	switch {
+	case strings.HasSuffix(lowerDisk, ".tar.z") || strings.HasSuffix(lowerDisk, ".taz"):
+		return "tar", vfs.WriteOptions{CodecID: "lzw"}
 	case fid == "zip":
 		codec := "deflate"
 		for i := range min(len(entries), 64) {
@@ -270,13 +281,34 @@ func (s *Session) CreateFolderInActive(
 	onProg LoadProgressFunc,
 ) error {
 	cleanFolder := strings.Trim(strings.ReplaceAll(strings.TrimSpace(folderPath), "\\", "/"), "/")
-	if cleanFolder == "" || strings.Contains(cleanFolder, "..") {
+	if cleanFolder == "" || strings.Contains(cleanFolder, "..") || strings.ContainsRune(cleanFolder, 0) {
 		return fmt.Errorf("invalid folder name")
 	}
 	writable, _, reason := s.CanMutateInPlace()
 	if !writable {
 		return fmt.Errorf("archive cannot be modified in-place: %s", reason)
 	}
+
+	s.mu.RLock()
+	if len(s.layers) > 0 {
+		for i := range s.layers[0].Entries {
+			e := &s.layers[0].Entries[i]
+			cp := strings.Trim(e.Path, "/")
+			if cp == cleanFolder {
+				if e.IsDir() {
+					s.mu.RUnlock()
+					return nil
+				}
+				s.mu.RUnlock()
+				return fmt.Errorf("a non-directory entry %q already exists at that path", cleanFolder)
+			}
+			if !e.IsDir() && strings.HasPrefix(cleanFolder, cp+"/") {
+				s.mu.RUnlock()
+				return fmt.Errorf("ancestor %q is an existing file", cp)
+			}
+		}
+	}
+	s.mu.RUnlock()
 
 	extra := []sourceFileItem{{
 		hdr: vfs.EntryHeader{
@@ -347,7 +379,7 @@ func (s *Session) RenamePathInActive(
 	}
 	cleanOld := strings.Trim(strings.ReplaceAll(strings.TrimSpace(oldPath), "\\", "/"), "/")
 	cleanNewBase := strings.Trim(strings.ReplaceAll(strings.TrimSpace(newBaseName), "\\", "/"), "/")
-	if cleanOld == "" || cleanNewBase == "" || strings.Contains(cleanNewBase, "/") || cleanNewBase == "." || cleanNewBase == ".." {
+	if cleanOld == "" || cleanNewBase == "" || strings.Contains(cleanNewBase, "/") || cleanNewBase == "." || cleanNewBase == ".." || strings.ContainsRune(cleanNewBase, 0) {
 		return 0, fmt.Errorf("new name must be a valid single filename or folder name without '/'")
 	}
 
@@ -359,6 +391,22 @@ func (s *Session) RenamePathInActive(
 	if newFull == cleanOld {
 		return 0, nil
 	}
+
+	s.mu.RLock()
+	if len(s.layers) > 0 {
+		for i := range s.layers[0].Entries {
+			e := &s.layers[0].Entries[i]
+			cp := strings.Trim(e.Path, "/")
+			if cp == "" || cp == cleanOld || strings.HasPrefix(cp, cleanOld+"/") {
+				continue
+			}
+			if cp == newFull || strings.HasPrefix(cp, newFull+"/") || (!e.IsDir() && strings.HasPrefix(newFull, cp+"/")) {
+				s.mu.RUnlock()
+				return 0, fmt.Errorf("target path %q collides with existing entry %q", newFull, cp)
+			}
+		}
+	}
+	s.mu.RUnlock()
 
 	renamed := 0
 	err := s.rewriteActiveInPlace(ctx, pwd, onProg, 0, nil, func(e *vfs.Entry) (bool, vfs.EntryHeader) {
@@ -522,10 +570,44 @@ func (s *Session) ConvertOrEncryptActive(
 	}
 	cur := s.layers[len(s.layers)-1]
 	reader := cur.Reader
+	diskPath := cur.DiskPath
+	layerDepth := len(s.layers)
 	entries := slices.Clone(cur.Entries)
 	origComment := reader.Comment()
 	totalBytes := cur.Audit.TotalUncompressed
 	s.mu.RUnlock()
+
+	if pwd != nil && layerDepth == 1 && diskPath != "" {
+		hasEncrypted := false
+		for i := range entries {
+			if entries[i].Flags&vfs.EntryFlagEncrypted != 0 {
+				hasEncrypted = true
+				break
+			}
+		}
+		if hasEncrypted {
+			if src, sErr := vfs.OpenLocalArchiveSource(diskPath); sErr == nil {
+				var volOpener vfs.VolumeOpener
+				if src.VolumeCount <= 1 {
+					volOpener = vfs.OSVolumeOpener{Dir: filepath.Dir(diskPath)}
+				}
+				reAr, oErr := vfs.DefaultRegistry.Open(ctx, src.Reader, vfs.OpenOptions{
+					Name:     src.LogicalName,
+					Size:     src.TotalSize,
+					Password: pwd,
+					Volumes:  volOpener,
+				})
+				if oErr == nil {
+					defer reAr.Close()
+					defer src.Close()
+					reader = reAr
+					entries = slices.Clone(reAr.Entries())
+				} else {
+					_ = src.Close()
+				}
+			}
+		}
+	}
 
 	comment := job.Comment
 	if comment == "" {
@@ -534,6 +616,9 @@ func (s *Session) ConvertOrEncryptActive(
 
 	formatTarget, wOpts := normalizePackFormatAndCodec(job.OutputPath, job.FormatID, job.WriteOpts)
 	defer clear(wOpts.Password)
+	if wOpts.SizeHint <= 0 && totalBytes > 0 {
+		wOpts.SizeHint = totalBytes
+	}
 
 	if err := os.MkdirAll(filepath.Dir(job.OutputPath), 0o755); err != nil {
 		return PackResult{}, err
@@ -547,6 +632,15 @@ func (s *Session) ConvertOrEncryptActive(
 		outputList []string
 		splitW     *vfs.SplitVolumeWriter
 	)
+	removePartial := func() {
+		if splitW != nil {
+			for _, vp := range splitW.CreatedVolumes() {
+				_ = os.Remove(vp)
+			}
+			return
+		}
+		_ = os.Remove(job.OutputPath)
+	}
 	if wOpts.SplitBytes > 0 {
 		sw, err := vfs.NewSplitVolumeWriter(job.OutputPath, wOpts.SplitBytes)
 		if err != nil {
@@ -566,6 +660,7 @@ func (s *Session) ConvertOrEncryptActive(
 	aw, err := vfs.DefaultRegistry.Create(ctx, formatTarget, rawOut, wOpts)
 	if err != nil {
 		_ = rawOut.Close()
+		removePartial()
 		return PackResult{}, err
 	}
 	if comment != "" {
@@ -615,13 +710,16 @@ func (s *Session) ConvertOrEncryptActive(
 		}); err != nil {
 			_ = aw.Close()
 			_ = rawOut.Close()
+			removePartial()
 			return PackResult{}, err
 		}
 		if err := aw.Close(); err != nil {
 			_ = rawOut.Close()
+			removePartial()
 			return PackResult{}, err
 		}
 		if err := rawOut.Close(); err != nil {
+			removePartial()
 			return PackResult{}, err
 		}
 		if splitW != nil {
@@ -637,13 +735,16 @@ func (s *Session) ConvertOrEncryptActive(
 	if err := reader.ExtractBatch(ctx, allIDs, sink); err != nil {
 		_ = aw.Close()
 		_ = rawOut.Close()
+		removePartial()
 		return PackResult{}, err
 	}
 	if err := aw.Close(); err != nil {
 		_ = rawOut.Close()
+		removePartial()
 		return PackResult{}, err
 	}
 	if err := rawOut.Close(); err != nil {
+		removePartial()
 		return PackResult{}, err
 	}
 	if splitW != nil {
@@ -741,22 +842,59 @@ func (s *Session) rewriteActiveInPlace(
 	}
 
 	// If existing ZIP entries were encrypted and we must either re-encrypt (overrideWriteOpts != nil)
-	// or encrypt newly appended regular files, request the password up-front if not yet known.
-	// When performing raw-copy-only mutations (Delete / Rename / Comment / Mkdir) on an encrypted ZIP,
-	// existing encrypted entries are copied verbatim without requiring decryption or re-encryption.
+	// or encrypt newly appended regular files, request and verify the password up-front (up to 32 attempts)
+	// so newly appended files never mix a mismatched password with raw-copied existing entries.
 	if overrideWriteOpts == nil && formatID == "zip" && hadCrypt && len(wOpts.Password) == 0 && hasRegularAppend {
-		p, pErr := wrappingPwd(ctx, vfs.PasswordRequest{
-			ArchiveName: archName,
-			Attempt:     1,
-		})
-		if pErr != nil {
-			return pErr
+		sampleID := vfs.EntryID(0)
+		samplePath := ""
+		hasSample := false
+		for i := range entries {
+			if entries[i].Flags&vfs.EntryFlagEncrypted != 0 && entries[i].Mode.IsRegular() {
+				sampleID = entries[i].ID
+				samplePath = entries[i].Path
+				hasSample = true
+				break
+			}
+		}
+		var verifiedPwd []byte
+		const maxPwdVerifyAttempts = 32
+		for attempt := 1; attempt <= maxPwdVerifyAttempts; attempt++ {
+			p, pErr := wrappingPwd(ctx, vfs.PasswordRequest{
+				ArchiveName: archName,
+				EntryPath:   samplePath,
+				Attempt:     attempt,
+				Scope:       vfs.PasswordForEntry,
+			})
+			if pErr != nil {
+				return pErr
+			}
+			if !hasSample {
+				verifiedPwd = p
+				break
+			}
+			ok, vErr := verifyLocalZipPassword(ctx, diskPath, sampleID, p)
+			if vErr != nil && !errors.Is(vErr, vfs.ErrInvalidPassword) && !errors.Is(vErr, vfs.ErrPasswordRequired) {
+				clear(p)
+				return vErr
+			}
+			if ok {
+				verifiedPwd = p
+				break
+			}
+			clear(p)
+			if attempt == maxPwdVerifyAttempts {
+				return vfs.ErrInvalidPassword
+			}
 		}
 		wOpts.Encryption = vfs.EncryptAES256
-		wOpts.Password = p
+		wOpts.Password = verifiedPwd
 	}
 
-	dir := filepath.Dir(diskPath)
+	targetDiskPath := diskPath
+	if resolved, rErr := filepath.EvalSymlinks(diskPath); rErr == nil && resolved != "" {
+		targetDiskPath = resolved
+	}
+	dir := filepath.Dir(targetDiskPath)
 	tmpFile, err := os.CreateTemp(dir, ".packvector-mutate-*")
 	if err != nil {
 		return err
@@ -947,21 +1085,11 @@ func (s *Session) rewriteActiveInPlace(
 	}
 
 	// Preserve original file permissions when possible.
-	if origInfo, stErr := os.Stat(diskPath); stErr == nil {
+	if origInfo, stErr := os.Stat(targetDiskPath); stErr == nil {
 		_ = os.Chmod(tmpPath, origInfo.Mode().Perm())
 	}
 
-	// Release active OS file handle before atomic rename (required on Windows, clean on Unix).
-	s.mu.Lock()
-	_ = s.closeFromLocked(0)
-	s.mu.Unlock()
-
-	if err := os.Rename(tmpPath, diskPath); err != nil {
-		return err
-	}
-	cleanupTmp = false
-
-	// Remount the updated archive seamlessly using any known password.
+	// Remount the updated archive cleanly with any known password (and recover original on rename failure).
 	remountPwd := wrappingPwd
 	if len(wOpts.Password) > 0 {
 		known := append([]byte(nil), wOpts.Password...)
@@ -985,7 +1113,56 @@ func (s *Session) rewriteActiveInPlace(
 		}
 	}
 
-	return s.OpenRootFileWithProgress(ctx, diskPath, remountPwd, onProg)
+	// Release active OS file handle before atomic rename (required on Windows, clean on Unix).
+	s.mu.Lock()
+	_ = s.closeFromLocked(0)
+	s.mu.Unlock()
+
+	if err := os.Rename(tmpPath, targetDiskPath); err != nil {
+		_ = s.OpenRootFileWithProgress(context.WithoutCancel(ctx), diskPath, remountPwd, nil)
+		return err
+	}
+	cleanupTmp = false
+
+	return s.OpenRootFileWithProgress(context.WithoutCancel(ctx), diskPath, remountPwd, onProg)
+}
+
+func verifyLocalZipPassword(ctx context.Context, diskPath string, entryID vfs.EntryID, pwd []byte) (bool, error) {
+	src, err := vfs.OpenLocalArchiveSource(diskPath)
+	if err != nil {
+		return false, err
+	}
+	defer src.Close()
+	ar, err := vfs.DefaultRegistry.Open(ctx, src.Reader, vfs.OpenOptions{
+		Name: src.LogicalName,
+		Size: src.TotalSize,
+		Password: func(_ context.Context, req vfs.PasswordRequest) ([]byte, error) {
+			if req.Attempt > 1 {
+				return nil, vfs.ErrInvalidPassword
+			}
+			return bytes.Clone(pwd), nil
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	defer ar.Close()
+	rc, err := ar.OpenEntry(ctx, entryID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, vfs.ErrInvalidPassword
+	}
+	defer rc.Close()
+	_, err = io.Copy(io.Discard, rc)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, vfs.ErrInvalidPassword
+	}
+	return true, nil
 }
 
 func entryToHeader(e *vfs.Entry) vfs.EntryHeader {
@@ -1236,7 +1413,7 @@ func (s *integrityVerifySink) ConsumeEntry(ctx context.Context, entry *vfs.Entry
 	}
 
 	totalB := s.verifiedBytes.Add(n)
-	if entry.Flags&vfs.EntryFlagHasCRC32 != 0 && entry.CRC32 != 0 {
+	if entry.Flags&vfs.EntryFlagHasCRC32 != 0 {
 		s.crcChecked.Add(1)
 		actual := crcH.Sum32()
 		if actual != entry.CRC32 {
@@ -1250,4 +1427,309 @@ func (s *integrityVerifySink) ConsumeEntry(ctx context.Context, entry *vfs.Entry
 		s.onProg(done, s.total, totalB)
 	}
 	return nil
+}
+
+// MovePathsInActive moves one or more files/folders into targetDir inside the active writable archive.
+func (s *Session) MovePathsInActive(
+	ctx context.Context,
+	sourcePaths []string,
+	targetDir string,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) (int, error) {
+	writable, _, reason := s.CanMutateInPlace()
+	if !writable {
+		return 0, fmt.Errorf("archive cannot be modified in-place: %s", reason)
+	}
+	cleanTarget := strings.Trim(strings.ReplaceAll(strings.TrimSpace(targetDir), "\\", "/"), "/")
+	if strings.Contains(cleanTarget, "..") || strings.ContainsRune(cleanTarget, 0) {
+		return 0, fmt.Errorf("invalid destination folder path %q", targetDir)
+	}
+
+	type moveMapping struct {
+		oldPrefix string
+		newPrefix string
+	}
+	var mappings []moveMapping
+	seenOld := make(map[string]bool)
+	for _, raw := range sourcePaths {
+		cp := strings.Trim(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "/")
+		if cp == "" || seenOld[cp] {
+			continue
+		}
+		seenOld[cp] = true
+		base := path.Base(cp)
+		dst := base
+		if cleanTarget != "" {
+			dst = cleanTarget + "/" + base
+		}
+		if dst == cp {
+			continue
+		}
+		if strings.HasPrefix(dst, cp+"/") {
+			return 0, fmt.Errorf("cannot move folder %q into itself (%q)", cp, dst)
+		}
+		mappings = append(mappings, moveMapping{oldPrefix: cp, newPrefix: dst})
+	}
+	if len(mappings) == 0 {
+		return 0, nil
+	}
+
+	// Verify target paths do not collide with unmoved entries.
+	s.mu.RLock()
+	if len(s.layers) > 0 {
+		for i := range s.layers[0].Entries {
+			cp := strings.Trim(s.layers[0].Entries[i].Path, "/")
+			if cp == "" {
+				continue
+			}
+			isMovedSource := false
+			for _, m := range mappings {
+				if cp == m.oldPrefix || strings.HasPrefix(cp, m.oldPrefix+"/") {
+					isMovedSource = true
+					break
+				}
+			}
+			if isMovedSource {
+				continue
+			}
+			for _, m := range mappings {
+				if cp == m.newPrefix || strings.HasPrefix(cp, m.newPrefix+"/") {
+					s.mu.RUnlock()
+					return 0, fmt.Errorf("destination %q collides with existing entry %q", m.newPrefix, cp)
+				}
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	moved := 0
+	err := s.rewriteActiveInPlace(ctx, pwd, onProg, 0, nil, func(e *vfs.Entry) (bool, vfs.EntryHeader) {
+		hdr := entryToHeader(e)
+		cp := strings.Trim(e.Path, "/")
+		for _, m := range mappings {
+			switch {
+			case cp == m.oldPrefix:
+				moved++
+				if e.IsDir() {
+					hdr.Path = m.newPrefix + "/"
+				} else {
+					hdr.Path = m.newPrefix
+				}
+				return true, hdr
+			case strings.HasPrefix(cp, m.oldPrefix+"/"):
+				moved++
+				suffix := strings.TrimPrefix(cp, m.oldPrefix)
+				if e.IsDir() {
+					hdr.Path = m.newPrefix + suffix + "/"
+				} else {
+					hdr.Path = m.newPrefix + suffix
+				}
+				return true, hdr
+			}
+		}
+		return true, hdr
+	}, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	return moved, nil
+}
+
+// ChmodPathsInActive updates POSIX permission bits on matching entries inside the active writable archive.
+func (s *Session) ChmodPathsInActive(
+	ctx context.Context,
+	targetPaths []string,
+	perm fs.FileMode,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) (int, error) {
+	writable, _, reason := s.CanMutateInPlace()
+	if !writable {
+		return 0, fmt.Errorf("archive cannot be modified in-place: %s", reason)
+	}
+	targetSet := make(map[string]bool, len(targetPaths))
+	for _, raw := range targetPaths {
+		cp := strings.Trim(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "/")
+		if cp != "" {
+			targetSet[cp] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return 0, fmt.Errorf("no entries specified for chmod")
+	}
+	cleanPerm := perm.Perm()
+	changed := 0
+	err := s.rewriteActiveInPlace(ctx, pwd, onProg, 0, nil, func(e *vfs.Entry) (bool, vfs.EntryHeader) {
+		hdr := entryToHeader(e)
+		cp := strings.Trim(e.Path, "/")
+		if targetSet[cp] {
+			hdr.Mode = (hdr.Mode &^ fs.ModePerm) | cleanPerm
+			changed++
+		}
+		return true, hdr
+	}, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	return changed, nil
+}
+
+// CleanOSJunkInActive removes OS metadata junk files (.DS_Store, __MACOSX/**, ._*, Thumbs.db, desktop.ini,
+// .Spotlight-V100/**, .Trashes/**, .fseventsd/**) from the active writable archive.
+func (s *Session) CleanOSJunkInActive(
+	ctx context.Context,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) (int, error) {
+	writable, _, reason := s.CanMutateInPlace()
+	if !writable {
+		return 0, fmt.Errorf("archive cannot be modified in-place: %s", reason)
+	}
+	removed := 0
+	err := s.rewriteActiveInPlace(ctx, pwd, onProg, 0, nil, func(e *vfs.Entry) (bool, vfs.EntryHeader) {
+		if isOSMetadataJunkPath(e.Path) {
+			removed++
+			return false, vfs.EntryHeader{}
+		}
+		return true, entryToHeader(e)
+	}, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+func isOSMetadataJunkPath(entryPath string) bool {
+	norm := strings.Trim(strings.ReplaceAll(entryPath, "\\", "/"), "/")
+	if norm == "" {
+		return false
+	}
+	segs := strings.Split(norm, "/")
+	base := segs[len(segs)-1]
+	lowerBase := strings.ToLower(base)
+	for _, seg := range segs {
+		switch seg {
+		case "__MACOSX", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems":
+			return true
+		}
+	}
+	if strings.HasPrefix(base, "._") && len(base) > 2 {
+		return true
+	}
+	switch lowerBase {
+	case ".ds_store", "thumbs.db", "ehthumbs.db", "desktop.ini":
+		return true
+	}
+	return false
+}
+
+// PasswordBook maintains a bounded MRU list of passwords tried automatically before interactive prompting.
+type PasswordBook struct {
+	mu    sync.Mutex
+	items []string
+}
+
+// NewPasswordBook constructs a PasswordBook preloaded with optional saved entries.
+func NewPasswordBook(initial ...string) *PasswordBook {
+	pb := &PasswordBook{}
+	for _, p := range initial {
+		pb.Remember(p)
+	}
+	return pb
+}
+
+// Remember inserts or promotes pwd to the front of the MRU password list (capped at 64 entries).
+func (pb *PasswordBook) Remember(pwd string) {
+	if pb == nil || pwd == "" {
+		return
+	}
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	out := make([]string, 0, min(len(pb.items)+1, 64))
+	out = append(out, pwd)
+	for _, existing := range pb.items {
+		if existing != pwd && len(out) < 64 {
+			out = append(out, existing)
+		}
+	}
+	pb.items = out
+}
+
+// Remove deletes pwd from the saved MRU list.
+func (pb *PasswordBook) Remove(pwd string) {
+	if pb == nil {
+		return
+	}
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	pb.items = slices.DeleteFunc(pb.items, func(s string) bool { return s == pwd })
+}
+
+// Clear removes all saved passwords.
+func (pb *PasswordBook) Clear() {
+	if pb == nil {
+		return
+	}
+	pb.mu.Lock()
+	pb.items = nil
+	pb.mu.Unlock()
+}
+
+// Replace overwrites the password book contents with entries (MRU order preserved, capped at 64).
+func (pb *PasswordBook) Replace(entries []string) {
+	if pb == nil {
+		return
+	}
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	seen := make(map[string]bool, len(entries))
+	out := make([]string, 0, min(len(entries), 64))
+	for _, e := range entries {
+		if e != "" && !seen[e] && len(out) < 64 {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	pb.items = out
+}
+
+// List returns a snapshot of saved passwords in MRU order.
+func (pb *PasswordBook) List() []string {
+	if pb == nil {
+		return nil
+	}
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	return slices.Clone(pb.items)
+}
+
+// Provider builds a vfs.PasswordProvider that tries book entries on early attempts (capped cleanly at Attempt <= 32)
+// and promotes interactively entered passwords into the book when promptFn succeeds.
+func (pb *PasswordBook) Provider(promptFn vfs.PasswordProvider) vfs.PasswordProvider {
+	return func(ctx context.Context, req vfs.PasswordRequest) ([]byte, error) {
+		if req.Attempt > 32 {
+			return nil, vfs.ErrInvalidPassword
+		}
+		if pb != nil {
+			pb.mu.Lock()
+			saved := slices.Clone(pb.items)
+			pb.mu.Unlock()
+			idx := req.Attempt - 1
+			if req.Attempt >= 1 && idx < len(saved) && idx < 28 {
+				return []byte(saved[idx]), nil
+			}
+		}
+		if promptFn == nil {
+			return nil, vfs.ErrPasswordRequired
+		}
+		sec, err := promptFn(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if pb != nil && len(sec) > 0 {
+			pb.Remember(string(sec))
+		}
+		return sec, nil
+	}
 }

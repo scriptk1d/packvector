@@ -19,7 +19,14 @@ const (
 )
 
 func isSafeUserXattrName(name string) bool {
-	return strings.HasPrefix(name, "user.") && len(name) > len("user.") && len(name) <= 255
+	if !strings.HasPrefix(name, "user.") || len(name) <= len("user.") || len(name) > 255 {
+		return false
+	}
+	// Block Freedesktop user.xdg.* attributes (e.g. user.xdg.origin.url) so archives cannot spoof or strip MotW.
+	if strings.HasPrefix(strings.ToLower(name), "user.xdg.") {
+		return false
+	}
+	return true
 }
 
 // ReadSafeUserXattrs reads non-privileged user.* extended attributes from filePath.

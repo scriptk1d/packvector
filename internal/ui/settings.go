@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -26,6 +28,18 @@ import (
 	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/updater"
 )
+
+const maxRecentArchives = 16
+
+// RecentArchiveItem tracks a recently opened archive for the Welcome Canvas and Archive -> Open Recent menu.
+type RecentArchiveItem struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	FormatID  string `json:"format_id,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+	OpenedAt  int64  `json:"opened_at"`
+	Pinned    bool   `json:"pinned,omitempty"`
+}
 
 // UserSettings represents persistent user preferences stored as JSON in os.UserConfigDir()/packvector/settings.json.
 type UserSettings struct {
@@ -45,18 +59,19 @@ type UserSettings struct {
 	DefaultSpeed  string `json:"default_speed"`
 	DefaultSplit  string `json:"default_split"`
 
-	DefaultCharset   string `json:"default_charset"`
-	AutoScanYAML     bool   `json:"auto_scan_yaml"`
-	StrictThreats    bool   `json:"strict_threats"`
-	DeepAuditLimit   int    `json:"deep_audit_limit"`
-	UpdateChannel    string `json:"update_channel"`
-	AutoCheckUpdates bool   `json:"auto_check_updates"`
+	DefaultCharset   string              `json:"default_charset"`
+	AutoScanYAML     bool                `json:"auto_scan_yaml"`
+	StrictThreats    bool                `json:"strict_threats"`
+	DeepAuditLimit   int                 `json:"deep_audit_limit"`
+	UpdateChannel    string              `json:"update_channel"`
+	AutoCheckUpdates bool                `json:"auto_check_updates"`
+	RecentArchives   []RecentArchiveItem `json:"recent_archives,omitempty"`
 }
 
 // DefaultUserSettings returns clean out-of-the-box defaults for PackVector.
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
-		Language:         i18n.LangEN,
+		Language:         i18n.LangAuto,
 		ThemeName:        "Catppuccin Mocha",
 		ZoomPercent:      100,
 		DefaultPreview:   "collapsed",
@@ -87,6 +102,15 @@ func DefaultSettingsFilePath() string {
 	return filepath.Join(dir, "packvector", "settings.json")
 }
 
+// DefaultCustomRulesFilePath resolves the platform user config path for persisted custom/edited YAML malware rules.
+func DefaultCustomRulesFilePath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	return filepath.Join(dir, "packvector", "custom-rules.yaml")
+}
+
 // LoadSettingsFromFile loads UserSettings from path, falling back cleanly to DefaultUserSettings on missing/invalid files.
 func LoadSettingsFromFile(filePath string) UserSettings {
 	cfg := DefaultUserSettings()
@@ -99,7 +123,7 @@ func LoadSettingsFromFile(filePath string) UserSettings {
 	}
 	_ = json.Unmarshal(raw, &cfg)
 	if cfg.Language == "" {
-		cfg.Language = i18n.LangEN
+		cfg.Language = i18n.LangAuto
 	}
 	if cfg.ZoomPercent < 70 || cfg.ZoomPercent > 200 {
 		cfg.ZoomPercent = 100
@@ -124,6 +148,9 @@ func LoadSettingsFromFile(filePath string) UserSettings {
 	}
 	if cfg.DefaultCharset == "" {
 		cfg.DefaultCharset = charset.EncodingAuto
+	}
+	if len(cfg.RecentArchives) > maxRecentArchives {
+		cfg.RecentArchives = cfg.RecentArchives[:maxRecentArchives]
 	}
 	cfg.UpdateChannel = string(updater.NormalizeChannel(cfg.UpdateChannel))
 	return cfg
@@ -156,6 +183,10 @@ func (wb *Workbench) SnapshotUserSettings() UserSettings {
 		bomb = 200
 	}
 	auditLim, _ := strconv.Atoi(wb.SettingDeepAuditLimit.Peek())
+	var recents []RecentArchiveItem
+	if wb.RecentArchives != nil {
+		recents = slices.Clone(wb.RecentArchives.Peek())
+	}
 	return UserSettings{
 		Language:         wb.Language.Peek(),
 		ThemeName:        wb.ThemeMgr.Name.Peek(),
@@ -176,6 +207,7 @@ func (wb *Workbench) SnapshotUserSettings() UserSettings {
 		DeepAuditLimit:   max(auditLim, 0),
 		UpdateChannel:    string(wb.EffectiveUpdateChannel()),
 		AutoCheckUpdates: wb.SettingAutoCheckUpdates == nil || wb.SettingAutoCheckUpdates.Peek(),
+		RecentArchives:   recents,
 	}
 }
 
@@ -211,6 +243,9 @@ func (wb *Workbench) ApplyLoadedSettings(cfg UserSettings) {
 	wb.SettingDefaultSpeed.Set(cfg.DefaultSpeed)
 	wb.PackSpeed.Set(cfg.DefaultSpeed)
 	wb.SettingDefaultSplit.Set(cfg.DefaultSplit)
+	if wb.PackSplitSize != nil {
+		wb.PackSplitSize.Set(cfg.DefaultSplit)
+	}
 
 	wb.SettingDefaultCharset.Set(cfg.DefaultCharset)
 	wb.SettingAutoScanYAML.Set(cfg.AutoScanYAML)
@@ -222,8 +257,118 @@ func (wb *Workbench) ApplyLoadedSettings(cfg UserSettings) {
 	if wb.SettingAutoCheckUpdates != nil {
 		wb.SettingAutoCheckUpdates.Set(cfg.AutoCheckUpdates)
 	}
+	if wb.RecentArchives != nil && cfg.RecentArchives != nil {
+		wb.RecentArchives.Set(slices.Clone(cfg.RecentArchives))
+	}
 
 	wb.syncEngineFromSettings()
+}
+
+// RecordRecentArchive inserts or bumps an archive in the persisted RecentArchives list (capped at 16).
+func (wb *Workbench) RecordRecentArchive(archivePath, formatID string, sizeBytes int64) {
+	clean := filepath.Clean(strings.TrimSpace(archivePath))
+	if clean == "" || clean == "." || wb.RecentArchives == nil {
+		return
+	}
+	cur := slices.Clone(wb.RecentArchives.Peek())
+	var pinned bool
+	filtered := make([]RecentArchiveItem, 0, len(cur)+1)
+	for _, it := range cur {
+		if filepath.Clean(it.Path) == clean {
+			pinned = it.Pinned
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	item := RecentArchiveItem{
+		Path:      clean,
+		Name:      filepath.Base(clean),
+		FormatID:  strings.ToUpper(strings.TrimSpace(formatID)),
+		SizeBytes: sizeBytes,
+		OpenedAt:  time.Now().Unix(),
+		Pinned:    pinned,
+	}
+	next := sortAndCapRecentArchives(append([]RecentArchiveItem{item}, filtered...))
+	wb.RecentArchives.Set(next)
+	if wb.SettingsPath != "" {
+		_ = SaveSettingsToFile(wb.SettingsPath, wb.SnapshotUserSettings())
+	}
+}
+
+// TogglePinRecentArchive pins or unpins a recent archive entry and persists settings.
+func (wb *Workbench) TogglePinRecentArchive(archivePath string) {
+	if wb.RecentArchives == nil {
+		return
+	}
+	clean := filepath.Clean(strings.TrimSpace(archivePath))
+	cur := slices.Clone(wb.RecentArchives.Peek())
+	changed := false
+	for i := range cur {
+		if filepath.Clean(cur[i].Path) == clean {
+			cur[i].Pinned = !cur[i].Pinned
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	wb.RecentArchives.Set(sortAndCapRecentArchives(cur))
+	if wb.SettingsPath != "" {
+		_ = SaveSettingsToFile(wb.SettingsPath, wb.SnapshotUserSettings())
+	}
+}
+
+// RemoveRecentArchive removes a single path from RecentArchives and persists settings.
+func (wb *Workbench) RemoveRecentArchive(archivePath string) {
+	if wb.RecentArchives == nil {
+		return
+	}
+	clean := filepath.Clean(strings.TrimSpace(archivePath))
+	cur := wb.RecentArchives.Peek()
+	next := make([]RecentArchiveItem, 0, len(cur))
+	for _, it := range cur {
+		if filepath.Clean(it.Path) != clean {
+			next = append(next, it)
+		}
+	}
+	wb.RecentArchives.Set(next)
+	if wb.SettingsPath != "" {
+		_ = SaveSettingsToFile(wb.SettingsPath, wb.SnapshotUserSettings())
+	}
+}
+
+// ClearRecentArchives clears all entries from RecentArchives and persists settings.
+func (wb *Workbench) ClearRecentArchives() {
+	if wb.RecentArchives == nil {
+		return
+	}
+	wb.RecentArchives.Set(nil)
+	if wb.SettingsPath != "" {
+		_ = SaveSettingsToFile(wb.SettingsPath, wb.SnapshotUserSettings())
+	}
+}
+
+func sortAndCapRecentArchives(items []RecentArchiveItem) []RecentArchiveItem {
+	slices.SortStableFunc(items, func(a, b RecentArchiveItem) int {
+		if a.Pinned != b.Pinned {
+			if a.Pinned {
+				return -1
+			}
+			return 1
+		}
+		if a.OpenedAt != b.OpenedAt {
+			if a.OpenedAt > b.OpenedAt {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	if len(items) > maxRecentArchives {
+		items = items[:maxRecentArchives]
+	}
+	return items
 }
 
 func (wb *Workbench) syncEngineFromSettings() {
@@ -245,6 +390,9 @@ func (wb *Workbench) ApplyAndSaveSettings() {
 	wb.PreviewPreferFloat.Set(wb.SettingDefaultPreview.Peek() == "float")
 	wb.PackPreset.Set(wb.SettingDefaultFormat.Peek())
 	wb.PackSpeed.Set(wb.SettingDefaultSpeed.Peek())
+	if wb.PackSplitSize != nil {
+		wb.PackSplitSize.Set(wb.SettingDefaultSplit.Peek())
+	}
 	wb.syncEngineFromSettings()
 	if wb.SettingsPath != "" {
 		_ = SaveSettingsToFile(wb.SettingsPath, wb.SnapshotUserSettings())
@@ -259,14 +407,22 @@ func (wb *Workbench) ResetSettingsToDefaults() {
 }
 
 func (wb *Workbench) buildConflictResolver() security.ConflictResolver {
-	switch wb.SettingConflictPolicy.Peek() {
-	case "skip":
+	switch strings.ToLower(strings.TrimSpace(wb.SettingConflictPolicy.Peek())) {
+	case "skip", "identical":
 		return func(_ context.Context, _ string) (security.ConflictAction, error) {
 			return security.ConflictSkip, nil
 		}
-	case "autorename":
+	case "autorename", "rename":
 		return func(_ context.Context, _ string) (security.ConflictAction, error) {
 			return security.ConflictAutoRename, nil
+		}
+	case "rename_existing":
+		return func(_ context.Context, _ string) (security.ConflictAction, error) {
+			return security.ConflictAutoRenameExisting, nil
+		}
+	case "abort":
+		return func(_ context.Context, _ string) (security.ConflictAction, error) {
+			return security.ConflictAbort, nil
 		}
 	default:
 		return func(_ context.Context, _ string) (security.ConflictAction, error) {
@@ -275,20 +431,54 @@ func (wb *Workbench) buildConflictResolver() security.ConflictResolver {
 	}
 }
 
-// parseSplitVolumeBytes translates a human preset ("0", "100M", "700M", "2G", "4G") into byte size.
+// speedPresetToLevel maps the 5-tier compression preset to an integer compression level.
+func speedPresetToLevel(code string) int {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "store":
+		return 0
+	case "fast":
+		return 2
+	case "maximum":
+		return 7
+	case "ultra":
+		return 9
+	default:
+		return 5
+	}
+}
+
+// parseSplitVolumeBytes translates a human preset ("0", "100M", "700M", "2G", "4G"/"4092M", "4480M") into byte size.
+// Note: "4G" and "4092M" use 4092 MiB (FAT32-safe limit < 4 GiB).
 func parseSplitVolumeBytes(code string) int64 {
-	switch strings.ToUpper(strings.TrimSpace(code)) {
+	raw := strings.ToUpper(strings.TrimSpace(code))
+	switch raw {
+	case "", "0":
+		return 0
 	case "100M":
 		return 100 << 20
 	case "700M":
 		return 700 << 20
 	case "2G":
 		return 2 << 30
-	case "4G":
-		return 4 << 30
-	default:
-		return 0
+	case "4G", "4092M":
+		return 4092 << 20
+	case "4480M":
+		return 4480 << 20
 	}
+	if strings.HasSuffix(raw, "M") {
+		if mb, err := strconv.ParseInt(strings.TrimSuffix(raw, "M"), 10, 64); err == nil && mb > 0 {
+			return mb << 20
+		}
+	}
+	if strings.HasSuffix(raw, "G") {
+		if gb, err := strconv.ParseInt(strings.TrimSuffix(raw, "G"), 10, 64); err == nil && gb > 0 {
+			return gb << 30
+		}
+	}
+	if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb > 0 {
+		return mb << 20
+	}
+	return 0
 }
 
 // renderSettingsView renders the dedicated composable Settings Panel (dockable, floatable, or full workspace tab).
@@ -457,7 +647,12 @@ func (wb *Workbench) renderSettingsView() {
 										{Key: "overwrite", Label: wb.tPeek("settings.conflict.overwrite")},
 										{Key: "skip", Label: wb.tPeek("settings.conflict.skip")},
 										{Key: "autorename", Label: wb.tPeek("settings.conflict.autorename")},
+										{Key: "older", Label: wb.tPeek("settings.conflict.older")},
+										{Key: "ask", Label: wb.tPeek("settings.conflict.ask")},
 									}, wb.SettingConflictPolicy, func(_ string) {
+										if wb.ExtractPolicy != nil {
+											wb.ExtractPolicy.Set(wb.SettingConflictPolicy.Peek())
+										}
 										wb.ApplyAndSaveSettings()
 									})
 								})
@@ -520,8 +715,10 @@ func (wb *Workbench) renderSettingsView() {
 
 								renderSettingControlRow(wb.tPeek("settings.speed.title"), wb.tPeek("settings.speed.desc"), func() {
 									renderSquareSegmented([]input.SegmentOption{
+										{Key: "store", Label: wb.tPeek("settings.speed.store")},
 										{Key: "fast", Label: wb.tPeek("settings.speed.fast")},
 										{Key: "balanced", Label: wb.tPeek("settings.speed.balanced")},
+										{Key: "maximum", Label: wb.tPeek("settings.speed.maximum")},
 										{Key: "ultra", Label: wb.tPeek("settings.speed.ultra")},
 									}, wb.SettingDefaultSpeed, func(_ string) {
 										wb.ApplyAndSaveSettings()
@@ -531,10 +728,10 @@ func (wb *Workbench) renderSettingsView() {
 								renderSettingControlRow(wb.tPeek("settings.split.title"), wb.tPeek("settings.split.desc"), func() {
 									renderSquareSegmented([]input.SegmentOption{
 										{Key: "0", Label: wb.tPeek("settings.split.single")},
-										{Key: "100M", Label: "100 MB"},
-										{Key: "700M", Label: "700 MB"},
-										{Key: "2G", Label: "2 GB"},
-										{Key: "4G", Label: "4 GB"},
+										{Key: "100M", Label: "100M"},
+										{Key: "700M", Label: "700M"},
+										{Key: "4092M", Label: "4092M (FAT32)"},
+										{Key: "4480M", Label: "4480M (DVD)"},
 									}, wb.SettingDefaultSplit, func(_ string) {
 										wb.ApplyAndSaveSettings()
 									})

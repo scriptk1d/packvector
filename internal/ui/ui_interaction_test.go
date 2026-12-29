@@ -5,8 +5,10 @@ package ui_test
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -24,8 +26,10 @@ import (
 
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/i18n"
+	"github.com/scriptk1d/packvector/internal/security"
 	pvui "github.com/scriptk1d/packvector/internal/ui"
 	"github.com/scriptk1d/packvector/pkg/updater"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/brotli"
 	_ "github.com/scriptk1d/packvector/pkg/codec/bzip2"
@@ -1407,5 +1411,167 @@ func TestAboutModalAndOnlineUpdaterFlow(t *testing.T) {
 	}
 	if wb.AboutModal.Peek() || wb.Updater.RestartModalOpen.Peek() {
 		t.Fatalf("expected About and Restart modals to close after apply")
+	}
+}
+
+func TestCommercialModalsPasswordBookBatchEntryPropsExtractGrepCleanJunk(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "settings.json")
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+	wb.EnableDiskSettingsPersistence(cfgPath)
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Custom YAML rule disk persistence across restarts
+	wb.OpenNewRuleModal()
+	wb.RuleEditID.Set("PV-PERSIST-UI-1")
+	wb.RuleEditName.Set("Persisted UI Test Rule")
+	wb.RuleEditSeverity.Set(string(security.RiskBlocked))
+	wb.RuleEditExts.Set(".persistbad")
+	wb.SaveRuleEditorModal()
+	tester.Frame()
+
+	wbReopen := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wbReopen.Close()
+	wbReopen.EnableDiskSettingsPersistence(cfgPath)
+	if _, ok := wbReopen.Session.RuleEngine().GetRule("PV-PERSIST-UI-1"); !ok {
+		t.Fatalf("expected PV-PERSIST-UI-1 to auto-load from persisted custom-rules.yaml")
+	}
+
+	// 2. PasswordBook CRUD + automatic silent unlock of AES-256 ZIP
+	wb.OpenPasswordBookModal()
+	tester.Frame()
+	if !wb.AnyModalOpen() {
+		t.Fatalf("expected AnyModalOpen true while PasswordBook modal is open")
+	}
+	wb.AddPasswordBookEntry("Release Key", "MySuperSecret!", true)
+	tester.Frame()
+	wb.PwdBookModal.Set(false)
+	tester.Frame()
+
+	srcFile := filepath.Join(tmp, "secret.txt")
+	if err := os.WriteFile(srcFile, []byte("top-secret-packvector-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	encZip := filepath.Join(tmp, "protected.zip")
+	if _, err := engine.ExecutePack(context.Background(), engine.PackJob{
+		OutputPath: encZip,
+		FormatID:   "zip",
+		Inputs:     []string{srcFile},
+		WriteOpts: vfs.WriteOptions{
+			CodecID:    "deflate",
+			Level:      5,
+			Encryption: vfs.EncryptAES256,
+			Password:   []byte("MySuperSecret!"),
+		},
+	}); err != nil {
+		t.Fatalf("pack encrypted zip: %v", err)
+	}
+
+	wb.OpenArchivePathAsync(encZip)
+	tester.Frame()
+	if wb.PasswordModal.Peek() {
+		t.Fatalf("expected PasswordBook AutoTry to unlock without opening password modal")
+	}
+	recents := wb.RecentArchives.Peek()
+	if len(recents) == 0 || recents[0].Path != encZip {
+		t.Fatalf("expected encrypted zip recorded in RecentArchives, got %+v", recents)
+	}
+
+	// 3. Multi-archive drop -> BatchModal -> Test Integrity of All
+	makeZip := func(name string, files map[string]string) string {
+		p := filepath.Join(tmp, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for k, v := range files {
+			w, wErr := zw.Create(k)
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+			_, _ = w.Write([]byte(v))
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		return p
+	}
+	z1 := makeZip("work.zip", map[string]string{
+		".DS_Store":     "junk",
+		"src/hello.txt": "hello packvector-grep-token line",
+	})
+	z2 := makeZip("second.zip", map[string]string{
+		"readme.txt": "second archive",
+	})
+	wb.HandleDroppedPaths([]string{z1, z2})
+	tester.Frame()
+	if !wb.BatchModal.Peek() {
+		t.Fatalf("expected multi-archive drop to open BatchModal")
+	}
+	wb.ExecuteBatchTestIntegrity()
+	wb.BatchModal.Set(false)
+	tester.Frame()
+
+	// 4. Mount work.zip -> Entry Properties modal, Content Grep, ExtractOptions (flat + autorename), Clean OS Junk, Key nav
+	wb.OpenArchivePathAsync(z1)
+	tester.Frame()
+
+	wb.SelectEntryByPath("src/hello.txt")
+	tester.Frame()
+	wb.OpenEntryPropertiesModal("")
+	tester.Frame()
+	props := wb.EntryPropData.Peek()
+	if props.Path != "src/hello.txt" || props.SHA256 == "" || props.Error != "" {
+		t.Fatalf("unexpected EntryPropertiesData: %+v", props)
+	}
+	wb.CloseEntryPropertiesModal()
+
+	// Content search (grep)
+	wb.OpenGlobalSearchModal()
+	wb.SearchContentMode.Set(true)
+	wb.SearchQuery.Set("packvector-grep-token")
+	wb.RunContentSearchActive()
+	tester.Frame()
+	grepRes := wb.SearchContentResults.Peek()
+	if len(grepRes.Matches) != 1 || grepRes.Matches[0].Path != "src/hello.txt" {
+		t.Fatalf("unexpected content grep result: %+v", grepRes)
+	}
+	wb.SearchModal.Set(false)
+
+	// Extract Options (flat + autorename conflict resolution)
+	extOut := filepath.Join(tmp, "out")
+	if err := os.MkdirAll(extOut, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extOut, "hello.txt"), []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wb.OpenExtractOptionsModal(nil)
+	wb.ExtractDestDir.Set(extOut)
+	wb.ExtractSmartRoot.Set(false)
+	wb.ExtractPathMode.Set("flat")
+	wb.ExtractPolicy.Set("autorename")
+	wb.ExecuteExtractOptionsModal()
+	tester.Frame()
+	if _, err := os.Stat(filepath.Join(extOut, "hello (1).txt")); err != nil {
+		t.Fatalf("expected autorename flat extracted file hello (1).txt: %v", err)
+	}
+
+	// Clean OS Junk (.DS_Store) & Arrow Navigation
+	wb.CleanOSJunkInActive()
+	tester.Frame()
+	if _, ok := wb.Session.FindEntryByPath(".DS_Store"); ok {
+		t.Fatalf("expected .DS_Store to be removed after CleanOSJunkInActive")
+	}
+	if !wb.MoveSelectedBrowserRow(1, true) {
+		t.Fatalf("expected MoveSelectedBrowserRow to select first row")
 	}
 }

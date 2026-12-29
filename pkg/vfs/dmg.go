@@ -13,6 +13,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 const (
@@ -21,6 +24,7 @@ const (
 	dmgChunkIgnore  uint32 = 0x00000002
 	dmgChunkZlib    uint32 = 0x80000005
 	dmgChunkBzip2   uint32 = 0x80000006
+	dmgChunkLZMA    uint32 = 0x80000008 // Apple ULMO (XZ / LZMA)
 	dmgChunkComment uint32 = 0x7fffffff
 	dmgChunkEnd     uint32 = 0xffffffff
 
@@ -28,6 +32,7 @@ const (
 	dmgMaxXMLBytes    int64 = 32 << 20
 	dmgMaxChunkBytes  int64 = 32 << 20
 	dmgMaxVirtualSize int64 = int64(1) << 46
+	dmgCacheSlots     int   = 8
 )
 
 type dmgSpan struct {
@@ -38,8 +43,14 @@ type dmgSpan struct {
 	compLen  int64
 }
 
+type dmgCacheSlot struct {
+	spanIdx int
+	data    []byte
+	stamp   uint64
+}
+
 // DMGReaderAt presents an Apple UDIF (.dmg, "koly" trailer + XML blkx/mish tables)
-// disk image supporting Raw, Zero, Zlib (UDZO), and Bzip2 (UDBZ) blocks as an io.ReaderAt.
+// disk image supporting Raw, Zero, Zlib (UDZO), Bzip2 (UDBZ), and XZ/LZMA (ULMO) blocks as an io.ReaderAt.
 type DMGReaderAt struct {
 	r           io.ReaderAt
 	fileSize    int64
@@ -47,8 +58,8 @@ type DMGReaderAt struct {
 	spans       []dmgSpan
 
 	cacheMu    sync.Mutex
-	cacheIdx   int
-	cacheBytes []byte
+	cacheClock uint64
+	cache      [dmgCacheSlots]dmgCacheSlot
 }
 
 // OpenDMGReaderAt parses an Apple UDIF (.dmg) koly footer and blkx/mish block tables.
@@ -69,20 +80,29 @@ func OpenDMGReaderAt(r io.ReaderAt, fileSize int64) (*DMGReaderAt, int64, error)
 		return nil, 0, ErrUnsupportedFormat
 	}
 
-	dataForkOff := int64(binary.BigEndian.Uint64(koly[24:32]))
-	xmlOff := int64(binary.BigEndian.Uint64(koly[216:224]))
-	xmlLen := int64(binary.BigEndian.Uint64(koly[224:232]))
-	totalSectors := int64(binary.BigEndian.Uint64(koly[492:500]))
+	dataForkOffU := binary.BigEndian.Uint64(koly[24:32])
+	xmlOffU := binary.BigEndian.Uint64(koly[216:224])
+	xmlLenU := binary.BigEndian.Uint64(koly[224:232])
+	totalSectorsU := binary.BigEndian.Uint64(koly[492:500])
 
-	if xmlOff < 0 || xmlLen <= 0 || xmlLen > dmgMaxXMLBytes || xmlOff+xmlLen > fileSize-512 {
+	bodyLimit := uint64(fileSize - 512)
+	if xmlLenU == 0 || xmlLenU > uint64(dmgMaxXMLBytes) || xmlOffU > bodyLimit || xmlLenU > bodyLimit-xmlOffU {
 		return nil, 0, ErrCorruptArchive
 	}
-	xmlBytes := make([]byte, xmlLen)
-	if _, err := r.ReadAt(xmlBytes, xmlOff); err != nil {
+	if dataForkOffU > uint64(fileSize) {
+		return nil, 0, ErrCorruptArchive
+	}
+	maxVirtualSectors := uint64(dmgMaxVirtualSize / dmgSectorSize)
+	if totalSectorsU > maxVirtualSectors {
+		return nil, 0, ErrCorruptArchive
+	}
+
+	xmlBytes := make([]byte, int(xmlLenU))
+	if _, err := r.ReadAt(xmlBytes, int64(xmlOffU)); err != nil {
 		return nil, 0, err
 	}
 
-	spans := parseDMGBlkxXML(string(xmlBytes), dataForkOff, fileSize)
+	spans := parseDMGBlkxXML(string(xmlBytes), dataForkOffU, fileSize)
 	if len(spans) == 0 {
 		return nil, 0, ErrCorruptArchive
 	}
@@ -90,7 +110,7 @@ func OpenDMGReaderAt(r io.ReaderAt, fileSize int64) (*DMGReaderAt, int64, error)
 		return spans[i].outStart < spans[j].outStart
 	})
 
-	virtualSize := totalSectors * dmgSectorSize
+	virtualSize := int64(totalSectorsU) * dmgSectorSize
 	if lastEnd := spans[len(spans)-1].outEnd; lastEnd > virtualSize {
 		virtualSize = lastEnd
 	}
@@ -98,24 +118,75 @@ func OpenDMGReaderAt(r io.ReaderAt, fileSize int64) (*DMGReaderAt, int64, error)
 		return nil, 0, ErrCorruptArchive
 	}
 
-	return &DMGReaderAt{
+	dr := &DMGReaderAt{
 		r:           r,
 		fileSize:    fileSize,
 		virtualSize: virtualSize,
 		spans:       spans,
-		cacheIdx:    -1,
-	}, virtualSize, nil
+	}
+	for i := range dr.cache {
+		dr.cache[i].spanIdx = -1
+	}
+	return dr, virtualSize, nil
 }
 
-func parseDMGBlkxXML(xmlStr string, dataForkOff, fileSize int64) []dmgSpan {
-	// Locate <key>blkx</key> section to avoid decoding unrelated plist <data> tags.
-	search := xmlStr
-	if idx := strings.Index(search, "<key>blkx</key>"); idx >= 0 {
-		search = search[idx:]
-		if arrEnd := strings.Index(search, "</array>"); arrEnd >= 0 {
-			search = search[:arrEnd]
-		}
+func extractDMGBlkxArraySection(xmlStr string) string {
+	idx := strings.Index(xmlStr, "<key>blkx</key>")
+	if idx < 0 {
+		return xmlStr
 	}
+	rest := xmlStr[idx+len("<key>blkx</key>"):]
+	depth := 0
+	outerStart := -1
+	cur := 0
+	for cur < len(rest) {
+		lt := strings.IndexByte(rest[cur:], '<')
+		if lt < 0 {
+			break
+		}
+		cur += lt
+		gt := strings.IndexByte(rest[cur:], '>')
+		if gt < 0 {
+			break
+		}
+		tagBody := strings.TrimSpace(rest[cur+1 : cur+gt])
+		isSelfClosing := strings.HasSuffix(tagBody, "/")
+		if isSelfClosing {
+			tagBody = strings.TrimSpace(strings.TrimSuffix(tagBody, "/"))
+		}
+		if tagBody == "array" || strings.HasPrefix(tagBody, "array ") || strings.HasPrefix(tagBody, "array\t") {
+			if isSelfClosing {
+				if depth == 0 {
+					return ""
+				}
+			} else {
+				if depth == 0 {
+					outerStart = cur + gt + 1
+				}
+				depth++
+			}
+		} else if tagBody == "/array" {
+			if depth > 0 {
+				depth--
+				if depth == 0 && outerStart >= 0 {
+					return rest[outerStart:cur]
+				}
+			}
+		} else if depth == 0 && (tagBody == "key" || strings.HasPrefix(tagBody, "/dict")) {
+			break
+		}
+		cur += gt + 1
+	}
+	if outerStart >= 0 {
+		return rest[outerStart:]
+	}
+	return rest
+}
+
+func parseDMGBlkxXML(xmlStr string, dataForkOff uint64, fileSize int64) []dmgSpan {
+	search := extractDMGBlkxArraySection(xmlStr)
+	maxVirtualSectors := uint64(dmgMaxVirtualSize / dmgSectorSize)
+	uFileSize := uint64(fileSize)
 
 	var spans []dmgSpan
 	pos := 0
@@ -141,13 +212,14 @@ func parseDMGBlkxXML(xmlStr string, dataForkOff, fileSize int64) []dmgSpan {
 		if err != nil || len(mish) < 204 || !bytes.Equal(mish[0:4], []byte("mish")) {
 			continue
 		}
-		firstSector := int64(binary.BigEndian.Uint64(mish[8:16]))
-		dataStart := int64(binary.BigEndian.Uint64(mish[24:32]))
-		numChunks := int(binary.BigEndian.Uint32(mish[200:204]))
-		maxChunks := (len(mish) - 204) / 40
-		if numChunks > maxChunks {
-			numChunks = maxChunks
+		firstSector := binary.BigEndian.Uint64(mish[8:16])
+		dataStart := binary.BigEndian.Uint64(mish[24:32])
+		numChunksU := binary.BigEndian.Uint32(mish[200:204])
+		maxChunks := uint32((len(mish) - 204) / 40)
+		if numChunksU > maxChunks {
+			numChunksU = maxChunks
 		}
+		numChunks := int(numChunksU)
 
 		for i := range numChunks {
 			ent := mish[204+i*40 : 204+(i+1)*40]
@@ -158,30 +230,44 @@ func parseDMGBlkxXML(xmlStr string, dataForkOff, fileSize int64) []dmgSpan {
 			if cType == dmgChunkComment {
 				continue
 			}
-			secNum := int64(binary.BigEndian.Uint64(ent[8:16]))
-			secCnt := int64(binary.BigEndian.Uint64(ent[16:24]))
-			compOff := int64(binary.BigEndian.Uint64(ent[24:32]))
-			compLen := int64(binary.BigEndian.Uint64(ent[32:40]))
-			if secCnt <= 0 || firstSector+secNum < 0 {
+			secNum := binary.BigEndian.Uint64(ent[8:16])
+			secCnt := binary.BigEndian.Uint64(ent[16:24])
+			compOff := binary.BigEndian.Uint64(ent[24:32])
+			compLen := binary.BigEndian.Uint64(ent[32:40])
+
+			if secCnt == 0 || firstSector > maxVirtualSectors || secNum > maxVirtualSectors-firstSector {
 				continue
 			}
-			outStart := (firstSector + secNum) * dmgSectorSize
-			outLen := secCnt * dmgSectorSize
-			if outStart < 0 || outLen <= 0 || outStart > dmgMaxVirtualSize-outLen {
+			startSec := firstSector + secNum
+			if secCnt > maxVirtualSectors-startSec {
 				continue
 			}
-			absCompOff := dataForkOff + dataStart + compOff
-			if cType == dmgChunkRaw || cType == dmgChunkZlib || cType == dmgChunkBzip2 {
-				if absCompOff < 0 || compLen < 0 || absCompOff+compLen > fileSize {
+			outStart := int64(startSec) * dmgSectorSize
+			outLen := int64(secCnt) * dmgSectorSize
+
+			var absCompOff int64
+			var signedCompLen int64
+			if cType == dmgChunkRaw || cType == dmgChunkZlib || cType == dmgChunkBzip2 || cType == dmgChunkLZMA {
+				if dataForkOff > uFileSize || dataStart > uFileSize-dataForkOff {
 					continue
 				}
+				base := dataForkOff + dataStart
+				if compOff > uFileSize-base {
+					continue
+				}
+				absU := base + compOff
+				if compLen > uFileSize-absU {
+					continue
+				}
+				absCompOff = int64(absU)
+				signedCompLen = int64(compLen)
 			}
 			spans = append(spans, dmgSpan{
 				outStart: outStart,
 				outEnd:   outStart + outLen,
 				kind:     cType,
 				compOff:  absCompOff,
-				compLen:  compLen,
+				compLen:  signedCompLen,
 			})
 			if len(spans) >= 2_000_000 {
 				return spans
@@ -191,17 +277,50 @@ func parseDMGBlkxXML(xmlStr string, dataForkOff, fileSize int64) []dmgSpan {
 	return spans
 }
 
-func (d *DMGReaderAt) decodeCompressedSpan(idx int, sp dmgSpan) ([]byte, error) {
+func (d *DMGReaderAt) lookupCache(idx int) ([]byte, bool) {
 	d.cacheMu.Lock()
-	if d.cacheIdx == idx && d.cacheBytes != nil {
-		data := d.cacheBytes
-		d.cacheMu.Unlock()
-		return data, nil
+	defer d.cacheMu.Unlock()
+	for i := range d.cache {
+		if d.cache[i].spanIdx == idx && d.cache[i].data != nil {
+			d.cacheClock++
+			d.cache[i].stamp = d.cacheClock
+			return d.cache[i].data, true
+		}
 	}
-	d.cacheMu.Unlock()
+	return nil, false
+}
+
+func (d *DMGReaderAt) storeCache(idx int, data []byte) {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	d.cacheClock++
+	victim := 0
+	for i := range d.cache {
+		if d.cache[i].spanIdx == idx || d.cache[i].data == nil {
+			victim = i
+			break
+		}
+		if d.cache[i].stamp < d.cache[victim].stamp {
+			victim = i
+		}
+	}
+	d.cache[victim] = dmgCacheSlot{
+		spanIdx: idx,
+		data:    data,
+		stamp:   d.cacheClock,
+	}
+}
+
+func (d *DMGReaderAt) decodeCompressedSpan(idx int, sp dmgSpan) ([]byte, error) {
+	if cached, ok := d.lookupCache(idx); ok {
+		return cached, nil
+	}
 
 	outLen := sp.outEnd - sp.outStart
-	if outLen <= 0 || outLen > dmgMaxChunkBytes || sp.compLen > dmgMaxChunkBytes {
+	if outLen <= 0 || outLen > dmgMaxChunkBytes || sp.compLen <= 0 || sp.compLen > dmgMaxChunkBytes {
+		return nil, ErrCorruptArchive
+	}
+	if sp.compOff < 0 || sp.compOff > d.fileSize || sp.compLen > d.fileSize-sp.compOff {
 		return nil, ErrCorruptArchive
 	}
 	comp := make([]byte, sp.compLen)
@@ -221,9 +340,24 @@ func (d *DMGReaderAt) decodeCompressedSpan(idx int, sp dmgSpan) ([]byte, error) 
 		closer = zr
 	case dmgChunkBzip2:
 		reader = bzip2.NewReader(bytes.NewReader(comp))
+	case dmgChunkLZMA:
+		if len(comp) >= 6 && bytes.Equal(comp[:6], []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}) {
+			xr, err := xz.NewReader(bytes.NewReader(comp))
+			if err != nil {
+				return nil, ErrCorruptArchive
+			}
+			reader = xr
+		} else {
+			lr, err := lzma.NewReader(bytes.NewReader(comp))
+			if err != nil {
+				return nil, ErrCorruptArchive
+			}
+			reader = lr
+		}
 	default:
 		return nil, ErrUnsupportedFormat
 	}
+
 	out := make([]byte, outLen)
 	n, err := io.ReadFull(reader, out)
 	if closer != nil {
@@ -236,10 +370,7 @@ func (d *DMGReaderAt) decodeCompressedSpan(idx int, sp dmgSpan) ([]byte, error) 
 		clear(out[n:])
 	}
 
-	d.cacheMu.Lock()
-	d.cacheIdx = idx
-	d.cacheBytes = out
-	d.cacheMu.Unlock()
+	d.storeCache(idx, out)
 	return out, nil
 }
 
@@ -282,16 +413,21 @@ func (d *DMGReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		switch sp.kind {
 		case dmgChunkRaw:
 			rel := cur - sp.outStart
-			n, err := d.r.ReadAt(dst, sp.compOff+rel)
-			if err != nil && err != io.EOF {
-				return written + n, err
-			}
-			if n < take {
-				clear(dst[n:])
+			if rel < 0 || sp.compOff < 0 || sp.compOff > d.fileSize || rel > d.fileSize-sp.compOff {
+				clear(dst)
+			} else {
+				readCap := int(min(int64(take), d.fileSize-sp.compOff-rel))
+				n, err := d.r.ReadAt(dst[:readCap], sp.compOff+rel)
+				if err != nil && err != io.EOF {
+					return written + n, err
+				}
+				if n < take {
+					clear(dst[n:])
+				}
 			}
 			written += take
 			cur += int64(take)
-		case dmgChunkZlib, dmgChunkBzip2:
+		case dmgChunkZlib, dmgChunkBzip2, dmgChunkLZMA:
 			dec, err := d.decodeCompressedSpan(idx, sp)
 			if err != nil {
 				return written, err

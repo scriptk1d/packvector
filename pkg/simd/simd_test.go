@@ -443,3 +443,186 @@ func BenchmarkHasControlOrNonASCII_SIMD_64K(b *testing.B) {
 		}
 	}
 }
+
+func TestContainsFoldASCIIUppercaseAndBoundaryLengths(t *testing.T) {
+	needles := [][]byte{
+		[]byte(""),
+		[]byte("P"),
+		[]byte("p"),
+		[]byte("9"),
+		[]byte("PK"),
+		[]byte("pk"),
+		[]byte("Pk"),
+		[]byte("CMD"),
+		[]byte("PoWeRsHeLl"),
+		[]byte("POWERSHELL"),
+		[]byte("@[`{"),
+	}
+
+	// Verify ASCII boundary symbols around 'A'..'Z' and 'a'..'z' never false-alias under 0x20 XOR.
+	if ContainsFoldASCII([]byte("`@`"), []byte("@")) == false {
+		t.Fatal("expected exact symbol match")
+	}
+	if ContainsFoldASCII([]byte("```"), []byte("@")) {
+		t.Fatal("0x60 ('`') must not fold-match 0x40 ('@')")
+	}
+	if ContainsFoldASCII([]byte("@@@"), []byte("`")) {
+		t.Fatal("0x40 ('@') must not fold-match 0x60 ('`')")
+	}
+	if ContainsFoldASCII([]byte("{{{"), []byte("[")) {
+		t.Fatal("0x7b ('{') must not fold-match 0x5b ('[')")
+	}
+	if ContainsFoldASCII([]byte("[[["), []byte("{")) {
+		t.Fatal("0x5b ('[') must not fold-match 0x7b ('{')")
+	}
+
+	for n := 0; n <= 257; n++ {
+		base := make([]byte, n)
+		for i := range n {
+			// Fill with non-matching background containing trick partial matches ("p...l", "P...L").
+			switch i % 5 {
+			case 0:
+				base[i] = 'p'
+			case 1:
+				base[i] = 'x'
+			case 2:
+				base[i] = 'L'
+			case 3:
+				base[i] = '-'
+			default:
+				base[i] = '4'
+			}
+		}
+
+		for _, needle := range needles {
+			wantBase := bytes.Contains(bytes.ToLower(base), bytes.ToLower(needle))
+			if got := ContainsFoldASCII(base, needle); got != wantBase {
+				t.Fatalf("ContainsFoldASCII base mismatch len=%d needle=%q: got %v want %v", n, needle, got, wantBase)
+			}
+			if len(needle) > 0 && len(needle) <= n {
+				positions := []int{0, n/2 - len(needle)/2, n - len(needle)}
+				for _, pos := range positions {
+					if pos < 0 {
+						continue
+					}
+					sample := bytes.Clone(base)
+					for j, c := range needle {
+						// Alternate case in haystack relative to needle.
+						if j%2 == 0 && c >= 'a' && c <= 'z' {
+							c -= 0x20
+						} else if j%2 == 1 && c >= 'A' && c <= 'Z' {
+							c += 0x20
+						}
+						sample[pos+j] = c
+					}
+					if !ContainsFoldASCII(sample, needle) {
+						t.Fatalf("ContainsFoldASCII missed match len=%d pos=%d needle=%q", n, pos, needle)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestBoundaryLengths0To257AllKernels(t *testing.T) {
+	low, high := BuildGF256Tables(0x7b)
+	for n := 0; n <= 257; n++ {
+		a := make([]byte, n)
+		b := make([]byte, n)
+		for i := range n {
+			a[i] = byte((i*41 + 17) & 0x7f)
+			b[i] = byte((i*73 + 29) & 0xff)
+			if i%11 == 0 {
+				a[i] = '\n'
+			} else if a[i] < 0x20 || a[i] == 0x7f {
+				a[i] = 'A' + byte(i%26)
+			}
+		}
+
+		// GF256
+		gotGF := bytes.Clone(b)
+		wantGF := bytes.Clone(b)
+		MulAddGF256(gotGF, a, &low, &high)
+		mulAddGF256Scalar(wantGF, a, &low, &high)
+		if !bytes.Equal(gotGF, wantGF) {
+			t.Fatalf("MulAddGF256 mismatch at len=%d", n)
+		}
+
+		// XorBytes
+		gotXor := make([]byte, n)
+		wantXor := make([]byte, n)
+		XorBytes(gotXor, a, b)
+		xorBytesScalar(wantXor, a, b)
+		if !bytes.Equal(gotXor, wantXor) {
+			t.Fatalf("XorBytes mismatch at len=%d", n)
+		}
+
+		// CountByte & IndexNewlines
+		if got, want := CountByte(a, '\n'), countByteScalar(a, '\n'); got != want {
+			t.Fatalf("CountByte mismatch at len=%d: got %d want %d", n, got, want)
+		}
+		gotNL := IndexNewlines(a, []int{-7}, 1000)
+		wantNL := indexNewlinesScalar(a, []int{-7}, 1000)
+		if len(gotNL) != len(wantNL) {
+			t.Fatalf("IndexNewlines len mismatch at n=%d: got %d want %d", n, len(gotNL), len(wantNL))
+		}
+		for i := range gotNL {
+			if gotNL[i] != wantNL[i] {
+				t.Fatalf("IndexNewlines[%d] mismatch at n=%d: got %d want %d", i, n, gotNL[i], wantNL[i])
+			}
+		}
+	}
+
+	// Verify dense CountByte over >4080 matching bytes (guards against 8-bit lane overflow).
+	dense := bytes.Repeat([]byte{'\n'}, 9001)
+	if got := CountByte(dense, '\n'); got != 9001 {
+		t.Fatalf("CountByte dense overflow: got %d want 9001", got)
+	}
+}
+
+func TestByteHistogram256UniformRunsAndPeakWindowEntropy(t *testing.T) {
+	// Mix zero runs, 0xFF uniform runs, 'Z' runs, and pseudo-random bytes.
+	var payload []byte
+	payload = append(payload, make([]byte, 5000)...)
+	payload = append(payload, bytes.Repeat([]byte{0xff}, 333)...)
+	payload = append(payload, bytes.Repeat([]byte{'Z'}, 199)...)
+	highEnt := make([]byte, 4096)
+	for i := range highEnt {
+		highEnt[i] = byte((i*131 + (i >> 8) + 17) & 0xff)
+	}
+	// Place high-entropy block at an unaligned offset surrounded by 64 KiB of zero padding!
+	padded := make([]byte, 33333)
+	padded = append(padded, highEnt...)
+	padded = append(padded, make([]byte, 33333)...)
+	payload = append(payload, padded...)
+
+	var gotHist, wantHist [256]uint64
+	ByteHistogram256(payload, &gotHist)
+	for _, b := range payload {
+		wantHist[b]++
+	}
+	if gotHist != wantHist {
+		t.Fatalf("ByteHistogram256 mismatch with uniform-run fast path")
+	}
+
+	overall := ShannonEntropy(padded)
+	peak := PeakWindowEntropy(padded, 4096)
+	if overall >= 1.5 {
+		t.Fatalf("expected diluted overall entropy < 1.5 on zero-padded sample, got %f", overall)
+	}
+	if peak < 7.9 {
+		t.Fatalf("expected PeakWindowEntropy >= 7.9 on embedded high-entropy payload, got %f", peak)
+	}
+
+	// Also verify tail-placed high-entropy payload and tiny buffers.
+	tailPadded := append(make([]byte, 16384), highEnt...)
+	if tailPeak := PeakWindowEntropy(tailPadded, 4096); tailPeak < 7.9 {
+		t.Fatalf("expected tail PeakWindowEntropy >= 7.9, got %f", tailPeak)
+	}
+	if PeakWindowEntropy(nil, 4096) != 0 {
+		t.Fatal("expected 0 for empty slice")
+	}
+	if got, want := PeakWindowEntropy([]byte("abc"), 0), ShannonEntropy([]byte("abc")); math.Abs(got-want) > 1e-12 {
+		t.Fatalf("PeakWindowEntropy short slice mismatch: got %f want %f", got, want)
+	}
+}

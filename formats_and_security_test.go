@@ -30,18 +30,23 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/codec/deflate"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lz4"
+	_ "github.com/scriptk1d/packvector/pkg/codec/pbzx"
 	_ "github.com/scriptk1d/packvector/pkg/codec/s2"
 	_ "github.com/scriptk1d/packvector/pkg/codec/xz"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
 
 	_ "github.com/scriptk1d/packvector/pkg/format/ar"
+	_ "github.com/scriptk1d/packvector/pkg/format/arj"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
+	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
+	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
 	_ "github.com/scriptk1d/packvector/pkg/format/rar"
 	_ "github.com/scriptk1d/packvector/pkg/format/rawstream"
 	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
+	_ "github.com/scriptk1d/packvector/pkg/format/udf"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )
 

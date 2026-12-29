@@ -1,21 +1,47 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-//go:build linux
-
 package platform_test
 
 import (
 	"bytes"
+	"encoding/xml"
 	"image/png"
-	"os"
-	"path/filepath"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/scriptk1d/packvector/assets"
 	"github.com/scriptk1d/packvector/internal/platform"
 )
+
+func assertValidStrictXML(t *testing.T, label, xmlDoc string) {
+	t.Helper()
+	dec := xml.NewDecoder(strings.NewReader(xmlDoc))
+	dec.Strict = true
+	depth := 0
+	seenElem := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("%s failed strict encoding/xml parse: %v\n--- XML ---\n%s", label, err, xmlDoc)
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+			seenElem = true
+		case xml.EndElement:
+			depth--
+		}
+	}
+	if !seenElem || depth != 0 {
+		t.Fatalf("%s invalid element structure (seenElem=%v, depth=%d)", label, seenElem, depth)
+	}
+}
 
 func TestEmbeddedAppIconsValidAcrossAllFormats(t *testing.T) {
 	img256, err := png.Decode(bytes.NewReader(assets.IconPNG256()))
@@ -50,63 +76,95 @@ func TestEmbeddedAppIconsValidAcrossAllFormats(t *testing.T) {
 	}
 }
 
-func TestLinuxContextMenuInstallAndUninstallPreservesUserThunarActions(t *testing.T) {
-	tmp := t.TempDir()
-	dataHome := filepath.Join(tmp, "share")
-	configHome := filepath.Join(tmp, "config")
-	fakeBin := "/usr/local/bin/packvector"
-
-	// Pre-seed a user Thunar uca.xml with an existing custom action.
-	ucaPath := filepath.Join(configHome, "Thunar", "uca.xml")
-	if err := os.MkdirAll(filepath.Dir(ucaPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	userAction := `<?xml version="1.0" encoding="UTF-8"?>
-<actions>
-<action>
-	<name>Open Terminal Here</name>
-	<unique-id>user-term-1</unique-id>
-	<command>alacritty</command>
-</action>
-</actions>
-`
-	if err := os.WriteFile(ucaPath, []byte(userAction), 0o644); err != nil {
-		t.Fatal(err)
+func TestMacWorkflowAndThunarXMLParseCleanlyWithSpecialChars(t *testing.T) {
+	execPaths := []string{
+		"/Applications/PackVector.app/Contents/MacOS/packvector",
+		`/Users/Alice & Bob/Apps <"Pack'Vector">/packvector`,
 	}
 
-	rep, err := platform.InstallLinuxContextMenus(dataHome, configHome, fakeBin)
-	if err != nil {
-		t.Fatalf("InstallLinuxContextMenus: %v", err)
+	for _, execPath := range execPaths {
+		specs := platform.BuildMacWorkflowSpecs(execPath)
+		if len(specs) != 5 {
+			t.Fatalf("expected 5 macOS Finder Quick Action workflows, got %d", len(specs))
+		}
+
+		wantBundles := map[string]string{
+			"PackVector - Extract Here.workflow":      `--hud "$f"`,
+			"PackVector - Extract To Folder.workflow": `--extract-to "$f"`,
+			"PackVector - Open Archive.workflow":      `"$1"`,
+			"PackVector - Compress.workflow":          `--pack-dialog "$@"`,
+			"PackVector - Security Audit.workflow":    `--view=audit "$f"`,
+		}
+		for _, sp := range specs {
+			wantSub, ok := wantBundles[sp.BundleName]
+			if !ok {
+				t.Errorf("unexpected macOS workflow bundle %q", sp.BundleName)
+			} else if !strings.Contains(sp.ShellCmd, wantSub) {
+				t.Errorf("workflow %q command %q missing %q", sp.BundleName, sp.ShellCmd, wantSub)
+			}
+			delete(wantBundles, sp.BundleName)
+
+			plistXML := platform.BuildMacServiceInfoPlist(sp.MenuTitle)
+			assertValidStrictXML(t, sp.BundleName+"/Info.plist", plistXML)
+
+			wflowXML := platform.BuildMacDocumentWflow(sp.ShellCmd)
+			assertValidStrictXML(t, sp.BundleName+"/document.wflow", wflowXML)
+		}
+		if len(wantBundles) != 0 {
+			t.Fatalf("missing expected macOS workflows: %v", wantBundles)
+		}
+
+		// Also verify Info.plist escaping when MenuTitle itself contains all 5 XML entities.
+		trickyPlist := platform.BuildMacServiceInfoPlist(`PackVector: Extract & Inspect <"Archive's">`)
+		assertValidStrictXML(t, "tricky Info.plist", trickyPlist)
+
+		// Verify Thunar uca.xml block wrapped in <actions>...</actions> parses strictly to io.EOF.
+		ucaDoc := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<actions>\n" +
+			platform.BuildThunarUCABlock(execPath) + "\n</actions>\n"
+		assertValidStrictXML(t, "Thunar uca.xml ("+execPath+")", ucaDoc)
 	}
-	if rep.InstalledCount() != len(rep.Targets) || len(rep.Targets) < 5 {
-		t.Fatalf("expected all >=5 Linux targets installed, got %d/%d (%+v)", rep.InstalledCount(), len(rep.Targets), rep.Targets)
+}
+
+func TestArchiveExtensionsAndMIMECoverage(t *testing.T) {
+	exts := platform.SupportedArchiveExtensions()
+	requiredExts := []string{
+		"zip", "7z", "rar", "tar", "zst", "tzst", "gz", "tgz", "xz", "txz",
+		"lzma", "tlz", "bz2", "tbz2", "lz4", "br", "s2", "z",
+		"iso", "udf", "hfs", "dmg", "vhd", "vhdx", "qcow2", "vmdk",
+		"cab", "msi", "xar", "pkg", "squashfs", "sqfs", "appimage", "erofs",
+		"deb", "rpm", "cpio", "ar", "lzh", "lha", "arj", "jar", "apk", "001",
+	}
+	for _, want := range requiredExts {
+		if !slices.Contains(exts, want) {
+			t.Errorf("SupportedArchiveExtensions missing %q", want)
+		}
 	}
 
-	// Verify hicolor icons and Thunar merge preserved user's existing action.
-	if _, err := os.Stat(filepath.Join(dataHome, "icons", "hicolor", "256x256", "apps", "packvector.png")); err != nil {
-		t.Fatalf("expected installed 256x256 hicolor icon: %v", err)
+	desktop := platform.FreedesktopEntry("/usr/bin/packvector")
+	requiredMIMEs := []string{
+		"application/x-cd-image",
+		"application/x-udf-image",
+		"application/x-apple-diskimage",
+		"application/x-hfs",
+		"application/x-vhd-disk",
+		"application/x-vhdx-disk",
+		"application/x-qemu-disk",
+		"application/x-vmdk-disk",
+		"application/vnd.ms-cab-compressed",
+		"application/x-msi",
+		"application/x-xar",
+		"application/vnd.squashfs",
+		"application/x-erofs",
+		"application/x-lha",
+		"application/x-arj",
+		"application/x-lzma",
+		"application/x-brotli",
+		"application/java-archive",
+		"application/vnd.android.package-archive",
 	}
-	mergedUCA, err := os.ReadFile(ucaPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(mergedUCA), "user-term-1") || !strings.Contains(string(mergedUCA), "packvector-uca-extract") {
-		t.Fatalf("expected merged uca.xml to preserve user-term-1 and include packvector actions:\n%s", string(mergedUCA))
-	}
-
-	// Verify clean uninstall removes PackVector actions while preserving user's Thunar action.
-	unRep, err := platform.UninstallLinuxContextMenus(dataHome, configHome, fakeBin)
-	if err != nil {
-		t.Fatalf("UninstallLinuxContextMenus: %v", err)
-	}
-	if unRep.InstalledCount() != 0 {
-		t.Fatalf("expected 0 installed targets after uninstall, got %d (%+v)", unRep.InstalledCount(), unRep.Targets)
-	}
-	cleanedUCA, err := os.ReadFile(ucaPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(cleanedUCA), "user-term-1") || strings.Contains(string(cleanedUCA), "packvector-uca-extract") {
-		t.Fatalf("expected uninstalled uca.xml to keep user-term-1 and remove packvector actions:\n%s", string(cleanedUCA))
+	for _, mime := range requiredMIMEs {
+		if !strings.Contains(desktop, mime+";") {
+			t.Errorf("FreedesktopEntry missing MIME type %q", mime)
+		}
 	}
 }

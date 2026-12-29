@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -104,7 +103,7 @@ func OpenSalvage(r io.ReaderAt, size int64, opts vfs.OpenOptions) (vfs.ArchiveRe
 			continue
 		}
 		// Reject false-positive PK\x03\x04 hits inside compressed data by checking method sanity.
-		if method != MethodStore && method != MethodDeflate && method != MethodZstd && method != MethodWinZipAES {
+		if !isSupportedZipMethod(method) {
 			continue
 		}
 
@@ -115,6 +114,32 @@ func OpenSalvage(r io.ReaderAt, size int64, opts vfs.OpenOptions) (vfs.ArchiveRe
 		// Reject obvious garbage filenames containing NUL bytes.
 		if bytes.IndexByte(nameBytes, 0) >= 0 {
 			continue
+		}
+
+		// Parse ZIP64 0x0001 extra field when 32-bit size fields hold 0xFFFFFFFF sentinel.
+		if extraLen > 0 && (compSize == 0xFFFFFFFF || uncompSize == 0xFFFFFFFF) {
+			extraBuf := make([]byte, extraLen)
+			if _, err := r.ReadAt(extraBuf, off+30+int64(nameLen)); err == nil {
+				for cur := extraBuf; len(cur) >= 4; {
+					eid := binary.LittleEndian.Uint16(cur[0:2])
+					esz := int(binary.LittleEndian.Uint16(cur[2:4]))
+					if 4+esz > len(cur) {
+						break
+					}
+					if eid == extraIDZip64 {
+						p := cur[4 : 4+esz]
+						if uncompSize == 0xFFFFFFFF && len(p) >= 8 {
+							uncompSize = int64(binary.LittleEndian.Uint64(p[:8]))
+							p = p[8:]
+						}
+						if compSize == 0xFFFFFFFF && len(p) >= 8 {
+							compSize = int64(binary.LittleEndian.Uint64(p[:8]))
+						}
+						break
+					}
+					cur = cur[4+esz:]
+				}
+			}
 		}
 
 		dataOff := off + 30 + int64(nameLen) + int64(extraLen)
@@ -183,6 +208,16 @@ func OpenSalvage(r io.ReaderAt, size int64, opts vfs.OpenOptions) (vfs.ArchiveRe
 	}, nil
 }
 
+func isSupportedZipMethod(m uint16) bool {
+	switch m {
+	case MethodStore, MethodDeflate, MethodDeflate64, MethodBZip2, MethodLZMA,
+		MethodZstdLegacy, MethodZstd, MethodXZ, MethodPPMd, MethodWinZipAES:
+		return true
+	default:
+		return false
+	}
+}
+
 func dosDateTimeToTime(d, t uint16) time.Time {
 	year := int((d>>9)&0x7f) + 1980
 	month := time.Month((d >> 5) & 0x0f)
@@ -221,20 +256,7 @@ func (s *salvageReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadClo
 		return nil, vfs.ErrPasswordRequired
 	}
 	sec := io.NewSectionReader(s.r, m.dataOffset, m.compSize)
-	switch m.method {
-	case MethodStore:
-		return io.NopCloser(sec), nil
-	case MethodDeflate:
-		return acquireFlateReader(sec), nil
-	case MethodZstd:
-		dec, err := zstd.NewReader(sec, zstd.WithDecoderConcurrency(1))
-		if err != nil {
-			return nil, err
-		}
-		return dec.IOReadCloser(), nil
-	default:
-		return nil, fmt.Errorf("zip/salvage: unsupported compression method %d", m.method)
-	}
+	return wrapInnerDecompressorSized(sec, m.method, s.entries[id].UncompressedSize)
 }
 
 func (s *salvageReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
@@ -253,15 +275,20 @@ func (s *salvageReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		}
 		e := &s.entries[id]
 		if e.IsDir() {
-			_ = sink.ConsumeEntry(ctx, e, nil)
+			if err := sink.ConsumeEntry(ctx, e, nil); err != nil {
+				return err
+			}
 			continue
 		}
 		rc, err := s.OpenEntry(ctx, id)
 		if err != nil {
 			continue
 		}
-		_ = sink.ConsumeEntry(ctx, e, rc)
+		cErr := sink.ConsumeEntry(ctx, e, rc)
 		_ = rc.Close()
+		if cErr != nil {
+			return cErr
+		}
 	}
 	return nil
 }

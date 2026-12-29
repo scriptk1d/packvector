@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/scriptk1d/packvector/internal/charset"
 	"github.com/scriptk1d/packvector/internal/security"
@@ -28,6 +30,7 @@ const (
 	largeEntryThreshold     = 4 << 20
 	smallBatchSize          = 64
 	sequentialAsyncMaxBytes = 1 << 20
+	asyncQueueMaxBytes      = 32 << 20
 )
 
 var asyncPayloadBufPool = sync.Pool{
@@ -45,6 +48,11 @@ type ExtractJob struct {
 	Targets         []vfs.EntryID
 	IncludePatterns []string
 	ExcludePatterns []string
+	PathOverrides   map[vfs.EntryID]string
+	FlattenPaths    bool
+	StripComponents int
+	TrimPrefix      string
+	SourceCleanup   bool
 	Concurrency     int
 	WriterOpts      security.RootWriterOptions
 	Telemetry       *Telemetry
@@ -52,10 +60,12 @@ type ExtractJob struct {
 
 // ExtractResult summarizes the completed extraction output location.
 type ExtractResult struct {
-	FinalDestDir   string
-	WrappedInSub   bool
-	SkippedThreats int64
-	BrokenFiles    int64
+	FinalDestDir     string
+	WrappedInSub     bool
+	SkippedThreats   int64
+	SkippedConflicts int64
+	BrokenFiles      int64
+	SourceCleaned    bool
 }
 
 // MatchesPathFilters evaluates optional glob include/exclude filters against an archive entry path.
@@ -106,16 +116,118 @@ func MatchesPathFilters(entryPath string, includes, excludes []string) bool {
 	return true
 }
 
+type pathTransformOpts struct {
+	overrides       map[vfs.EntryID]string
+	flatten         bool
+	stripComponents int
+	trimPrefix      string
+}
+
+func (o pathTransformOpts) active() bool {
+	return len(o.overrides) > 0 || o.flatten || o.stripComponents > 0 || o.trimPrefix != ""
+}
+
+func transformExtractPath(id vfs.EntryID, origPath string, isDir bool, o pathTransformOpts) (string, bool) {
+	raw := origPath
+	if o.overrides != nil {
+		if ov, ok := o.overrides[id]; ok && ov != "" {
+			raw = ov
+		}
+	}
+	hadTrailingSlash := strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, "\\")
+	norm := strings.Trim(strings.ReplaceAll(raw, "\\", "/"), "/")
+	if norm == "" {
+		return "", false
+	}
+
+	if o.trimPrefix != "" {
+		pre := strings.Trim(strings.ReplaceAll(o.trimPrefix, "\\", "/"), "/")
+		if pre != "" {
+			if norm == pre {
+				return "", false
+			}
+			if strings.HasPrefix(norm, pre+"/") {
+				norm = strings.TrimPrefix(norm, pre+"/")
+			} else {
+				return "", false
+			}
+		}
+	}
+
+	if o.stripComponents > 0 {
+		segs := strings.Split(norm, "/")
+		if len(segs) <= o.stripComponents {
+			return "", false
+		}
+		norm = strings.Join(segs[o.stripComponents:], "/")
+	}
+
+	if o.flatten {
+		if isDir {
+			return "", false
+		}
+		base := path.Base(norm)
+		if base == "" || base == "." || base == "/" {
+			return "", false
+		}
+		return base, true
+	}
+
+	if isDir && (hadTrailingSlash || !strings.HasSuffix(norm, "/")) {
+		return norm + "/", true
+	}
+	return norm, true
+}
+
+type pathRewriteSink struct {
+	inner vfs.EntrySink
+	opts  pathTransformOpts
+}
+
+func (p *pathRewriteSink) ThreadSafe() bool { return p.inner.ThreadSafe() }
+
+func (p *pathRewriteSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
+	newPath, keep := transformExtractPath(entry.ID, entry.Path, entry.IsDir(), p.opts)
+	if !keep {
+		if r != nil {
+			_, _ = io.Copy(io.Discard, r)
+		}
+		return nil
+	}
+	if newPath == entry.Path {
+		return p.inner.ConsumeEntry(ctx, entry, r)
+	}
+	eCopy := *entry
+	eCopy.Path = newPath
+	return p.inner.ConsumeEntry(ctx, &eCopy, r)
+}
+
 // ExecuteExtract dispatches extraction across workers tailored to the archive's physical topology.
 func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (ExtractResult, error) {
 	allEntries := r.Entries()
+	pOpts := pathTransformOpts{
+		overrides:       job.PathOverrides,
+		flatten:         job.FlattenPaths,
+		stripComponents: job.StripComponents,
+		trimPrefix:      job.TrimPrefix,
+	}
+
 	selected := resolveTargetEntries(allEntries, job.Targets)
-	if len(job.IncludePatterns) > 0 || len(job.ExcludePatterns) > 0 {
+	if len(job.IncludePatterns) > 0 || len(job.ExcludePatterns) > 0 || pOpts.active() {
 		filtered := make([]*vfs.Entry, 0, len(selected))
 		for _, e := range selected {
-			if MatchesPathFilters(e.Path, job.IncludePatterns, job.ExcludePatterns) {
-				filtered = append(filtered, e)
+			p := e.Path
+			if pOpts.active() {
+				np, keep := transformExtractPath(e.ID, e.Path, e.IsDir(), pOpts)
+				if !keep {
+					continue
+				}
+				p = np
 			}
+			if (len(job.IncludePatterns) > 0 || len(job.ExcludePatterns) > 0) && !MatchesPathFilters(p, job.IncludePatterns, job.ExcludePatterns) {
+				continue
+			}
+			filtered = append(filtered, e)
 		}
 		selected = filtered
 	}
@@ -123,7 +235,18 @@ func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (E
 	destDir := job.BaseDestDir
 	var wrapped bool
 	if job.UseSmartDir && len(job.Targets) == 0 {
-		plan, err := security.PlanSmartRoot(job.BaseDestDir, job.ArchiveName, allEntries)
+		smartInput := allEntries
+		if pOpts.active() {
+			smartInput = make([]vfs.Entry, 0, len(allEntries))
+			for i := range allEntries {
+				e := allEntries[i]
+				if np, keep := transformExtractPath(e.ID, e.Path, e.IsDir(), pOpts); keep {
+					e.Path = np
+					smartInput = append(smartInput, e)
+				}
+			}
+		}
+		plan, err := security.PlanSmartRoot(job.BaseDestDir, job.ArchiveName, smartInput)
 		if err != nil {
 			return ExtractResult{}, err
 		}
@@ -158,6 +281,11 @@ func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (E
 		return ExtractResult{}, err
 	}
 
+	var writeSink vfs.EntrySink = writer
+	if pOpts.active() {
+		writeSink = &pathRewriteSink{inner: writer, opts: pOpts}
+	}
+
 	workers := job.Concurrency
 	if workers <= 0 {
 		workers = max(runtime.GOMAXPROCS(0), 1)
@@ -169,25 +297,26 @@ func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (E
 	var execErr error
 	switch r.Caps().Topology {
 	case vfs.TopologyRandomAccess:
-		execErr = dispatchRandomAccess(runCtx, cancel, r, selected, writer, workers)
+		execErr = dispatchRandomAccess(runCtx, cancel, r, selected, writeSink, workers)
 	case vfs.TopologySolidStream:
-		execErr = dispatchSolidStreams(runCtx, cancel, r, selected, writer, workers)
+		execErr = dispatchSolidStreams(runCtx, cancel, r, selected, writeSink, workers)
 	default:
-		execErr = dispatchSequentialPipelined(runCtx, cancel, r, selected, writer, workers)
+		execErr = dispatchSequentialPipelined(runCtx, cancel, r, selected, writeSink, writer, pOpts, workers)
 	}
 
 	if execErr != nil {
-		_ = writer.Finalize(context.Background())
+		_ = writer.Close()
 		return ExtractResult{}, execErr
 	}
 	if err := writer.Finalize(runCtx); err != nil {
 		return ExtractResult{}, err
 	}
 	return ExtractResult{
-		FinalDestDir:   destDir,
-		WrappedInSub:   wrapped,
-		SkippedThreats: writer.SkippedThreats(),
-		BrokenFiles:    writer.BrokenFiles(),
+		FinalDestDir:     destDir,
+		WrappedInSub:     wrapped,
+		SkippedThreats:   writer.SkippedThreats(),
+		SkippedConflicts: writer.SkippedConflicts(),
+		BrokenFiles:      writer.BrokenFiles(),
 	}, nil
 }
 
@@ -379,7 +508,9 @@ func dispatchSequentialPipelined(
 	cancel context.CancelCauseFunc,
 	r vfs.ArchiveReader,
 	entries []*vfs.Entry,
-	writer *security.RootWriter,
+	writeSink vfs.EntrySink,
+	rw *security.RootWriter,
+	pOpts pathTransformOpts,
 	workers int,
 ) error {
 	if len(entries) == 0 {
@@ -391,16 +522,12 @@ func dispatchSequentialPipelined(
 	}
 	slices.Sort(ids)
 
-	if workers <= 1 {
-		return r.ExtractBatch(ctx, ids, writer)
+	if workers <= 1 || rw == nil {
+		return r.ExtractBatch(ctx, ids, writeSink)
 	}
 
-	pipe := &pipelinedDiskSink{
-		ctx:    ctx,
-		cancel: cancel,
-		writer: writer,
-		ch:     make(chan asyncDiskItem, workers*8),
-	}
+	pipe := newPipelinedDiskSink(ctx, cancel, rw, pOpts, workers)
+	defer pipe.closeWaiters()
 	pipe.startWorkers(workers)
 
 	batchErr := r.ExtractBatch(ctx, ids, pipe)
@@ -414,13 +541,78 @@ func dispatchSequentialPipelined(
 }
 
 type pipelinedDiskSink struct {
-	ctx      context.Context
-	cancel   context.CancelCauseFunc
-	writer   *security.RootWriter
-	ch       chan asyncDiskItem
-	wg       sync.WaitGroup
-	errOnce  sync.Once
-	firstErr error
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	writer     *security.RootWriter
+	pOpts      pathTransformOpts
+	keepBroken bool
+	ch         chan asyncDiskItem
+	wg         sync.WaitGroup
+	errOnce    sync.Once
+	firstErr   error
+
+	qMu         sync.Mutex
+	qCond       *sync.Cond
+	queuedBytes int64
+	stopWake    func() bool
+}
+
+func newPipelinedDiskSink(
+	ctx context.Context,
+	cancel context.CancelCauseFunc,
+	writer *security.RootWriter,
+	pOpts pathTransformOpts,
+	workers int,
+) *pipelinedDiskSink {
+	p := &pipelinedDiskSink{
+		ctx:    ctx,
+		cancel: cancel,
+		writer: writer,
+		pOpts:  pOpts,
+		ch:     make(chan asyncDiskItem, workers*8),
+	}
+	p.qCond = sync.NewCond(&p.qMu)
+	p.stopWake = context.AfterFunc(ctx, func() {
+		p.qMu.Lock()
+		p.qCond.Broadcast()
+		p.qMu.Unlock()
+	})
+	return p
+}
+
+func (p *pipelinedDiskSink) closeWaiters() {
+	if p.stopWake != nil {
+		p.stopWake()
+	}
+}
+
+func (p *pipelinedDiskSink) acquireBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	p.qMu.Lock()
+	defer p.qMu.Unlock()
+	for p.queuedBytes > 0 && p.queuedBytes+n > asyncQueueMaxBytes {
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		p.qCond.Wait()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	p.queuedBytes += n
+	return nil
+}
+
+func (p *pipelinedDiskSink) releaseBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	p.qMu.Lock()
+	p.queuedBytes = max(p.queuedBytes-n, 0)
+	p.qCond.Signal()
+	p.qMu.Unlock()
 }
 
 func (p *pipelinedDiskSink) ThreadSafe() bool { return false }
@@ -438,6 +630,7 @@ func (p *pipelinedDiskSink) startWorkers(workers int) {
 		go func() {
 			defer p.wg.Done()
 			for item := range p.ch {
+				itemBytes := int64(len(item.data))
 				if p.ctx.Err() == nil {
 					if err := p.writer.ConsumeBufferedEntry(p.ctx, &item.entry, item.data); err != nil {
 						p.recordErr(err)
@@ -449,14 +642,37 @@ func (p *pipelinedDiskSink) startWorkers(workers int) {
 						asyncPayloadBufPool.Put(item.bufPtr)
 					}
 				}
+				p.releaseBytes(itemBytes)
 			}
 		}()
 	}
 }
 
+type errReader struct {
+	err error
+}
+
+func (e errReader) Read(_ []byte) (int, error) {
+	return 0, e.err
+}
+
 func (p *pipelinedDiskSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if p.pOpts.active() {
+		newPath, keep := transformExtractPath(entry.ID, entry.Path, entry.IsDir(), p.pOpts)
+		if !keep {
+			if r != nil {
+				_, _ = io.Copy(io.Discard, r)
+			}
+			return nil
+		}
+		if newPath != entry.Path {
+			eCopy := *entry
+			eCopy.Path = newPath
+			entry = &eCopy
+		}
 	}
 	// Directories, symlinks, hardlinks, and large files (> 1 MiB) bypass the small-file memory queue.
 	if !entry.Mode.IsRegular() || entry.IsHardlink() || entry.IsSymlink() || r == nil || entry.UncompressedSize < 0 || entry.UncompressedSize > sequentialAsyncMaxBytes {
@@ -481,15 +697,31 @@ func (p *pipelinedDiskSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 		buf = buf[:sz]
 	}
 	n, err := io.ReadFull(r, buf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	if err != nil {
+		if (err == io.EOF || err == io.ErrUnexpectedEOF) && p.keepBroken && n > 0 {
+			partial := append([]byte(nil), buf[:n]...)
+			*bufPtr = buf[:0]
+			asyncPayloadBufPool.Put(bufPtr)
+			return p.writer.ConsumeEntry(ctx, entry, io.MultiReader(bytes.NewReader(partial), errReader{err: io.ErrUnexpectedEOF}))
+		}
 		*bufPtr = buf[:0]
 		asyncPayloadBufPool.Put(bufPtr)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	*bufPtr = buf[:n]
 
+	if aErr := p.acquireBytes(int64(n)); aErr != nil {
+		*bufPtr = buf[:0]
+		asyncPayloadBufPool.Put(bufPtr)
+		return aErr
+	}
+
 	select {
 	case <-ctx.Done():
+		p.releaseBytes(int64(n))
 		*bufPtr = buf[:0]
 		asyncPayloadBufPool.Put(bufPtr)
 		return ctx.Err()
@@ -529,6 +761,10 @@ type DirectExtractJob struct {
 	Password        vfs.PasswordProvider
 	IncludePatterns []string
 	ExcludePatterns []string
+	FlattenPaths    bool
+	StripComponents int
+	TrimPrefix      string
+	SourceCleanup   bool
 	Salvage         bool
 	Concurrency     int
 	WriterOpts      security.RootWriterOptions
@@ -542,10 +778,20 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 	if err != nil {
 		return ExtractResult{}, err
 	}
-	defer src.Close()
+	srcClosed := false
+	closeSource := func() {
+		if !srcClosed {
+			srcClosed = true
+			_ = src.Close()
+		}
+	}
+	defer closeSource()
 
 	if job.WriterOpts.SourcePath == "" {
 		job.WriterOpts.SourcePath = filePath
+	}
+	if job.WriterOpts.ArchivePhysicalSize <= 0 && src.TotalSize > 0 {
+		job.WriterOpts.ArchivePhysicalSize = src.TotalSize
 	}
 
 	baseName := src.LogicalName
@@ -568,36 +814,57 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 		Salvage:     job.Salvage,
 	}
 
+	var res ExtractResult
+	var exErr error
 	if dd, ok := vfs.DefaultRegistry.ResolveDirectExtract(ctx, src.Reader, openOpts); ok {
-		return executeSinglePassDirect(ctx, src.Reader, totalSize, baseName, dd, openOpts, job, workers)
-	}
+		res, exErr = executeSinglePassDirect(ctx, src.Reader, totalSize, baseName, dd, openOpts, job, workers)
+	} else {
+		// Fast-index or non-direct container (.zip, uncompressed .tar, .7z, .rar, .deb, .rpm, .iso, .squashfs):
+		// open directly without allocating unused GUI directory-tree structures.
+		ar, oErr := vfs.DefaultRegistry.Open(ctx, src.Reader, openOpts)
+		if oErr != nil {
+			return ExtractResult{}, oErr
+		}
 
-	// Fast-index or non-direct container (.zip, uncompressed .tar, .7z, .rar, .deb, .rpm, .iso, .squashfs):
-	// open directly without allocating unused GUI directory-tree structures.
-	ar, err := vfs.DefaultRegistry.Open(ctx, src.Reader, openOpts)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	defer ar.Close()
+		reqCharset := job.CharsetOverride
+		if reqCharset == "" {
+			reqCharset = charset.EncodingAuto
+		}
+		if entries := ar.Entries(); len(entries) > 0 {
+			charset.ApplyEntries(entries, reqCharset)
+		}
 
-	reqCharset := job.CharsetOverride
-	if reqCharset == "" {
-		reqCharset = charset.EncodingAuto
+		res, exErr = ExecuteExtract(ctx, ar, ExtractJob{
+			ArchiveName:     baseName,
+			BaseDestDir:     job.BaseDestDir,
+			UseSmartDir:     job.UseSmartDir,
+			IncludePatterns: job.IncludePatterns,
+			ExcludePatterns: job.ExcludePatterns,
+			FlattenPaths:    job.FlattenPaths,
+			StripComponents: job.StripComponents,
+			TrimPrefix:      job.TrimPrefix,
+			SourceCleanup:   job.SourceCleanup,
+			Concurrency:     workers,
+			WriterOpts:      job.WriterOpts,
+			Telemetry:       job.Telemetry,
+		})
+		_ = ar.Close()
 	}
-	if entries := ar.Entries(); len(entries) > 0 {
-		charset.ApplyEntries(entries, reqCharset)
-	}
+	closeSource()
 
-	return ExecuteExtract(ctx, ar, ExtractJob{
-		ArchiveName:     baseName,
-		BaseDestDir:     job.BaseDestDir,
-		UseSmartDir:     job.UseSmartDir,
-		IncludePatterns: job.IncludePatterns,
-		ExcludePatterns: job.ExcludePatterns,
-		Concurrency:     workers,
-		WriterOpts:      job.WriterOpts,
-		Telemetry:       job.Telemetry,
-	})
+	if exErr != nil {
+		return res, exErr
+	}
+	if job.SourceCleanup && res.SkippedThreats == 0 && res.BrokenFiles == 0 && res.SkippedConflicts == 0 && len(src.VolumePaths) > 0 {
+		allRemoved := true
+		for _, vp := range src.VolumePaths {
+			if rmErr := os.Remove(vp); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+				allRemoved = false
+			}
+		}
+		res.SourceCleaned = allRemoved
+	}
+	return res, nil
 }
 
 type progressHintReaderAt struct {
@@ -654,6 +921,9 @@ type directExtractAdapterSink struct {
 	inner          vfs.EntrySink
 	charsetReq     string
 	applyCharset   bool
+	autoCharset    bool
+	detectedEnc    string
+	pOpts          pathTransformOpts
 	includes       []string
 	excludes       []string
 	trackSmartRoot bool
@@ -663,10 +933,40 @@ type directExtractAdapterSink struct {
 func (d *directExtractAdapterSink) ThreadSafe() bool { return false }
 
 func (d *directExtractAdapterSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
-	if d.applyCharset && len(entry.RawName) > 0 {
-		eCopy := *entry
-		eCopy.Path = charset.DecodeRawPath(entry.RawName, d.charsetReq)
-		entry = &eCopy
+	if len(entry.RawName) > 0 && entry.Flags&vfs.EntryFlagRawUTF8 == 0 {
+		if d.applyCharset {
+			eCopy := *entry
+			eCopy.Path = charset.DecodeRawPath(entry.RawName, d.charsetReq)
+			entry = &eCopy
+		} else if d.autoCharset && !utf8.Valid(entry.RawName) {
+			if d.detectedEnc == "" {
+				det := charset.DetectBest([]vfs.Entry{*entry})
+				if det != "" && det != charset.EncodingUTF8 {
+					d.detectedEnc = det
+				} else {
+					d.detectedEnc = charset.EncodingUTF8
+				}
+			}
+			if d.detectedEnc != "" && d.detectedEnc != charset.EncodingUTF8 {
+				eCopy := *entry
+				eCopy.Path = charset.DecodeRawPath(entry.RawName, d.detectedEnc)
+				entry = &eCopy
+			}
+		}
+	}
+	if d.pOpts.active() {
+		np, keep := transformExtractPath(entry.ID, entry.Path, entry.IsDir(), d.pOpts)
+		if !keep {
+			if r != nil {
+				_, _ = io.Copy(io.Discard, r)
+			}
+			return nil
+		}
+		if np != entry.Path {
+			eCopy := *entry
+			eCopy.Path = np
+			entry = &eCopy
+		}
 	}
 	if (len(d.includes) > 0 || len(d.excludes) > 0) && !MatchesPathFilters(entry.Path, d.includes, d.excludes) {
 		if r != nil {
@@ -709,12 +1009,15 @@ func executeSinglePassDirect(
 		writeDir = sd
 		defer func() {
 			if stageDir != "" {
-				_ = os.RemoveAll(stageDir)
+				removeStageDirForce(stageDir)
 			}
 		}()
 	}
 
 	wOpts := job.WriterOpts
+	if wOpts.ArchivePhysicalSize <= 0 && totalSize > 0 {
+		wOpts.ArchivePhysicalSize = totalSize
+	}
 	origProgress := wOpts.OnProgress
 	wOpts.OnProgress = func(bytesDelta, filesDelta int64) {
 		if job.Telemetry != nil {
@@ -736,23 +1039,27 @@ func executeSinglePassDirect(
 	var innerSink vfs.EntrySink = writer
 	var pipe *pipelinedDiskSink
 	if workers > 1 {
-		pipe = &pipelinedDiskSink{
-			ctx:    runCtx,
-			cancel: cancel,
-			writer: writer,
-			ch:     make(chan asyncDiskItem, workers*8),
-		}
+		pipe = newPipelinedDiskSink(runCtx, cancel, writer, pathTransformOpts{}, workers)
+		pipe.keepBroken = wOpts.KeepBroken
+		defer pipe.closeWaiters()
 		pipe.startWorkers(workers)
 		innerSink = pipe
 	}
 
 	reqCharset := strings.TrimSpace(job.CharsetOverride)
-	applyCharset := reqCharset != "" && !strings.EqualFold(reqCharset, charset.EncodingAuto) && !strings.EqualFold(reqCharset, charset.EncodingUTF8)
+	autoCharset := reqCharset == "" || strings.EqualFold(reqCharset, charset.EncodingAuto)
+	applyCharset := !autoCharset && !strings.EqualFold(reqCharset, charset.EncodingUTF8)
 
 	adapter := &directExtractAdapterSink{
-		inner:          innerSink,
-		charsetReq:     reqCharset,
-		applyCharset:   applyCharset,
+		inner:        innerSink,
+		charsetReq:   reqCharset,
+		applyCharset: applyCharset,
+		autoCharset:  autoCharset,
+		pOpts: pathTransformOpts{
+			flatten:         job.FlattenPaths,
+			stripComponents: job.StripComponents,
+			trimPrefix:      job.TrimPrefix,
+		},
 		includes:       job.IncludePatterns,
 		excludes:       job.ExcludePatterns,
 		trackSmartRoot: job.UseSmartDir,
@@ -777,7 +1084,11 @@ func executeSinglePassDirect(
 	}
 
 	if extractErr != nil {
-		_ = writer.Finalize(context.Background())
+		if wOpts.KeepBroken && !errors.Is(extractErr, context.Canceled) && !errors.Is(extractErr, security.ErrBombRatio) && !errors.Is(extractErr, security.ErrBombQuota) {
+			_ = writer.Finalize(context.Background())
+		} else {
+			_ = writer.Close()
+		}
 		return ExtractResult{}, extractErr
 	}
 	if err := writer.Finalize(runCtx); err != nil {
@@ -788,13 +1099,15 @@ func executeSinglePassDirect(
 	}
 
 	skipped := writer.SkippedThreats()
+	skippedConflicts := writer.SkippedConflicts()
 	broken := writer.BrokenFiles()
 	if !job.UseSmartDir {
 		return ExtractResult{
-			FinalDestDir:   job.BaseDestDir,
-			WrappedInSub:   false,
-			SkippedThreats: skipped,
-			BrokenFiles:    broken,
+			FinalDestDir:     job.BaseDestDir,
+			WrappedInSub:     false,
+			SkippedThreats:   skipped,
+			SkippedConflicts: skippedConflicts,
+			BrokenFiles:      broken,
 		}, nil
 	}
 
@@ -804,11 +1117,30 @@ func executeSinglePassDirect(
 	}
 	stageDir = "" // Consumed cleanly; disable deferred RemoveAll.
 	return ExtractResult{
-		FinalDestDir:   finalDir,
-		WrappedInSub:   wrapped,
-		SkippedThreats: skipped,
-		BrokenFiles:    broken,
+		FinalDestDir:     finalDir,
+		WrappedInSub:     wrapped,
+		SkippedThreats:   skipped,
+		SkippedConflicts: skippedConflicts,
+		BrokenFiles:      broken,
 	}, nil
+}
+
+func removeStageDirForce(stageDir string) {
+	if err := os.RemoveAll(stageDir); err == nil {
+		return
+	}
+	_ = filepath.WalkDir(stageDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		} else if d.Type()&fs.ModeSymlink == 0 {
+			_ = os.Chmod(p, 0o644)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(stageDir)
 }
 
 func promoteStagedSmartRoot(
@@ -818,7 +1150,7 @@ func promoteStagedSmartRoot(
 	opts security.RootWriterOptions,
 ) (finalDir string, wrapped bool, err error) {
 	if tracker.validCount == 0 || tracker.firstTop == "" {
-		_ = os.RemoveAll(stageDir)
+		removeStageDirForce(stageDir)
 		return baseDestDir, false, nil
 	}
 
@@ -834,7 +1166,7 @@ func promoteStagedSmartRoot(
 		if err := mergeMoveDirectoryContents(ctx, stageDir, targetSub, "", opts); err != nil {
 			return "", false, err
 		}
-		_ = os.RemoveAll(stageDir)
+		removeStageDirForce(stageDir)
 		return targetSub, true, nil
 	}
 
@@ -845,13 +1177,13 @@ func promoteStagedSmartRoot(
 		if err := os.Rename(srcItem, dstItem); err != nil {
 			return "", false, err
 		}
-		_ = os.RemoveAll(stageDir)
+		removeStageDirForce(stageDir)
 		return baseDestDir, false, nil
 	}
 	if err := mergeMoveNode(ctx, srcItem, dstItem, tracker.firstTop, opts); err != nil {
 		return "", false, err
 	}
-	_ = os.RemoveAll(stageDir)
+	removeStageDirForce(stageDir)
 	return baseDestDir, false, nil
 }
 
@@ -909,27 +1241,83 @@ func mergeMoveNode(
 	}
 
 	action := security.ConflictOverwrite
-	if opts.OnConflict != nil && !opts.FastOverwrite {
-		action, err = opts.OnConflict(ctx, relPath)
-		if err != nil {
-			return err
+	switch opts.Policy {
+	case security.ConflictPolicyOverwriteAll:
+		action = security.ConflictOverwrite
+	case security.ConflictPolicySkipExisting:
+		action = security.ConflictSkip
+	case security.ConflictPolicyOverwriteOlder:
+		if !dstInfo.IsDir() && !srcInfo.ModTime().IsZero() && !dstInfo.ModTime().IsZero() && !srcInfo.ModTime().After(dstInfo.ModTime()) {
+			action = security.ConflictSkip
+		} else {
+			action = security.ConflictOverwrite
+		}
+	case security.ConflictPolicySkipIdentical:
+		if !dstInfo.IsDir() && srcInfo.Size() == dstInfo.Size() {
+			action = security.ConflictSkip
+		} else {
+			action = security.ConflictOverwrite
+		}
+	case security.ConflictPolicyAutoRenameNew:
+		action = security.ConflictAutoRename
+	case security.ConflictPolicyAutoRenameExisting:
+		action = security.ConflictAutoRenameExisting
+	case security.ConflictPolicyAbort:
+		action = security.ConflictAbort
+	default:
+		if !opts.FastOverwrite {
+			if opts.OnConflictInfo != nil {
+				action, err = opts.OnConflictInfo(ctx, security.ConflictInfo{
+					RelPath:      relPath,
+					DestFullPath: dstPath,
+					IncomingSize: srcInfo.Size(),
+					IncomingTime: srcInfo.ModTime(),
+					ExistingSize: dstInfo.Size(),
+					ExistingTime: dstInfo.ModTime(),
+					ExistingDir:  dstInfo.IsDir(),
+				})
+				if err != nil {
+					return err
+				}
+			} else if opts.OnConflict != nil {
+				action, err = opts.OnConflict(ctx, relPath)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
+
 	switch action {
 	case security.ConflictSkip:
 		return os.RemoveAll(srcPath)
 	case security.ConflictAbort:
 		return context.Canceled
 	case security.ConflictAutoRename:
-		ext := path.Ext(dstPath)
-		base := strings.TrimSuffix(dstPath, ext)
+		dir := filepath.Dir(dstPath)
+		baseName := filepath.Base(dstPath)
 		for seq := 1; seq < 10000; seq++ {
-			cand := fmt.Sprintf("%s (%d)%s", base, seq, ext)
+			candName := security.FormatAutoRenameCandidate(baseName, seq)
+			cand := filepath.Join(dir, candName)
 			if _, err := os.Lstat(cand); errors.Is(err, fs.ErrNotExist) {
 				return os.Rename(srcPath, cand)
 			}
 		}
 		return fmt.Errorf("auto-rename exhausted for %q", relPath)
+	case security.ConflictAutoRenameExisting:
+		dir := filepath.Dir(dstPath)
+		baseName := filepath.Base(dstPath)
+		for seq := 1; seq < 10000; seq++ {
+			candName := security.FormatAutoRenameCandidate(baseName, seq)
+			cand := filepath.Join(dir, candName)
+			if _, err := os.Lstat(cand); errors.Is(err, fs.ErrNotExist) {
+				if rErr := os.Rename(dstPath, cand); rErr != nil {
+					return rErr
+				}
+				return os.Rename(srcPath, dstPath)
+			}
+		}
+		return fmt.Errorf("auto-rename existing exhausted for %q", relPath)
 	default:
 		if err := os.RemoveAll(dstPath); err != nil {
 			return err

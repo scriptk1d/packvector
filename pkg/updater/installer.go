@@ -21,6 +21,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const maxUpdateExtractBytes = int64(512 << 20) // 512 MiB cap against decompression bombs
@@ -260,7 +262,7 @@ func DownloadAndVerifyAsset(
 	}, nil
 }
 
-// ApplyUpdate extracts the verified PackVector binary from dl.LocalPath (.tar.gz or .zip)
+// ApplyUpdate extracts the verified PackVector binary from dl.LocalPath (.tar.zst, .tzst, .tar.gz, .tgz, or .zip)
 // and atomically replaces targetExecutable (or os.Executable() when targetExecutable is empty).
 func ApplyUpdate(dl DownloadedUpdate, targetExecutable string) (ApplyResult, error) {
 	if !dl.SHA256Verified || strings.TrimSpace(dl.LocalPath) == "" {
@@ -287,17 +289,7 @@ func ApplyUpdate(dl DownloadedUpdate, targetExecutable string) (ApplyResult, err
 	stagedNew := filepath.Join(dir, filepath.Base(exePath)+".new")
 	_ = os.Remove(stagedNew)
 
-	lowerPkg := strings.ToLower(dl.LocalPath)
-	var extErr error
-	switch {
-	case strings.HasSuffix(lowerPkg, ".zip"):
-		extErr = extractBinaryFromZip(dl.LocalPath, wantBin, stagedNew)
-	case strings.HasSuffix(lowerPkg, ".tar.gz") || strings.HasSuffix(lowerPkg, ".tgz"):
-		extErr = extractBinaryFromTarGz(dl.LocalPath, wantBin, stagedNew)
-	default:
-		extErr = fmt.Errorf("unsupported update package format: %s", filepath.Base(dl.LocalPath))
-	}
-	if extErr != nil {
+	if extErr := extractBinaryFromArchive(dl.LocalPath, wantBin, stagedNew); extErr != nil {
 		_ = os.Remove(stagedNew)
 		return ApplyResult{}, extErr
 	}
@@ -365,7 +357,31 @@ func OpenBrowserURL(rawURL string) error {
 		cmd = exec.Command("xdg-open", u)
 	}
 	configureDetachedSession(cmd)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		go func() {
+			_ = cmd.Wait()
+		}()
+	} else if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+func extractBinaryFromArchive(archivePath, wantBase, dstPath string) error {
+	lowerPkg := strings.ToLower(strings.TrimSpace(archivePath))
+	switch {
+	case strings.HasSuffix(lowerPkg, ".zip"):
+		return extractBinaryFromZip(archivePath, wantBase, dstPath)
+	case strings.HasSuffix(lowerPkg, ".tar.zst") || strings.HasSuffix(lowerPkg, ".tzst"):
+		return extractBinaryFromTarZst(archivePath, wantBase, dstPath)
+	case strings.HasSuffix(lowerPkg, ".tar.gz") || strings.HasSuffix(lowerPkg, ".tgz"):
+		return extractBinaryFromTarGz(archivePath, wantBase, dstPath)
+	default:
+		return fmt.Errorf("unsupported update package format: %s", filepath.Base(archivePath))
+	}
 }
 
 func extractBinaryFromZip(zipPath, wantBase, dstPath string) error {
@@ -393,6 +409,22 @@ func extractBinaryFromZip(zipPath, wantBase, dstPath string) error {
 	return fmt.Errorf("binary %q not found inside %s", wantBase, filepath.Base(zipPath))
 }
 
+func extractBinaryFromTarZst(tzstPath, wantBase, dstPath string) error {
+	f, err := os.Open(tzstPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return err
+	}
+	defer dec.Close()
+
+	return extractBinaryFromTarStream(dec, tzstPath, wantBase, dstPath)
+}
+
 func extractBinaryFromTarGz(tgzPath, wantBase, dstPath string) error {
 	f, err := os.Open(tgzPath)
 	if err != nil {
@@ -406,7 +438,11 @@ func extractBinaryFromTarGz(tgzPath, wantBase, dstPath string) error {
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	return extractBinaryFromTarStream(gz, tgzPath, wantBase, dstPath)
+}
+
+func extractBinaryFromTarStream(r io.Reader, archivePath, wantBase, dstPath string) error {
+	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -423,7 +459,7 @@ func extractBinaryFromTarGz(tgzPath, wantBase, dstPath string) error {
 		}
 		return writeLimitedFile(dstPath, tr, 0o755)
 	}
-	return fmt.Errorf("binary %q not found inside %s", wantBase, filepath.Base(tgzPath))
+	return fmt.Errorf("binary %q not found inside %s", wantBase, filepath.Base(archivePath))
 }
 
 func writeLimitedFile(dstPath string, src io.Reader, perm os.FileMode) error {

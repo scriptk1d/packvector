@@ -4,12 +4,16 @@
 package rawstream
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"io"
 	"io/fs"
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -19,20 +23,25 @@ func init() {
 	vfs.Register(Driver{})
 }
 
-// Driver wraps standalone single-file compressed streams (.zst, .gz, .xz, .lz4, .bz2, .br, .lzma, .s2)
+// Driver wraps standalone single-file compressed streams (.zst, .gz, .xz, .lz4, .bz2, .br, .lzma, .s2, .z)
 // into a single-entry ArchiveReader and ArchiveWriter when no outer container (such as .tar.*) is present.
 type Driver struct{}
 
 func (Driver) ID() string { return "rawstream" }
 
 func (Driver) Extensions() []string {
-	return []string{".zst", ".zstd", ".gz", ".gzip", ".xz", ".lzma", ".lz4", ".bz2", ".bzip2", ".br", ".s2", ".sz", ".snappy"}
+	return []string{".zst", ".zstd", ".gz", ".gzip", ".xz", ".lzma", ".lz4", ".bz2", ".bzip2", ".br", ".s2", ".sz", ".snappy", ".z"}
 }
 
 func isCompoundContainerName(name string) bool {
 	lower := strings.ToLower(name)
-	for _, prefix := range []string{".tar.", ".cpio.", ".tgz", ".tzst", ".txz", ".tbz"} {
-		if strings.Contains(lower, prefix) || strings.HasSuffix(lower, prefix) {
+	for _, sub := range []string{".tar.", ".cpio."} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	for _, suffix := range []string{".tgz", ".tzst", ".txz", ".tbz", ".tbz2", ".tlz", ".taz", ".tar.z", ".tar.lzma"} {
+		if strings.HasSuffix(lower, suffix) {
 			return true
 		}
 	}
@@ -50,6 +59,45 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
+func parseGzipHeaderMetadata(hdr []byte) (fname string, modTime time.Time) {
+	if len(hdr) < 10 || hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 8 {
+		return "", time.Time{}
+	}
+	flg := hdr[3]
+	if mtime := binary.LittleEndian.Uint32(hdr[4:8]); mtime > 0 {
+		modTime = time.Unix(int64(mtime), 0).UTC()
+	}
+	pos := 10
+	if flg&0x04 != 0 { // FEXTRA
+		if pos+2 > len(hdr) {
+			return "", modTime
+		}
+		xlen := int(binary.LittleEndian.Uint16(hdr[pos : pos+2]))
+		pos += 2 + xlen
+	}
+	if flg&0x08 != 0 && pos < len(hdr) { // FNAME
+		if nul := bytes.IndexByte(hdr[pos:], 0); nul > 0 {
+			rawName := hdr[pos : pos+nul]
+			var decoded string
+			if utf8.Valid(rawName) {
+				decoded = string(rawName)
+			} else {
+				// RFC 1952 specifies ISO-8859-1 (Latin-1) for FNAME.
+				runes := make([]rune, len(rawName))
+				for i, b := range rawName {
+					runes[i] = rune(b)
+				}
+				decoded = string(runes)
+			}
+			base := path.Base(strings.ReplaceAll(decoded, "\\", "/"))
+			if base != "" && base != "." && base != ".." && base != "/" {
+				fname = base
+			}
+		}
+	}
+	return fname, modTime
+}
+
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
 	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
 	sc, ok := codec.DefaultRegistry.Detect(probe.Header, opts.Name, true)
@@ -58,6 +106,16 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	}
 
 	innerName := deriveDecompressedName(opts.Name, sc)
+	modTime := time.Now()
+	if gzName, gzTime := parseGzipHeaderMetadata(probe.Header); gzName != "" || !gzTime.IsZero() {
+		if gzName != "" {
+			innerName = gzName
+		}
+		if !gzTime.IsZero() {
+			modTime = gzTime
+		}
+	}
+
 	flags := vfs.EntryFlagRawUTF8
 	if vfs.LooksLikeNestedArchive(innerName) {
 		flags |= vfs.EntryFlagNestedHint
@@ -71,7 +129,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		UncompressedSize: -1,
 		CompressedSize:   opts.Size,
 		PhysicalOffset:   0,
-		ModTime:          time.Now(),
+		ModTime:          modTime,
 		Mode:             0o644,
 		UID:              -1,
 		GID:              -1,
@@ -186,8 +244,11 @@ type rawStreamWriter struct {
 func (w *rawStreamWriter) SetComment(_ string) error { return nil }
 
 func (w *rawStreamWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.WriteCloser, error) {
-	if hdr.Mode.IsDir() || w.written {
+	if hdr.Mode.IsDir() {
 		return nopRawCloser{io.Discard}, nil
+	}
+	if w.written {
+		return nil, errors.New("rawstream: single-stream format supports at most one file entry")
 	}
 	w.written = true
 	return nopRawCloser{w.cw}, nil

@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestCompareVersionsSemver2(t *testing.T) {
@@ -225,5 +227,127 @@ func TestDownloadVerifyAndApplyTarGzAndZip(t *testing.T) {
 	gotExe, _ := os.ReadFile(fakeExe)
 	if !bytes.Equal(gotExe, newBinContent) {
 		t.Fatalf("updated exe binary mismatch: got %q", string(gotExe))
+	}
+}
+
+func TestSelectBestAssetRejectsOSInstallerPackagesAndPrefersPortableArchives(t *testing.T) {
+	installersOnly := []ReleaseAsset{
+		{Name: "packvector_0.6.0_linux_amd64.deb", DownloadURL: "https://example.test/pv.deb"},
+		{Name: "packvector-0.6.0-1.x86_64.rpm", DownloadURL: "https://example.test/pv.rpm"},
+		{Name: "PackVector-0.6.0-linux-x86_64.AppImage", DownloadURL: "https://example.test/pv.AppImage"},
+		{Name: "packvector-0.6.0-linux-amd64.apk", DownloadURL: "https://example.test/pv.apk"},
+		{Name: "packvector-0.6.0.ebuild", DownloadURL: "https://example.test/pv.ebuild"},
+		{Name: "PKGBUILD", DownloadURL: "https://example.test/PKGBUILD"},
+		{Name: "PackVector-0.6.0-darwin-arm64.dmg", DownloadURL: "https://example.test/pv.dmg"},
+		{Name: "PackVector-0.6.0-darwin-arm64.pkg", DownloadURL: "https://example.test/pv.pkg"},
+		{Name: "PackVector-0.6.0-windows-amd64.msi", DownloadURL: "https://example.test/pv.msi"},
+		{Name: "SHA256SUMS.txt", DownloadURL: "https://example.test/SHA256SUMS.txt"},
+	}
+
+	for _, plat := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}} {
+		if got := SelectBestAssetForPlatform(installersOnly, plat[0], plat[1]); got != nil {
+			t.Fatalf("expected nil when only OS installer packages exist for %s/%s, got %q", plat[0], plat[1], got.Name)
+		}
+	}
+
+	mixed := append([]ReleaseAsset{}, installersOnly...)
+	mixed = append(mixed,
+		ReleaseAsset{Name: "packvector-v0.6.0-linux-amd64.tar.gz", DownloadURL: "https://example.test/linux.tar.gz"},
+		ReleaseAsset{Name: "packvector-v0.6.0-linux-amd64.tar.zst", DownloadURL: "https://example.test/linux.tar.zst"},
+		ReleaseAsset{Name: "packvector-v0.6.0-darwin-arm64.tar.zst", DownloadURL: "https://example.test/darwin.tar.zst"},
+		ReleaseAsset{Name: "packvector-v0.6.0-windows-amd64.zip", DownloadURL: "https://example.test/win.zip"},
+	)
+
+	gotLinux := SelectBestAssetForPlatform(mixed, "linux", "amd64")
+	if gotLinux == nil || gotLinux.Name != "packvector-v0.6.0-linux-amd64.tar.zst" {
+		t.Fatalf("expected linux/amd64 to prefer .tar.zst over .tar.gz and reject .deb/.rpm/.AppImage, got %+v", gotLinux)
+	}
+
+	gotDarwin := SelectBestAssetForPlatform(mixed, "darwin", "arm64")
+	if gotDarwin == nil || gotDarwin.Name != "packvector-v0.6.0-darwin-arm64.tar.zst" {
+		t.Fatalf("expected darwin/arm64 to pick .tar.zst and reject .dmg/.pkg, got %+v", gotDarwin)
+	}
+
+	gotWin := SelectBestAssetForPlatform(mixed, "windows", "amd64")
+	if gotWin == nil || gotWin.Name != "packvector-v0.6.0-windows-amd64.zip" {
+		t.Fatalf("expected windows/amd64 to pick .zip and reject .msi, got %+v", gotWin)
+	}
+}
+
+func TestExtractAndApplyTarZstUpdate(t *testing.T) {
+	newBinContent := []byte("#!/bin/sh\necho PACKVECTOR_ZSTD_UPDATED_V0_7_0\n")
+
+	var tzstBuf bytes.Buffer
+	zw, err := zstd.NewWriter(&tzstBuf)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	tw := tar.NewWriter(zw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "packvector-v0.7.0-linux-amd64/packvector",
+		Mode: 0o755,
+		Size: int64(len(newBinContent)),
+	}); err != nil {
+		t.Fatalf("tar.WriteHeader: %v", err)
+	}
+	if _, err := tw.Write(newBinContent); err != nil {
+		t.Fatalf("tar.Write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar.Close: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zstd.Close: %v", err)
+	}
+
+	tzstBytes := tzstBuf.Bytes()
+	tzstSum := sha256.Sum256(tzstBytes)
+
+	tmpDir := t.TempDir()
+
+	// 1. Direct extractBinaryFromArchive verification for .tzst extension
+	tzstFile := filepath.Join(tmpDir, "packvector-v0.7.0-linux-amd64.tzst")
+	if err := os.WriteFile(tzstFile, tzstBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	directOut := filepath.Join(tmpDir, "extracted-packvector")
+	if err := extractBinaryFromArchive(tzstFile, "packvector", directOut); err != nil {
+		t.Fatalf("extractBinaryFromArchive(.tzst): %v", err)
+	}
+	gotDirect, err := os.ReadFile(directOut)
+	if err != nil || !bytes.Equal(gotDirect, newBinContent) {
+		t.Fatalf("direct .tzst extracted binary mismatch: err=%v got=%q", err, string(gotDirect))
+	}
+
+	// 2. End-to-end DownloadAndVerifyAsset + ApplyUpdate verification for .tar.zst
+	assetName := "packvector-v0.7.0-linux-amd64.tar.zst"
+	sumsManifest := fmt.Sprintf("%s  %s\n", hex.EncodeToString(tzstSum[:]), assetName)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/linux.tar.zst":
+			_, _ = w.Write(tzstBytes)
+		case "/sums.txt":
+			_, _ = w.Write([]byte(sumsManifest))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dl, err := DownloadAndVerifyAsset(context.Background(), srv.Client(), "0.7.0", assetName, srv.URL+"/linux.tar.zst", int64(len(tzstBytes)), srv.URL+"/sums.txt", nil)
+	if err != nil {
+		t.Fatalf("DownloadAndVerifyAsset(.tar.zst): %v", err)
+	}
+
+	fakeBin := filepath.Join(tmpDir, "packvector")
+	if err := os.WriteFile(fakeBin, []byte("OLD_BINARY"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyUpdate(dl, fakeBin); err != nil {
+		t.Fatalf("ApplyUpdate(.tar.zst): %v", err)
+	}
+	gotUpdated, err := os.ReadFile(fakeBin)
+	if err != nil || !bytes.Equal(gotUpdated, newBinContent) {
+		t.Fatalf("ApplyUpdate(.tar.zst) binary mismatch: err=%v got=%q", err, string(gotUpdated))
 	}
 }

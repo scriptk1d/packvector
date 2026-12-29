@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 )
 
 const (
@@ -33,6 +34,10 @@ var localeFS embed.FS
 var (
 	catalogs = map[string]map[string]string{}
 	ordered  = []string{LangEN, LangZHCN, LangZHTW, LangJA}
+
+	detectMu     sync.RWMutex
+	detectOnce   sync.Once
+	cachedLocale string
 )
 
 func init() {
@@ -63,14 +68,84 @@ func SupportedLanguages() []LanguageInfo {
 	return out
 }
 
-// DetectSystemLocale inspects standard OS locale environment variables and maps them to a bundled language code.
+// ResetSystemLocaleCache resets the cached DetectSystemLocale result (intended for unit tests).
+func ResetSystemLocaleCache() {
+	detectMu.Lock()
+	detectOnce = sync.Once{}
+	cachedLocale = ""
+	detectMu.Unlock()
+}
+
+// DetectSystemLocale inspects standard OS locale environment variables and platform fallbacks,
+// caching the detected bundled language code via sync.Once to eliminate per-frame os.Getenv overhead.
 func DetectSystemLocale() string {
-	for _, envKey := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
+	detectMu.RLock()
+	detectOnce.Do(func() {
+		cachedLocale = detectSystemLocaleUncached()
+	})
+	res := cachedLocale
+	detectMu.RUnlock()
+	return res
+}
+
+func isNeutralCLocale(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "c", "posix", "c.utf-8", "c.utf8", "posix.utf-8":
+		return true
+	default:
+		return false
+	}
+}
+
+func mapWindowsLCID(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "2052", "4100", "0x0804", "0x1004", "0804":
+		return LangZHCN, true
+	case "1028", "3076", "5124", "0x0404", "0x0c04", "0x1404", "0404":
+		return LangZHTW, true
+	case "1041", "0x0411", "0411":
+		return LangJA, true
+	case "1033", "2057", "0x0409", "0x0809", "0409":
+		return LangEN, true
+	default:
+		return "", false
+	}
+}
+
+func detectSystemLocaleUncached() string {
+	if v := strings.TrimSpace(os.Getenv("LC_ALL")); !isNeutralCLocale(v) {
+		return Normalize(v)
+	}
+	if langList := strings.TrimSpace(os.Getenv("LANGUAGE")); langList != "" {
+		for _, part := range strings.FieldsFunc(langList, func(r rune) bool { return r == ':' || r == ';' }) {
+			tok := strings.TrimSpace(part)
+			if isNeutralCLocale(tok) {
+				continue
+			}
+			return Normalize(tok)
+		}
+	}
+	for _, envKey := range []string{"LC_MESSAGES", "LANG", "APPLE_LOCALE", "UILANG", "WINLANG"} {
 		val := strings.TrimSpace(os.Getenv(envKey))
-		if val == "" || strings.EqualFold(val, "C") || strings.EqualFold(val, "POSIX") {
+		if isNeutralCLocale(val) {
 			continue
 		}
 		return Normalize(val)
+	}
+	if vslang := strings.TrimSpace(os.Getenv("VSLANG")); vslang != "" {
+		if code, ok := mapWindowsLCID(vslang); ok {
+			return code
+		}
+	}
+	if ctype := strings.TrimSpace(os.Getenv("LC_CTYPE")); !isNeutralCLocale(ctype) && !strings.HasPrefix(strings.ToLower(ctype), "utf") {
+		return Normalize(ctype)
+	}
+	if osLoc := strings.TrimSpace(detectOSFallbackLocale()); !isNeutralCLocale(osLoc) {
+		norm := Normalize(osLoc)
+		if norm != LangAuto {
+			return norm
+		}
 	}
 	return LangEN
 }
@@ -78,14 +153,15 @@ func DetectSystemLocale() string {
 // Normalize maps any locale string (e.g. "zh_CN.UTF-8", "zh-Hant", "ja_JP") to a bundled language code.
 func Normalize(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	if idx := strings.IndexAny(s, ".@"); idx >= 0 {
+	if idx := strings.IndexAny(s, ".@:;"); idx >= 0 {
 		s = s[:idx]
 	}
 	s = strings.ReplaceAll(s, "_", "-")
 	switch {
 	case s == "" || s == LangAuto:
 		return LangAuto
-	case strings.HasPrefix(s, "zh-tw") || strings.HasPrefix(s, "zh-hk") || strings.HasPrefix(s, "zh-mo") || strings.Contains(s, "hant"):
+	case strings.HasPrefix(s, "zh-tw") || strings.HasPrefix(s, "zh-hk") || strings.HasPrefix(s, "zh-mo") ||
+		strings.Contains(s, "hant") || strings.Contains(s, "cht"):
 		return LangZHTW
 	case strings.HasPrefix(s, "zh"):
 		return LangZHCN

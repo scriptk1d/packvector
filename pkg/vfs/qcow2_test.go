@@ -7,18 +7,13 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestQCOW2ReaderAtStandardZeroAndCompressedClusters(t *testing.T) {
-	// Build a minimal valid QCOW2 v3 image with clusterBits=12 (clusterSize=4096):
-	// Cluster 0 (0x0000): QCOW2 v3 header
-	// Cluster 1 (0x1000): L1 table (1 entry -> L2 table at Cluster 2 = 0x2000)
-	// Cluster 2 (0x2000): L2 table:
-	//   - Cluster 0 (logical 0..4095):    unallocated (0 -> reads as zeros)
-	//   - Cluster 1 (logical 4096..8191): standard raw cluster at Cluster 3 (0x3000)
-	//   - Cluster 2 (logical 8192..12287): explicit v3 zero cluster (bit 0 = 1)
-	//   - Cluster 3 (logical 12288..16383): Deflate-compressed cluster at offset 0x4000
 	const clusterBits = 12
 	const clusterSize = 1 << clusterBits
 	img := make([]byte, 5*clusterSize)
@@ -72,7 +67,6 @@ func TestQCOW2ReaderAtStandardZeroAndCompressedClusters(t *testing.T) {
 		t.Fatalf("expected virtual size %d, got %d", 4*clusterSize, sz)
 	}
 
-	// Verify cluster 0 (unallocated) and cluster 2 (explicit zero) read as all zeros
 	for _, off := range []int64{0, 2 * clusterSize} {
 		buf := make([]byte, 256)
 		if _, err := qr.ReadAt(buf, off); err != nil {
@@ -85,7 +79,6 @@ func TestQCOW2ReaderAtStandardZeroAndCompressedClusters(t *testing.T) {
 		}
 	}
 
-	// Verify standard cluster 1
 	gotRaw := make([]byte, 25)
 	if _, err := qr.ReadAt(gotRaw, clusterSize+128); err != nil {
 		t.Fatal(err)
@@ -94,12 +87,79 @@ func TestQCOW2ReaderAtStandardZeroAndCompressedClusters(t *testing.T) {
 		t.Fatalf("raw cluster mismatch: got %q", string(gotRaw))
 	}
 
-	// Verify compressed cluster 3
-	gotComp := make([]byte, 34)
-	if _, err := qr.ReadAt(gotComp, 3*clusterSize+64); err != nil {
+	for range 2 {
+		gotComp := make([]byte, 34)
+		if _, err := qr.ReadAt(gotComp, 3*clusterSize+64); err != nil {
+			t.Fatal(err)
+		}
+		if string(gotComp) != "QCOW2_COMPRESSED_CLUSTER_VERIFIED!" {
+			t.Fatalf("compressed cluster mismatch: got %q", string(gotComp))
+		}
+	}
+
+	// Corrupt the Deflate stream and verify flate error is properly reported instead of swallowed.
+	corruptImg := bytes.Clone(img)
+	for i := int(compOff); i < int(compOff)+64; i++ {
+		corruptImg[i] = 0xff
+	}
+	cqr, _, err := OpenQCOW2ReaderAt(bytes.NewReader(corruptImg), int64(len(corruptImg)))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if string(gotComp) != "QCOW2_COMPRESSED_CLUSTER_VERIFIED!" {
-		t.Fatalf("compressed cluster mismatch: got %q", string(gotComp))
+	if _, cErr := cqr.ReadAt(make([]byte, 32), 3*clusterSize); !errors.Is(cErr, ErrCorruptArchive) {
+		t.Fatalf("expected ErrCorruptArchive on corrupt deflate stream, got %v", cErr)
+	}
+}
+
+func TestQCOW2v3ZstdCompressedClusterWithSectorPadding(t *testing.T) {
+	const clusterBits = 12
+	const clusterSize = 1 << clusterBits
+	img := make([]byte, 4*clusterSize)
+
+	binary.BigEndian.PutUint32(img[0:4], qcow2Magic)
+	binary.BigEndian.PutUint32(img[4:8], 3) // v3
+	binary.BigEndian.PutUint32(img[20:24], clusterBits)
+	binary.BigEndian.PutUint64(img[24:32], clusterSize)
+	binary.BigEndian.PutUint32(img[36:40], 1)
+	binary.BigEndian.PutUint64(img[40:48], 1*clusterSize)
+	binary.BigEndian.PutUint64(img[72:80], qcow2IncompatCompression) // bit 3 = compression_type
+	binary.BigEndian.PutUint32(img[96:100], 112)
+	img[104] = qcow2CompZstd // compression_type = 1 (zstd)
+
+	binary.BigEndian.PutUint64(img[clusterSize:clusterSize+8], 2*clusterSize)
+
+	plain := make([]byte, clusterSize)
+	copy(plain[96:], "QCOW2_V3_ZSTD_CLUSTER_DECODED_OK!")
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zBytes := enc.EncodeAll(plain, nil)
+	_ = enc.Close()
+
+	// Copy into 512-byte sector-aligned region at 0x3000 with trailing zero-padding bytes!
+	compOff := uint64(3 * clusterSize)
+	copy(img[compOff:], zBytes)
+	x := 62 - (clusterBits - 8)
+	nbSectors := uint64((len(zBytes) + 511) / 512)
+	if nbSectors > 0 {
+		nbSectors--
+	}
+	binary.BigEndian.PutUint64(img[2*clusterSize:2*clusterSize+8], qcow2CompressedBit|(nbSectors<<x)|compOff)
+
+	qr, sz, err := OpenQCOW2ReaderAt(bytes.NewReader(img), int64(len(img)))
+	if err != nil {
+		t.Fatalf("OpenQCOW2ReaderAt zstd: %v", err)
+	}
+	if sz != clusterSize {
+		t.Fatalf("expected virtual size %d, got %d", clusterSize, sz)
+	}
+
+	got := make([]byte, 33)
+	if _, err := qr.ReadAt(got, 96); err != nil {
+		t.Fatalf("ReadAt zstd cluster: %v", err)
+	}
+	if string(got) != "QCOW2_V3_ZSTD_CLUSTER_DECODED_OK!" {
+		t.Fatalf("zstd cluster mismatch: %q", string(got))
 	}
 }

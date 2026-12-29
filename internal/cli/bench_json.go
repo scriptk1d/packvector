@@ -232,54 +232,85 @@ func runDedup(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("dedup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pwd := fs.String("p", "", "archive password")
+	pwdFile := fs.String("p-file", "", "read password from file")
 	minBytes := fs.Int64("min-bytes", 1, "ignore files smaller than N bytes")
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector dedup [-p password] [-min-bytes 1] [-json] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector dedup [-p password] [-p-file path] [-min-bytes 1] [-json] <archive> [more...]")
 		return 2
 	}
 
-	sess := engine.NewSession()
-	defer sess.Close()
-	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
-		fmt.Fprintf(stderr, "packvector dedup: %v\n", err)
-		return 1
-	}
-
-	rep, err := sess.FindDuplicatesActive(ctx, *minBytes)
+	pwdProv, err := resolveCLIPasswordProvider(*pwd, *pwdFile, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector dedup: %v\n", err)
 		return 1
 	}
-	if *asJSON {
-		return writeJSON(stdout, rep)
-	}
 
-	fmt.Fprintf(stdout, "Scanned %d files (%d size-colliding hashed) in %.1f ms | Duplicate groups: %d | Redundant files: %d | Wasted: %d B\n",
-		rep.TotalFiles, rep.CandidatesHashed, rep.ElapsedMs, rep.DuplicateGroups, rep.DuplicateFiles, rep.WastedBytes)
-	for _, g := range rep.Groups {
-		fmt.Fprintf(stdout, "\n  [%s] %dx %d B (wasted %d B)\n", g.SHA256[:16], g.Count, g.FileSize, g.WastedBytes)
-		for _, p := range g.Paths {
-			fmt.Fprintf(stdout, "    - %s\n", p)
+	exitCode := 0
+	var jsonReports []engine.DedupReport
+	for _, arcPath := range fs.Args() {
+		sess := engine.NewSession()
+		if err := sess.OpenRootFile(ctx, arcPath, pwdProv); err != nil {
+			_ = sess.Close()
+			fmt.Fprintf(stderr, "packvector dedup %s: %v\n", arcPath, err)
+			exitCode = 1
+			continue
+		}
+		rep, err := sess.FindDuplicatesActive(ctx, *minBytes)
+		_ = sess.Close()
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector dedup %s: %v\n", arcPath, err)
+			exitCode = 1
+			continue
+		}
+		if *asJSON {
+			if fs.NArg() == 1 {
+				return writeJSON(stdout, rep)
+			}
+			jsonReports = append(jsonReports, rep)
+			continue
+		}
+		if fs.NArg() > 1 {
+			fmt.Fprintf(stdout, "==> %s <==\n", arcPath)
+		}
+		fmt.Fprintf(stdout, "Scanned %d files (%d size-colliding hashed) in %.1f ms | Duplicate groups: %d | Redundant files: %d | Wasted: %d B\n",
+			rep.TotalFiles, rep.CandidatesHashed, rep.ElapsedMs, rep.DuplicateGroups, rep.DuplicateFiles, rep.WastedBytes)
+		for _, g := range rep.Groups {
+			fmt.Fprintf(stdout, "\n  [%s] %dx %d B (wasted %d B)\n", g.SHA256[:16], g.Count, g.FileSize, g.WastedBytes)
+			for _, p := range g.Paths {
+				fmt.Fprintf(stdout, "    - %s\n", p)
+			}
 		}
 	}
-	return 0
+	if *asJSON && fs.NArg() > 1 {
+		if rc := writeJSON(stdout, jsonReports); rc != 0 {
+			return rc
+		}
+	}
+	return exitCode
 }
 
 func runChecksum(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("checksum", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pwd := fs.String("p", "", "archive password")
+	pwdFile := fs.String("p-file", "", "read password from file")
 	alg := fs.String("alg", "sha256", "checksum algorithm: sha256 or crc32")
 	verifyPath := fs.String("verify", "", "verify archive entries against an existing manifest file")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector checksum [-p password] [-alg sha256|crc32] [-verify sums.txt] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector checksum [-p password] [-p-file path] [-alg sha256|crc32] [-verify sums.txt] <archive>")
 		return 2
+	}
+
+	pwdProv, err := resolveCLIPasswordProvider(*pwd, *pwdFile, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector checksum: %v\n", err)
+		return 1
 	}
 
 	sess := engine.NewSession()
 	defer sess.Close()
-	if err := sess.OpenRootFile(ctx, fs.Arg(0), vfs.StaticPassword(*pwd)); err != nil {
+	if err := sess.OpenRootFile(ctx, fs.Arg(0), pwdProv); err != nil {
 		fmt.Fprintf(stderr, "packvector checksum: %v\n", err)
 		return 1
 	}

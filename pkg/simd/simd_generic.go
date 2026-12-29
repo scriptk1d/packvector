@@ -35,8 +35,12 @@ func indexByteArch(data []byte, c byte) int {
 	return indexByteScalar(data, c)
 }
 
-func containsFoldASCIIArch(haystack, lowerNeedle []byte) bool {
-	return containsFoldASCIIScalar(haystack, lowerNeedle)
+func indexNewlinesArch(data []byte, dst []int, baseOffset int) []int {
+	return indexNewlinesScalar(data, dst, baseOffset)
+}
+
+func containsFoldASCIIArch(haystack, needle []byte) bool {
+	return containsFoldASCIIScalar(haystack, needle)
 }
 
 func countByteArch(data []byte, c byte) int {

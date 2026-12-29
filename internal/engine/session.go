@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -111,6 +112,7 @@ type layerIndex struct {
 type LayerFrame struct {
 	Name          string
 	DiskPath      string
+	ArchiveBytes  int64
 	Reader        vfs.ArchiveReader
 	BackingCloser io.Closer
 	VolumePaths   []string
@@ -479,6 +481,7 @@ func buildLayerFrameWithProgress(
 	return &LayerFrame{
 		Name:          name,
 		DiskPath:      diskPath,
+		ArchiveBytes:  archiveBytes,
 		Reader:        ar,
 		BackingCloser: closer,
 		VolumePaths:   volumePaths,
@@ -722,22 +725,50 @@ func (s *Session) DrillIntoNestedWithProgress(
 	pwd vfs.PasswordProvider,
 	onProg LoadProgressFunc,
 ) error {
+	const (
+		maxNestedLayerDepth  = 8
+		maxNestedSpoolBytes  = int64(4 << 30)
+		nestedBombGraceBytes = int64(16 << 20)
+	)
 	s.mu.RLock()
 	if len(s.layers) == 0 {
 		s.mu.RUnlock()
 		return vfs.ErrEntryNotFound
 	}
-	cur := s.layers[len(s.layers)-1]
-	if int(id) >= len(cur.Entries) {
+	if len(s.layers) >= maxNestedLayerDepth {
+		s.mu.RUnlock()
+		return fmt.Errorf("nested archive depth limit (%d layers) exceeded", maxNestedLayerDepth)
+	}
+	baseDepth := len(s.layers)
+	parentFrame := s.layers[baseDepth-1]
+	if int(id) >= len(parentFrame.Entries) {
 		s.mu.RUnlock()
 		return vfs.ErrEntryNotFound
 	}
-	entry := cur.Entries[id]
-	reader := cur.Reader
+	entry := parentFrame.Entries[id]
+	reader := parentFrame.Reader
+	bombRatio := s.maxBombRatio
+	autoScan := s.autoScanRules
+	defCharset := s.defaultCharset
 	s.mu.RUnlock()
+
+	if bombRatio <= 0 {
+		bombRatio = 200.0
+	}
+	compFloor := entry.CompressedSize
+	if compFloor <= 0 && entry.UncompressedSize > 0 {
+		compFloor = max(entry.UncompressedSize/16, 1)
+	}
 
 	baseName := path.Base(entry.Path)
 	expectedBytes := max(entry.UncompressedSize, 0)
+	if expectedBytes > maxNestedSpoolBytes {
+		return fmt.Errorf("%w: nested archive size %d exceeds %d limit", security.ErrBombQuota, expectedBytes, maxNestedSpoolBytes)
+	}
+	if compFloor > 0 && expectedBytes > nestedBombGraceBytes && float64(expectedBytes)/float64(compFloor) > bombRatio {
+		return fmt.Errorf("%w: nested archive expansion ratio exceeds %.0fx", security.ErrBombRatio, bombRatio)
+	}
+
 	if onProg != nil {
 		stage := "Streaming nested archive into memory..."
 		if expectedBytes > maxInMemoryNestedBytes {
@@ -793,6 +824,19 @@ func (s *Session) DrillIntoNestedWithProgress(
 		}
 		n, rErr := rc.Read(chunk)
 		if n > 0 {
+			nextTotal := totalRead + int64(n)
+			if nextTotal > maxNestedSpoolBytes {
+				vfs.PutLargeBuf(chunk)
+				_ = rc.Close()
+				cleanupSpool()
+				return security.ErrBombQuota
+			}
+			if compFloor > 0 && nextTotal > nestedBombGraceBytes && float64(nextTotal)/float64(compFloor) > bombRatio {
+				vfs.PutLargeBuf(chunk)
+				_ = rc.Close()
+				cleanupSpool()
+				return security.ErrBombRatio
+			}
 			if spoolFile == nil && int64(rawBuf.Len()+n) > maxInMemoryNestedBytes {
 				f, cErr := os.CreateTemp("", "packvector-nested-*")
 				if cErr != nil {
@@ -822,7 +866,7 @@ func (s *Session) DrillIntoNestedWithProgress(
 			} else {
 				rawBuf.Write(chunk[:n])
 			}
-			totalRead += int64(n)
+			totalRead = nextTotal
 			if onProg != nil {
 				now := time.Now().UnixNano()
 				if now-lastEmit >= progressEmitIntervalNs {
@@ -883,9 +927,6 @@ func (s *Session) DrillIntoNestedWithProgress(
 		return err
 	}
 
-	s.mu.RLock()
-	bombRatio, autoScan, defCharset := s.maxBombRatio, s.autoScanRules, s.defaultCharset
-	s.mu.RUnlock()
 	var activeRules *security.RuleEngine
 	if autoScan {
 		activeRules = s.ruleEngine
@@ -897,6 +938,12 @@ func (s *Session) DrillIntoNestedWithProgress(
 		return idxErr
 	}
 	s.mu.Lock()
+	if len(s.layers) != baseDepth || s.layers[baseDepth-1] != parentFrame {
+		s.mu.Unlock()
+		_ = subAr.Close()
+		cleanupSpool()
+		return context.Canceled
+	}
 	s.layers = append(s.layers, frame)
 	s.mu.Unlock()
 	return nil
@@ -1612,33 +1659,103 @@ func (s *Session) ReadEntryPreviewWithLimit(ctx context.Context, id vfs.EntryID,
 	return data, entry, isBin, nil
 }
 
+// ExtractOptions configures commercial extraction options over the active archive layer.
+type ExtractOptions struct {
+	DestDir         string
+	UseSmartDir     bool
+	Targets         []vfs.EntryID
+	IncludePatterns []string
+	ExcludePatterns []string
+	FlattenPaths    bool
+	StripComponents int
+	TrimPrefix      string
+	SourceCleanup   bool
+	WriterOpts      security.RootWriterOptions
+}
+
 // ExtractActive runs ExecuteExtract on the currently mounted archive layer.
 func (s *Session) ExtractActive(ctx context.Context, destDir string, useSmartDir bool, targets []vfs.EntryID, opts security.RootWriterOptions) (ExtractResult, error) {
+	return s.ExtractActiveWithOptions(ctx, ExtractOptions{
+		DestDir:     destDir,
+		UseSmartDir: useSmartDir,
+		Targets:     targets,
+		WriterOpts:  opts,
+	})
+}
+
+// ExtractActiveWithOptions runs ExecuteExtract on the currently mounted archive layer with full commercial options.
+func (s *Session) ExtractActiveWithOptions(ctx context.Context, jobOpts ExtractOptions) (ExtractResult, error) {
 	s.mu.RLock()
 	if len(s.layers) == 0 {
 		s.mu.RUnlock()
 		return ExtractResult{}, vfs.ErrEntryNotFound
 	}
 	cur := s.layers[len(s.layers)-1]
+	rootLayer := s.layers[0]
+	layerCount := len(s.layers)
 	reader := cur.Reader
 	name := cur.Name
-	diskPath := cur.DiskPath
+	rootDiskPath := rootLayer.DiskPath
+	archBytes := cur.ArchiveBytes
+	if archBytes <= 0 {
+		archBytes = rootLayer.ArchiveBytes
+	}
 	workers := s.workerThreads
+	volPaths := slices.Clone(rootLayer.VolumePaths)
+
+	opts := jobOpts.WriterOpts
 	if opts.MaxBombRatio <= 0 {
 		opts.MaxBombRatio = s.maxBombRatio
 	}
-	if opts.SourcePath == "" && diskPath != "" {
-		opts.SourcePath = diskPath
+	if opts.SourcePath == "" && rootDiskPath != "" {
+		opts.SourcePath = rootDiskPath
+	}
+	if opts.ArchivePhysicalSize <= 0 && archBytes > 0 {
+		opts.ArchivePhysicalSize = archBytes
+	}
+
+	var pathOverrides map[vfs.EntryID]string
+	for i := range cur.Entries {
+		e := &cur.Entries[i]
+		if len(e.RawName) > 0 && e.Flags&vfs.EntryFlagRawUTF8 == 0 && e.Path != "" {
+			if pathOverrides == nil {
+				pathOverrides = make(map[vfs.EntryID]string, 64)
+			}
+			pathOverrides[e.ID] = e.Path
+		}
 	}
 	s.mu.RUnlock()
 
-	return ExecuteExtract(ctx, reader, ExtractJob{
-		ArchiveName: name,
-		BaseDestDir: destDir,
-		UseSmartDir: useSmartDir,
-		Targets:     targets,
-		Concurrency: workers,
-		WriterOpts:  opts,
-		Telemetry:   s.telemetry,
+	res, err := ExecuteExtract(ctx, reader, ExtractJob{
+		ArchiveName:     name,
+		BaseDestDir:     jobOpts.DestDir,
+		UseSmartDir:     jobOpts.UseSmartDir,
+		Targets:         jobOpts.Targets,
+		IncludePatterns: jobOpts.IncludePatterns,
+		ExcludePatterns: jobOpts.ExcludePatterns,
+		PathOverrides:   pathOverrides,
+		FlattenPaths:    jobOpts.FlattenPaths,
+		StripComponents: jobOpts.StripComponents,
+		TrimPrefix:      jobOpts.TrimPrefix,
+		SourceCleanup:   jobOpts.SourceCleanup,
+		Concurrency:     workers,
+		WriterOpts:      opts,
+		Telemetry:       s.telemetry,
 	})
+	if err != nil {
+		return res, err
+	}
+
+	if jobOpts.SourceCleanup && layerCount == 1 && len(jobOpts.Targets) == 0 && len(jobOpts.IncludePatterns) == 0 &&
+		res.SkippedThreats == 0 && res.BrokenFiles == 0 && res.SkippedConflicts == 0 && len(volPaths) > 0 {
+		_ = s.Close()
+		allRemoved := true
+		for _, vp := range volPaths {
+			if rmErr := os.Remove(vp); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+				allRemoved = false
+			}
+		}
+		res.SourceCleaned = allRemoved
+	}
+	return res, nil
 }

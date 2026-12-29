@@ -53,9 +53,13 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		return nil, vfs.ErrCorruptArchive
 	}
 
-	comp := strings.ToLower(pkg.PayloadCompression())
-	syntheticName := "payload.cpio"
-	if comp != "" && comp != "none" {
+	comp := normalizeRPMPayloadExt(pkg.PayloadCompression())
+	payloadFmt := strings.ToLower(strings.TrimSpace(pkg.PayloadFormat()))
+	if payloadFmt == "" {
+		payloadFmt = "cpio"
+	}
+	syntheticName := "payload." + payloadFmt
+	if comp != "" {
 		syntheticName += "." + comp
 	}
 
@@ -117,6 +121,29 @@ func buildRPMMetadataJSON(pkg *crpm.Package) []byte {
 	}
 	b, _ := json.MarshalIndent(doc, "", "  ")
 	return b
+}
+
+func normalizeRPMPayloadExt(comp string) string {
+	switch strings.ToLower(strings.TrimSpace(comp)) {
+	case "", "none":
+		return ""
+	case "zstd", "zst":
+		return "zst"
+	case "gzip", "gz":
+		return "gz"
+	case "bzip2", "bz2":
+		return "bz2"
+	case "lzma":
+		return "lzma"
+	case "xz":
+		return "xz"
+	case "lz4":
+		return "lz4"
+	case "brotli", "br":
+		return "br"
+	default:
+		return strings.ToLower(strings.TrimSpace(comp))
+	}
 }
 
 type archiveReader struct {

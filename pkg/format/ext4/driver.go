@@ -24,6 +24,7 @@ const (
 	extRootInode     = 2
 
 	extFlagExtents       uint32 = 0x00080000
+	extFlagInlineData    uint32 = 0x10000000
 	extExtentMagic       uint16 = 0xf30a
 	extFeatIncompat64Bit        = 0x0080
 
@@ -136,6 +137,7 @@ type extReader struct {
 	incompatFlags  uint32
 	volumeLabel    string
 	bgdTableOff    int64
+	bgdTable       []byte
 	entries        []vfs.Entry
 	inodes         []extInode
 }
@@ -197,6 +199,20 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	if blockSize == 1024 {
 		bgdBlock = 2
 	}
+	bgdTableOff := partOff + bgdBlock*blockSize
+	numGroups := uint64(inodesCount+inodesPerGroup-1) / uint64(max(inodesPerGroup, 1))
+	var bgdTable []byte
+	if bgdTableOff >= 0 && bgdTableOff < opts.Size && numGroups > 0 && numGroups <= 1<<20 {
+		wantBytes := int64(numGroups) * int64(descSize)
+		avail := opts.Size - bgdTableOff
+		if wantBytes > 0 && wantBytes <= 64<<20 && avail >= 32 {
+			toRead := min(wantBytes, avail)
+			buf := make([]byte, toRead)
+			if n, err := r.ReadAt(buf, bgdTableOff); (err == nil || err == io.EOF) && n >= 32 {
+				bgdTable = buf[:n]
+			}
+		}
+	}
 
 	er := &extReader{
 		r:              r,
@@ -211,7 +227,8 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		descSize:       descSize,
 		incompatFlags:  incompat,
 		volumeLabel:    volumeLabel,
-		bgdTableOff:    partOff + bgdBlock*blockSize,
+		bgdTableOff:    bgdTableOff,
+		bgdTable:       bgdTable,
 	}
 
 	visited := make(map[uint32]bool)
@@ -228,13 +245,26 @@ func (er *extReader) readInode(ino uint32) (extInode, error) {
 	group := (ino - 1) / er.inodesPerGroup
 	idx := (ino - 1) % er.inodesPerGroup
 
-	bgdOff := er.bgdTableOff + int64(group)*int64(er.descSize)
-	if bgdOff+32 > er.size {
-		return extInode{}, vfs.ErrCorruptArchive
-	}
-	bgd := make([]byte, max(int(er.descSize), 32))
-	if _, err := er.r.ReadAt(bgd, bgdOff); err != nil {
-		return extInode{}, err
+	var bgdBuf [64]byte
+	var bgd []byte
+	relBGDOff := int64(group) * int64(er.descSize)
+	if relBGDOff >= 0 && relBGDOff+32 <= int64(len(er.bgdTable)) {
+		endOff := min(relBGDOff+max(int64(er.descSize), 32), int64(len(er.bgdTable)))
+		bgd = er.bgdTable[relBGDOff:endOff]
+	} else {
+		bgdOff := er.bgdTableOff + relBGDOff
+		if bgdOff+32 > er.size {
+			return extInode{}, vfs.ErrCorruptArchive
+		}
+		need := max(int(er.descSize), 32)
+		if need <= len(bgdBuf) {
+			bgd = bgdBuf[:need]
+		} else {
+			bgd = make([]byte, need)
+		}
+		if _, err := er.r.ReadAt(bgd, bgdOff); err != nil {
+			return extInode{}, err
+		}
 	}
 	inodeTableBlk := uint64(binary.LittleEndian.Uint32(bgd[8:12]))
 	if er.incompatFlags&extFeatIncompat64Bit != 0 && len(bgd) >= 44 {
@@ -539,7 +569,8 @@ func (er *extReader) walkDir(prefix string, dirIno uint32, depth int, visited ma
 			}
 			fileSize = 0
 		} else if isSym {
-			if childNode.size > 0 && childNode.size <= 60 {
+			isExtentSym := childNode.flags&extFlagExtents != 0 && binary.LittleEndian.Uint16(childNode.iBlock[0:2]) == extExtentMagic
+			if childNode.size > 0 && childNode.size <= 60 && !isExtentSym {
 				linkTarget = string(childNode.iBlock[:childNode.size])
 			} else if childNode.size > 0 && childNode.size <= 4096 {
 				if rawLink, lErr := er.readNodeBytes(childNode, 4096); lErr == nil {
@@ -555,7 +586,9 @@ func (er *extReader) walkDir(prefix string, dirIno uint32, depth int, visited ma
 		}
 
 		method := "EXT2/3"
-		if childNode.flags&extFlagExtents != 0 {
+		if childNode.flags&extFlagInlineData != 0 {
+			method = "EXT4/Inline"
+		} else if childNode.flags&extFlagExtents != 0 {
 			method = "EXT4/Extent"
 		}
 
@@ -642,7 +675,11 @@ func (er *extReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	if !e.Mode.IsRegular() || e.UncompressedSize <= 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	spans, err := er.collectSpans(er.inodes[id])
+	node := er.inodes[id]
+	if node.flags&extFlagInlineData != 0 && node.size <= int64(len(node.iBlock)) {
+		return io.NopCloser(bytes.NewReader(node.iBlock[:node.size])), nil
+	}
+	spans, err := er.collectSpans(node)
 	if err != nil {
 		return nil, err
 	}

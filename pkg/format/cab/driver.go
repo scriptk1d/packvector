@@ -194,7 +194,12 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		}
 
 		method := "CAB/Store"
-		if int(iFolder) < len(folders) {
+		var eFlags vfs.EntryFlags
+		eFlags |= vfs.EntryFlagSolid
+		if iFolder >= 0xfffd {
+			method = "CAB/Spanned"
+			eFlags |= vfs.EntryFlagMultiVolume
+		} else if int(iFolder) < len(folders) {
 			switch folders[iFolder].compType {
 			case compMSZIP:
 				method = "CAB/MSZIP"
@@ -205,8 +210,6 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 			}
 		}
 
-		var eFlags vfs.EntryFlags
-		eFlags |= vfs.EntryFlagSolid
 		if attribs&attribUTF8 != 0 {
 			eFlags |= vfs.EntryFlagRawUTF8
 		}
@@ -290,6 +293,9 @@ func dosDateTime(d, t uint16) time.Time {
 }
 
 func (cr *cabReader) decompressFolder(folderIdx int) ([]byte, error) {
+	if folderIdx >= 0xfffd {
+		return nil, vfs.ErrMissingVolume
+	}
 	if folderIdx < 0 || folderIdx >= len(cr.folders) {
 		return nil, fmt.Errorf("cab: folder index %d out of range", folderIdx)
 	}
@@ -413,21 +419,42 @@ func (cr *cabReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, si
 			targets[i] = vfs.EntryID(i)
 		}
 	}
+
+	var folderOrder []uint16
+	byFolder := make(map[uint16][]vfs.EntryID)
 	for _, id := range targets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if int(id) >= len(cr.entries) {
 			continue
 		}
-		rc, err := cr.OpenEntry(ctx, id)
+		fIdx := cr.locs[id].folderIdx
+		if _, seen := byFolder[fIdx]; !seen {
+			folderOrder = append(folderOrder, fIdx)
+		}
+		byFolder[fIdx] = append(byFolder[fIdx], id)
+	}
+
+	for _, fIdx := range folderOrder {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		folderData, err := cr.decompressFolder(int(fIdx))
 		if err != nil {
 			return err
 		}
-		cErr := sink.ConsumeEntry(ctx, &cr.entries[id], rc)
-		_ = rc.Close()
-		if cErr != nil {
-			return cErr
+		for _, id := range byFolder[fIdx] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			loc := cr.locs[id]
+			start := int64(loc.folderOff)
+			end := start + int64(loc.size)
+			if start < 0 || end > int64(len(folderData)) {
+				return vfs.ErrCorruptArchive
+			}
+			e := cr.entries[id]
+			if err := sink.ConsumeEntry(ctx, &e, bytes.NewReader(folderData[start:end])); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

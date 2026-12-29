@@ -8,11 +8,13 @@ package ntfs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -118,16 +120,21 @@ type ntfsDataLoc struct {
 	resident   []byte
 	runs       []dataRun
 	size       int64
+	initSize   int64
 }
 
-type mftMeta struct {
-	recNum    uint64
+type mftLink struct {
 	parentRef uint64
 	name      string
 	nameSpace byte
-	isDir     bool
-	mtime     time.Time
-	data      ntfsDataLoc
+}
+
+type mftMeta struct {
+	recNum uint64
+	links  []mftLink
+	isDir  bool
+	mtime  time.Time
+	data   ntfsDataLoc
 }
 
 type ntfsReader struct {
@@ -231,7 +238,14 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	}
 
 	nodes := make(map[uint64]mftMeta, min(int(totalRecords), 4096))
-	recBuf := make([]byte, mftRecSize)
+	batchBuf := vfs.GetLargeBuf()
+	defer vfs.PutLargeBuf(batchBuf)
+	recsPerBatch := int64(len(batchBuf)) / mftRecSize
+	if recsPerBatch < 1 {
+		batchBuf = make([]byte, mftRecSize)
+		recsPerBatch = 1
+	}
+	maxChunkBytes := recsPerBatch * mftRecSize
 	var curRec uint64
 
 	for _, run := range mftRuns {
@@ -248,32 +262,45 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		if runOff < 0 || runOff >= opts.Size {
 			break
 		}
-		for pos := int64(0); pos+mftRecSize <= runBytes && curRec < totalRecords; pos += mftRecSize {
+		for pos := int64(0); pos+mftRecSize <= runBytes && curRec < totalRecords; {
 			recOff := runOff + pos
 			if recOff+mftRecSize > opts.Size {
 				break
 			}
-			if _, err := r.ReadAt(recBuf, recOff); err != nil {
+			remRun := runBytes - pos
+			remRecsBytes := int64(totalRecords-curRec) * mftRecSize
+			remImg := opts.Size - recOff
+			chunkBytes := min(maxChunkBytes, remRun, remRecsBytes, remImg)
+			chunkBytes = (chunkBytes / mftRecSize) * mftRecSize
+			if chunkBytes < mftRecSize {
 				break
 			}
-			// Record #3 is $Volume: extract optional $VOLUME_NAME (0x60).
-			if curRec == 3 && bytes.Equal(recBuf[0:4], []byte("FILE")) {
-				cp := bytes.Clone(recBuf)
-				if applyUSAFixup(cp) == nil {
-					if lbl := parseVolumeName(cp); lbl != "" {
-						nr.volumeLabel = lbl
+			n, err := r.ReadAt(batchBuf[:chunkBytes], recOff)
+			usable := (int64(n) / mftRecSize) * mftRecSize
+			if usable <= 0 {
+				break
+			}
+			for off := int64(0); off < usable && curRec < totalRecords; off += mftRecSize {
+				rec := batchBuf[off : off+mftRecSize]
+				if bytes.Equal(rec[0:4], []byte("FILE")) {
+					if applyUSAFixup(rec) == nil {
+						// Record #3 is $Volume: extract optional $VOLUME_NAME (0x60).
+						if curRec == 3 {
+							if lbl := parseVolumeName(rec); lbl != "" {
+								nr.volumeLabel = lbl
+							}
+						}
+						if meta, valid := parseMFTRecord(curRec, rec); valid && len(meta.links) > 0 {
+							nodes[curRec] = meta
+						}
 					}
 				}
+				curRec++
 			}
-			if bytes.Equal(recBuf[0:4], []byte("FILE")) {
-				cp := bytes.Clone(recBuf)
-				if applyUSAFixup(cp) == nil {
-					if meta, valid := parseMFTRecord(curRec, cp); valid && meta.name != "" {
-						nodes[curRec] = meta
-					}
-				}
+			pos += usable
+			if err != nil && err != io.EOF {
+				break
 			}
-			curRec++
 		}
 	}
 
@@ -290,23 +317,24 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 			return "", false
 		}
 		meta, exists := nodes[recNum]
-		if !exists {
+		if !exists || len(meta.links) == 0 {
 			return "", false
 		}
 		// Skip NTFS internal system metafiles ($MFT, $Bitmap, $LogFile, $Extend, etc.)
 		if recNum < 16 && recNum != ntfsRootRecordNum {
 			return "", false
 		}
-		if meta.parentRef == recNum {
+		primary := meta.links[0]
+		if primary.parentRef == recNum {
 			return "", false
 		}
-		parentPath, ok := resolvePath(meta.parentRef, depth+1)
+		parentPath, ok := resolvePath(primary.parentRef, depth+1)
 		if !ok {
 			return "", false
 		}
-		full := meta.name
+		full := primary.name
 		if parentPath != "" {
-			full = path.Join(parentPath, meta.name)
+			full = path.Join(parentPath, primary.name)
 		}
 		pathCache[recNum] = full
 		return full, true
@@ -314,11 +342,7 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 
 	for recNum := uint64(16); recNum < totalRecords; recNum++ {
 		meta, exists := nodes[recNum]
-		if !exists {
-			continue
-		}
-		fullPath, ok := resolvePath(recNum, 0)
-		if !ok || fullPath == "" {
+		if !exists || len(meta.links) == 0 {
 			continue
 		}
 
@@ -334,28 +358,45 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 			method = "NTFS/Dir"
 		}
 
-		flags := vfs.EntryFlagRawUTF8
-		if !meta.isDir && vfs.LooksLikeNestedArchive(fullPath) {
-			flags |= vfs.EntryFlagNestedHint
-		}
+		for _, lnk := range meta.links {
+			if lnk.name == "" || lnk.parentRef == recNum {
+				continue
+			}
+			parentPath, ok := resolvePath(lnk.parentRef, 0)
+			if !ok {
+				continue
+			}
+			fullPath := lnk.name
+			if parentPath != "" {
+				fullPath = path.Join(parentPath, lnk.name)
+			}
+			if fullPath == "" {
+				continue
+			}
 
-		id := vfs.EntryID(len(nr.entries))
-		nr.entries = append(nr.entries, vfs.Entry{
-			ID:               id,
-			StreamID:         -1,
-			RawName:          []byte(fullPath),
-			Path:             fullPath,
-			UncompressedSize: uncomp,
-			CompressedSize:   uncomp,
-			PhysicalOffset:   int64(recNum) * mftRecSize,
-			ModTime:          meta.mtime,
-			Mode:             mode,
-			Method:           method,
-			Flags:            flags,
-		})
-		nr.locs = append(nr.locs, meta.data)
-		if opts.OnEntryIndexed != nil && len(nr.entries)&255 == 0 {
-			opts.OnEntryIndexed(len(nr.entries))
+			flags := vfs.EntryFlagRawUTF8
+			if !meta.isDir && vfs.LooksLikeNestedArchive(fullPath) {
+				flags |= vfs.EntryFlagNestedHint
+			}
+
+			id := vfs.EntryID(len(nr.entries))
+			nr.entries = append(nr.entries, vfs.Entry{
+				ID:               id,
+				StreamID:         -1,
+				RawName:          []byte(fullPath),
+				Path:             fullPath,
+				UncompressedSize: uncomp,
+				CompressedSize:   uncomp,
+				PhysicalOffset:   int64(recNum) * mftRecSize,
+				ModTime:          meta.mtime,
+				Mode:             mode,
+				Method:           method,
+				Flags:            flags,
+			})
+			nr.locs = append(nr.locs, meta.data)
+			if opts.OnEntryIndexed != nil && len(nr.entries)&255 == 0 {
+				opts.OnEntryIndexed(len(nr.entries))
+			}
 		}
 	}
 	if opts.OnEntryIndexed != nil && len(nr.entries) > 0 {
@@ -422,10 +463,24 @@ func parseMFTRecord(recNum uint64, rec []byte) (mftMeta, bool) {
 		return mftMeta{}, false
 	}
 	meta := mftMeta{
-		recNum:    recNum,
-		isDir:     flags&0x0002 != 0,
-		nameSpace: 0xff,
+		recNum: recNum,
+		isDir:  flags&0x0002 != 0,
 	}
+
+	type vcnRunChunk struct {
+		lowestVCN int64
+		runs      []dataRun
+	}
+	var (
+		nonDOSLinks  []mftLink
+		dosLinks     []mftLink
+		seenLinks    map[mftLink]bool
+		nonResChunks []vcnRunChunk
+		hasNonRes    bool
+		realSize     int64
+		initSize     int64
+		hasBaseSize  bool
+	)
 
 	attrOff := int(binary.LittleEndian.Uint16(rec[20:22]))
 	for attrOff >= 42 && attrOff+16 <= len(rec) {
@@ -461,14 +516,24 @@ func parseMFTRecord(recNum uint64, rec []byte) (mftMeta, bool) {
 					fnLen := int(fn[64])
 					ns := fn[65]
 					if 66+fnLen*2 <= len(fn) {
-						// Prefer Win32(1) / Win32+DOS(3) / POSIX(0) over pure 8.3 DOS(2) short names.
-						if meta.name == "" || (meta.nameSpace == 2 && ns != 2) {
-							meta.name = decodeUTF16LE(fn[66 : 66+fnLen*2])
-							meta.parentRef = parentRef
-							meta.nameSpace = ns
+						name := decodeUTF16LE(fn[66 : 66+fnLen*2])
+						if name != "" {
 							if meta.mtime.IsZero() {
 								ft := binary.LittleEndian.Uint64(fn[16:24])
 								meta.mtime = filetimeToTime(ft)
+							}
+							lnk := mftLink{parentRef: parentRef, name: name, nameSpace: ns}
+							key := mftLink{parentRef: parentRef, name: name}
+							if seenLinks == nil {
+								seenLinks = make(map[mftLink]bool, 4)
+							}
+							if ns != 2 {
+								if !seenLinks[key] {
+									seenLinks[key] = true
+									nonDOSLinks = append(nonDOSLinks, lnk)
+								}
+							} else {
+								dosLinks = append(dosLinks, lnk)
 							}
 						}
 					}
@@ -486,17 +551,35 @@ func parseMFTRecord(recNum uint64, rec []byte) (mftMeta, bool) {
 							isResident: true,
 							resident:   bytes.Clone(rec[attrOff+vOff : attrOff+vOff+vLen]),
 							size:       int64(vLen),
+							initSize:   int64(vLen),
 						}
 					}
 				} else if nonRes == 1 && attrOff+64 <= len(rec) {
+					lowestVCN := int64(binary.LittleEndian.Uint64(rec[attrOff+16 : attrOff+24]))
 					runsOff := int(binary.LittleEndian.Uint16(rec[attrOff+32 : attrOff+34]))
-					realSize := int64(binary.LittleEndian.Uint64(rec[attrOff+48 : attrOff+56]))
-					if runsOff >= 64 && attrOff+runsOff < attrOff+aLen && realSize >= 0 {
+					if lowestVCN == 0 {
+						rs := int64(binary.LittleEndian.Uint64(rec[attrOff+48 : attrOff+56]))
+						is := int64(binary.LittleEndian.Uint64(rec[attrOff+56 : attrOff+64]))
+						if rs >= 0 {
+							realSize = rs
+							if is < 0 {
+								is = 0
+							}
+							if is > rs {
+								is = rs
+							}
+							initSize = is
+							hasBaseSize = true
+						}
+					}
+					if runsOff >= 64 && attrOff+runsOff < attrOff+aLen && lowestVCN >= 0 {
 						runs := decodeDataRuns(rec[attrOff+runsOff : attrOff+aLen])
-						meta.data = ntfsDataLoc{
-							isResident: false,
-							runs:       runs,
-							size:       realSize,
+						if len(runs) > 0 {
+							nonResChunks = append(nonResChunks, vcnRunChunk{
+								lowestVCN: lowestVCN,
+								runs:      runs,
+							})
+							hasNonRes = true
 						}
 					}
 				}
@@ -504,6 +587,39 @@ func parseMFTRecord(recNum uint64, rec []byte) (mftMeta, bool) {
 		}
 
 		attrOff += aLen
+	}
+
+	if len(nonDOSLinks) > 0 {
+		meta.links = nonDOSLinks
+	} else if len(dosLinks) > 0 {
+		meta.links = dosLinks[:1]
+	}
+
+	if hasNonRes && hasBaseSize {
+		slices.SortFunc(nonResChunks, func(a, b vcnRunChunk) int {
+			return cmp.Compare(a.lowestVCN, b.lowestVCN)
+		})
+		var stitched []dataRun
+		var curVCN int64
+		for _, ch := range nonResChunks {
+			if ch.lowestVCN > curVCN {
+				stitched = append(stitched, dataRun{lcn: -1, clusters: ch.lowestVCN - curVCN})
+				curVCN = ch.lowestVCN
+			}
+			for _, r := range ch.runs {
+				if len(stitched) >= ntfsMaxRuns {
+					break
+				}
+				stitched = append(stitched, r)
+				curVCN += r.clusters
+			}
+		}
+		meta.data = ntfsDataLoc{
+			isResident: false,
+			runs:       stitched,
+			size:       realSize,
+			initSize:   initSize,
+		}
 	}
 
 	return meta, true
@@ -606,13 +722,20 @@ func (nr *ntfsReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadClose
 		return io.NopCloser(bytes.NewReader(loc.resident)), nil
 	}
 	return &ntfsRunReader{
-		nr:   nr,
-		runs: loc.runs,
-		rem:  loc.size,
+		nr:      nr,
+		runs:    loc.runs,
+		initRem: loc.initSize,
+		rem:     loc.size,
 	}, nil
 }
 
 func (nr *ntfsReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if len(targets) == 0 {
+		targets = make([]vfs.EntryID, len(nr.entries))
+		for i := range nr.entries {
+			targets[i] = vfs.EntryID(i)
+		}
+	}
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -643,18 +766,28 @@ func (nr *ntfsReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, s
 func (nr *ntfsReader) Close() error { return nil }
 
 type ntfsRunReader struct {
-	nr     *ntfsReader
-	runs   []dataRun
-	idx    int
-	runOff int64
-	rem    int64
+	nr      *ntfsReader
+	runs    []dataRun
+	idx     int
+	runOff  int64
+	initRem int64
+	rem     int64
 }
 
 func (s *ntfsRunReader) Read(p []byte) (int, error) {
-	for s.rem > 0 && s.idx < len(s.runs) {
+	if s.rem <= 0 {
+		return 0, io.EOF
+	}
+	if s.initRem <= 0 || s.idx >= len(s.runs) {
+		take := int(min(int64(len(p)), s.rem))
+		clear(p[:take])
+		s.rem -= int64(take)
+		return take, nil
+	}
+	for s.initRem > 0 && s.idx < len(s.runs) {
 		run := s.runs[s.idx]
 		runBytes := run.clusters * s.nr.clusterSize
-		avail := min(runBytes-s.runOff, s.rem)
+		avail := min(runBytes-s.runOff, s.initRem)
 		if avail <= 0 {
 			s.idx++
 			s.runOff = 0
@@ -664,6 +797,7 @@ func (s *ntfsRunReader) Read(p []byte) (int, error) {
 		if run.lcn < 0 {
 			clear(p[:take])
 			s.runOff += int64(take)
+			s.initRem -= int64(take)
 			s.rem -= int64(take)
 			return take, nil
 		}
@@ -671,6 +805,7 @@ func (s *ntfsRunReader) Read(p []byte) (int, error) {
 		if physOff < 0 || physOff >= s.nr.size {
 			clear(p[:take])
 			s.runOff += int64(take)
+			s.initRem -= int64(take)
 			s.rem -= int64(take)
 			return take, nil
 		}
@@ -682,11 +817,18 @@ func (s *ntfsRunReader) Read(p []byte) (int, error) {
 			err = nil
 		}
 		s.runOff += int64(n)
+		s.initRem -= int64(n)
 		s.rem -= int64(n)
 		if err == io.EOF && n > 0 {
 			return n, nil
 		}
 		return n, err
+	}
+	if s.rem > 0 {
+		take := int(min(int64(len(p)), s.rem))
+		clear(p[:take])
+		s.rem -= int64(take)
+		return take, nil
 	}
 	return 0, io.EOF
 }

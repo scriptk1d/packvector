@@ -6,10 +6,12 @@ package ui
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -21,10 +23,61 @@ import (
 
 	"github.com/scriptk1d/packvector/pkg/recovery"
 	"github.com/scriptk1d/packvector/pkg/simd"
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
-// OpenRecoveryModal opens the SIMD Reed-Solomon (.pvrec) protection & repair dialog
-// and inspects any existing sidecar recovery record for the active archive.
+func (wb *Workbench) createSidecarRecoveryForFile(diskPath string, redPct int) error {
+	if strings.TrimSpace(diskPath) == "" {
+		return nil
+	}
+	if redPct < 1 || redPct > 50 {
+		redPct = 10
+	}
+	_, err := recovery.Create(context.Background(), diskPath, diskPath+".pvrec", recovery.CreateOptions{
+		RedundancyPercent: redPct,
+	})
+	return err
+}
+
+func (wb *Workbench) beginRecoveryCtx() context.Context {
+	wb.recoveryMu.Lock()
+	defer wb.recoveryMu.Unlock()
+	if wb.recoveryCancel != nil {
+		wb.recoveryCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	wb.recoveryCancel = cancel
+	return ctx
+}
+
+func (wb *Workbench) cancelRecoveryOp() {
+	wb.recoveryMu.Lock()
+	cancel := wb.recoveryCancel
+	wb.recoveryCancel = nil
+	wb.recoveryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (wb *Workbench) activeVolumePaths() []string {
+	diskPath := wb.activeRootDiskPath()
+	if diskPath == "" {
+		return nil
+	}
+	src, err := vfs.OpenLocalArchiveSource(diskPath)
+	if err != nil {
+		return []string{diskPath}
+	}
+	defer src.Close()
+	if len(src.VolumePaths) > 1 {
+		return src.VolumePaths
+	}
+	return []string{diskPath}
+}
+
+// OpenRecoveryModal opens the SIMD Reed-Solomon (.pvrec / .pvrev) protection & repair dialog
+// and inspects any existing recovery records for the active archive or volume set.
 func (wb *Workbench) OpenRecoveryModal() {
 	diskPath := wb.activeRootDiskPath()
 	if diskPath == "" {
@@ -38,8 +91,14 @@ func (wb *Workbench) OpenRecoveryModal() {
 	wb.RecoveryModal.Set(true)
 
 	recPath := diskPath + ".pvrec"
+	if revs, err := recovery.DiscoverRecoveryVolumes(diskPath); err == nil && len(revs) > 0 {
+		wb.TriggerVerifyRecoveryRecord()
+		return
+	}
 	if _, err := os.Stat(recPath); err == nil {
 		wb.TriggerVerifyRecoveryRecord()
+	} else if vols := wb.activeVolumePaths(); len(vols) > 1 {
+		wb.RecoverySummary.Set(fmt.Sprintf("%d split volumes detected — click Create to protect with .pvrev recovery volumes", len(vols)))
 	} else {
 		wb.RecoverySummary.Set(wb.tPeek("modal.recovery.missing_hint", filepath.Base(recPath)))
 	}
@@ -53,7 +112,7 @@ func (wb *Workbench) activeRootDiskPath() string {
 	return meta.DiskPath
 }
 
-// TriggerCreateRecoveryRecord generates a SIMD Reed-Solomon .pvrec file alongside the active archive.
+// TriggerCreateRecoveryRecord generates a SIMD Reed-Solomon .pvrec file (or .pvrev set for split volumes).
 func (wb *Workbench) TriggerCreateRecoveryRecord() {
 	diskPath := wb.activeRootDiskPath()
 	if diskPath == "" || wb.RecoveryBusy.Peek() {
@@ -63,20 +122,52 @@ func (wb *Workbench) TriggerCreateRecoveryRecord() {
 	if err != nil || redPct < 1 || redPct > 50 {
 		redPct = 10
 	}
+	vols := wb.activeVolumePaths()
 	recPath := diskPath + ".pvrec"
 	wb.RecoveryBusy.Set(true)
 	wb.RecoverySummary.Set(wb.tPeek("modal.recovery.working"))
+	ctx := wb.beginRecoveryCtx()
 
 	run := func() {
-		rep, err := recovery.Create(context.Background(), diskPath, recPath, recovery.CreateOptions{
+		if len(vols) > 1 {
+			vRep, vErr := recovery.CreateVolumeSet(ctx, vols, filepath.Dir(diskPath), recovery.VolumeOptions{
+				RedundancyPercent: redPct,
+			})
+			wb.postUI(func() {
+				wb.RecoveryBusy.Set(false)
+				if vErr != nil {
+					if errors.Is(vErr, context.Canceled) {
+						wb.RecoveryStatus.Set("none")
+						wb.RecoverySummary.Set("Canceled.")
+						return
+					}
+					wb.RecoveryStatus.Set("error")
+					wb.RecoverySummary.Set(vErr.Error())
+					wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), vErr.Error(), feedback.ToneDanger)
+					return
+				}
+				wb.RecoveryStatus.Set("healthy")
+				wb.RecoveryCanRepair.Set(false)
+				msg := fmt.Sprintf("Created %d .pvrev recovery volumes (%d data volumes, SIMD=%s, %s)", len(vRep.RecoveryPaths), vRep.DataVolumes, vRep.SIMDUsed, vRep.Elapsed.Round(1e5))
+				wb.RecoverySummary.Set(msg)
+				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), msg, feedback.ToneSuccess)
+			})
+			return
+		}
+		rep, rErr := recovery.Create(ctx, diskPath, recPath, recovery.CreateOptions{
 			RedundancyPercent: redPct,
 		})
 		wb.postUI(func() {
 			wb.RecoveryBusy.Set(false)
-			if err != nil {
+			if rErr != nil {
+				if errors.Is(rErr, context.Canceled) {
+					wb.RecoveryStatus.Set("none")
+					wb.RecoverySummary.Set("Canceled.")
+					return
+				}
 				wb.RecoveryStatus.Set("error")
-				wb.RecoverySummary.Set(err.Error())
-				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), err.Error(), feedback.ToneDanger)
+				wb.RecoverySummary.Set(rErr.Error())
+				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), rErr.Error(), feedback.ToneDanger)
 				return
 			}
 			wb.RecoveryStatus.Set("healthy")
@@ -100,12 +191,55 @@ func (wb *Workbench) TriggerCreateRecoveryRecord() {
 	}
 }
 
-// TriggerVerifyRecoveryRecord verifies every data and parity shard against <archive>.pvrec.
+// TriggerVerifyRecoveryRecord verifies every data and parity shard against <archive>.pvrec or .pvrev volume set.
 func (wb *Workbench) TriggerVerifyRecoveryRecord() {
 	diskPath := wb.activeRootDiskPath()
 	if diskPath == "" || wb.RecoveryBusy.Peek() {
 		return
 	}
+	if revs, err := recovery.DiscoverRecoveryVolumes(diskPath); err == nil && len(revs) > 0 {
+		wb.RecoveryBusy.Set(true)
+		wb.RecoverySummary.Set(wb.tPeek("modal.recovery.verifying"))
+		ctx := wb.beginRecoveryCtx()
+		runVol := func() {
+			vRep, vErr := recovery.VerifyVolumeSet(ctx, diskPath)
+			wb.postUI(func() {
+				wb.RecoveryBusy.Set(false)
+				if vErr != nil {
+					if errors.Is(vErr, context.Canceled) {
+						wb.RecoveryStatus.Set("none")
+						wb.RecoverySummary.Set("Canceled.")
+						return
+					}
+					wb.RecoveryStatus.Set("error")
+					wb.RecoveryCanRepair.Set(false)
+					wb.RecoverySummary.Set(vErr.Error())
+					return
+				}
+				broken := len(vRep.MissingData) + len(vRep.DamagedData)
+				if broken == 0 {
+					wb.RecoveryStatus.Set("healthy")
+					wb.RecoveryCanRepair.Set(false)
+					wb.RecoverySummary.Set(fmt.Sprintf("%d/%d data volumes + %d/%d .pvrev recovery volumes healthy", vRep.HealthyData, vRep.DataVolumes, vRep.HealthyRecovery, vRep.RecoveryVolumes))
+				} else if vRep.Repairable {
+					wb.RecoveryStatus.Set("repairable")
+					wb.RecoveryCanRepair.Set(true)
+					wb.RecoverySummary.Set(fmt.Sprintf("%d damaged/missing volume(s) can be repaired using %d healthy .pvrev volumes", broken, vRep.HealthyRecovery))
+				} else {
+					wb.RecoveryStatus.Set("unrepairable")
+					wb.RecoveryCanRepair.Set(false)
+					wb.RecoverySummary.Set(fmt.Sprintf("%d damaged/missing volume(s) exceed %d recovery volumes", broken, vRep.HealthyRecovery))
+				}
+			})
+		}
+		if wb.MainWin == nil {
+			runVol()
+		} else {
+			go runVol()
+		}
+		return
+	}
+
 	recPath := diskPath + ".pvrec"
 	if _, err := os.Stat(recPath); err != nil {
 		wb.RecoveryStatus.Set("none")
@@ -115,12 +249,18 @@ func (wb *Workbench) TriggerVerifyRecoveryRecord() {
 	}
 	wb.RecoveryBusy.Set(true)
 	wb.RecoverySummary.Set(wb.tPeek("modal.recovery.verifying"))
+	ctx := wb.beginRecoveryCtx()
 
 	run := func() {
-		rep, err := recovery.Verify(context.Background(), diskPath, recPath)
+		rep, err := recovery.Verify(ctx, diskPath, recPath)
 		wb.postUI(func() {
 			wb.RecoveryBusy.Set(false)
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					wb.RecoveryStatus.Set("none")
+					wb.RecoverySummary.Set("Canceled.")
+					return
+				}
 				wb.RecoveryStatus.Set("error")
 				wb.RecoveryCanRepair.Set(false)
 				wb.RecoverySummary.Set(err.Error())
@@ -158,21 +298,59 @@ func (wb *Workbench) TriggerVerifyRecoveryRecord() {
 	}
 }
 
-// TriggerRepairWithRecoveryRecord reconstructs damaged shards in-place and reloads the archive.
+// TriggerRepairWithRecoveryRecord reconstructs damaged shards/volumes in-place and reloads the archive.
 func (wb *Workbench) TriggerRepairWithRecoveryRecord() {
 	diskPath := wb.activeRootDiskPath()
 	if diskPath == "" || wb.RecoveryBusy.Peek() {
 		return
 	}
-	recPath := diskPath + ".pvrec"
 	wb.RecoveryBusy.Set(true)
 	wb.RecoverySummary.Set(wb.tPeek("modal.recovery.repairing"))
+	ctx := wb.beginRecoveryCtx()
 
+	if revs, err := recovery.DiscoverRecoveryVolumes(diskPath); err == nil && len(revs) > 0 {
+		runVol := func() {
+			vRep, vErr := recovery.RepairVolumeSet(ctx, diskPath, 0)
+			wb.postUI(func() {
+				wb.RecoveryBusy.Set(false)
+				if vErr != nil {
+					if errors.Is(vErr, context.Canceled) {
+						wb.RecoveryStatus.Set("none")
+						wb.RecoverySummary.Set("Canceled.")
+						return
+					}
+					wb.RecoveryStatus.Set("error")
+					wb.RecoverySummary.Set(vErr.Error())
+					wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), vErr.Error(), feedback.ToneDanger)
+					return
+				}
+				wb.RecoveryStatus.Set("healthy")
+				wb.RecoveryCanRepair.Set(false)
+				msg := fmt.Sprintf("Repaired %d volume(s) via .pvrev (SIMD=%s, %s)", vRep.RecoveredCount, vRep.SIMDUsed, vRep.Elapsed.Round(1e5))
+				wb.RecoverySummary.Set(msg)
+				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), msg, feedback.ToneSuccess)
+				wb.OpenArchivePathAsync(diskPath)
+			})
+		}
+		if wb.MainWin == nil {
+			runVol()
+		} else {
+			go runVol()
+		}
+		return
+	}
+
+	recPath := diskPath + ".pvrec"
 	run := func() {
-		rep, err := recovery.Repair(context.Background(), diskPath, recPath, diskPath)
+		rep, err := recovery.Repair(ctx, diskPath, recPath, diskPath)
 		wb.postUI(func() {
 			wb.RecoveryBusy.Set(false)
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					wb.RecoveryStatus.Set("none")
+					wb.RecoverySummary.Set("Canceled.")
+					return
+				}
 				wb.RecoveryStatus.Set("error")
 				wb.RecoverySummary.Set(err.Error())
 				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), err.Error(), feedback.ToneDanger)
@@ -242,7 +420,9 @@ func (wb *Workbench) renderRecoveryModal() {
 								})
 							})
 							renderSquareHeaderBtn("", icons.Close, wb.tPeek("modal.close"), func() {
-								if !wb.RecoveryBusy.Peek() {
+								if wb.RecoveryBusy.Peek() {
+									wb.cancelRecoveryOp()
+								} else {
 									wb.RecoveryModal.Set(false)
 								}
 							})
@@ -325,7 +505,9 @@ func (wb *Workbench) renderRecoveryModal() {
 
 							ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 								renderSquareToolbarButton(wb.tPeek("modal.cancel"), wb.tPeek("modal.close"), nil, false, func() {
-									if !wb.RecoveryBusy.Peek() {
+									if wb.RecoveryBusy.Peek() {
+										wb.cancelRecoveryOp()
+									} else {
 										wb.RecoveryModal.Set(false)
 									}
 								})

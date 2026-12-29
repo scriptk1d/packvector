@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/scriptk1d/packvector/internal/security"
+	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -33,6 +34,9 @@ type PackJob struct {
 	OutputPath      string
 	OutputWriter    io.Writer // Optional destination writer (e.g. os.Stdout when CLI passes "-o -")
 	FormatID        string    // Optional override ("zip", "tar", "ar", "cpio", "rawstream")
+	ArchivePrefix   string    // Optional path prefix inside archive
+	CreateSFX       bool      // Prepend pure-Go POSIX self-extracting ZIP stub (.sfx/.sh/.run/.exe)
+	SFXBanner       string    // Optional header banner printed when SFX executes
 	Inputs          []string
 	IncludePatterns []string
 	ExcludePatterns []string
@@ -63,7 +67,12 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		return PackResult{}, fmt.Errorf("engine/pack: at least one input path is required")
 	}
 
-	items, totalBytes, err := collectPackItems(job.Inputs)
+	excludeOut := ""
+	if job.OutputWriter == nil && strings.TrimSpace(job.OutputPath) != "" {
+		excludeOut = job.OutputPath
+	}
+
+	items, totalBytes, err := collectPackItemsFiltered(job.Inputs, excludeOut, job.ArchivePrefix)
 	if err != nil {
 		return PackResult{}, err
 	}
@@ -88,12 +97,38 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 
 	formatTarget, wOpts := normalizePackFormatAndCodec(job.OutputPath, job.FormatID, job.WriteOpts)
 	defer clear(wOpts.Password)
+	if wOpts.SizeHint <= 0 && totalBytes > 0 {
+		wOpts.SizeHint = totalBytes
+	}
+	if job.CreateSFX {
+		if wOpts.SplitBytes > 0 {
+			return PackResult{}, fmt.Errorf("engine/pack: self-extracting (SFX) archives cannot be split across volumes")
+		}
+		if formatTarget != "zip" {
+			formatTarget = "zip"
+		}
+	}
 
 	var (
 		rawOut     io.WriteCloser
 		outputList []string
 		splitW     *vfs.SplitVolumeWriter
 	)
+	removePartial := func() {
+		if job.OutputWriter != nil {
+			return
+		}
+		if splitW != nil {
+			for _, vp := range splitW.CreatedVolumes() {
+				_ = os.Remove(vp)
+			}
+			return
+		}
+		if strings.TrimSpace(job.OutputPath) != "" {
+			_ = os.Remove(job.OutputPath)
+		}
+	}
+
 	if job.OutputWriter != nil {
 		rawOut = nopWriteCloser{Writer: job.OutputWriter}
 		outputList = []string{"stdout"}
@@ -118,9 +153,18 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		}
 	}
 
+	if job.CreateSFX {
+		if _, sErr := io.WriteString(rawOut, buildPOSIXSFXStub(job.SFXBanner)); sErr != nil {
+			_ = rawOut.Close()
+			removePartial()
+			return PackResult{}, sErr
+		}
+	}
+
 	aw, err := vfs.DefaultRegistry.Create(ctx, formatTarget, rawOut, wOpts)
 	if err != nil {
 		_ = rawOut.Close()
+		removePartial()
 		return PackResult{}, err
 	}
 	if job.Comment != "" {
@@ -138,7 +182,15 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 				var openFn func(context.Context) (io.ReadCloser, error)
 				if itemCopy.hdr.Mode.IsRegular() {
 					openFn = func(_ context.Context) (io.ReadCloser, error) {
-						return os.Open(itemCopy.diskPath)
+						f, oErr := os.Open(itemCopy.diskPath)
+						if oErr != nil {
+							return nil, oErr
+						}
+						if st, sErr := f.Stat(); sErr == nil && !st.Mode().IsRegular() {
+							_ = f.Close()
+							return nil, fmt.Errorf("input %q changed file type before packing", itemCopy.diskPath)
+						}
+						return f, nil
 					}
 				}
 				select {
@@ -161,6 +213,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		if bErr != nil {
 			_ = aw.Close()
 			_ = rawOut.Close()
+			removePartial()
 			return PackResult{}, bErr
 		}
 	} else {
@@ -169,16 +222,22 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		if sErr != nil {
 			_ = aw.Close()
 			_ = rawOut.Close()
+			removePartial()
 			return PackResult{}, sErr
 		}
 	}
 
 	if err := aw.Close(); err != nil {
 		_ = rawOut.Close()
+		removePartial()
 		return PackResult{}, err
 	}
 	if err := rawOut.Close(); err != nil {
+		removePartial()
 		return PackResult{}, err
+	}
+	if job.CreateSFX && job.OutputWriter == nil && strings.TrimSpace(job.OutputPath) != "" {
+		_ = os.Chmod(job.OutputPath, 0o755)
 	}
 	if splitW != nil {
 		outputList = splitW.CreatedVolumes()
@@ -189,6 +248,21 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		EntriesCount: len(items),
 		RawBytes:     writtenRaw,
 	}, nil
+}
+
+func buildPOSIXSFXStub(banner string) string {
+	cleanBanner := strings.ReplaceAll(strings.ReplaceAll(banner, "\r", " "), "\n", " ")
+	var echoLine string
+	if cleanBanner != "" {
+		cleanBanner = strings.ReplaceAll(cleanBanner, "'", "")
+		echoLine = fmt.Sprintf("printf '%%s\\n' '%s'\n", cleanBanner)
+	}
+	return "#!/bin/sh\nset -eu\n" + echoLine +
+		"DEST=\"${1:-.}\"\nmkdir -p \"$DEST\"\n" +
+		"if command -v packvector >/dev/null 2>&1; then\n  exec packvector x -o \"$DEST\" \"$0\"\n" +
+		"elif command -v unzip >/dev/null 2>&1; then\n  exec unzip -q \"$0\" -d \"$DEST\"\n" +
+		"elif command -v python3 >/dev/null 2>&1; then\n  exec python3 -c \"import sys,zipfile;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])\" \"$0\" \"$DEST\"\n" +
+		"fi\necho \"packvector, unzip, or python3 required to extract $0\" >&2\nexit 1\n"
 }
 
 type bufferedFileWriteCloser struct {
@@ -289,6 +363,27 @@ func writeSequentialPrefetched(
 				f, err := os.Open(it.diskPath)
 				if err != nil {
 					task.resCh <- prefetchedSourceSlot{item: it, err: err}
+					continue
+				}
+				if st, sErr := f.Stat(); sErr == nil {
+					if !st.Mode().IsRegular() {
+						_ = f.Close()
+						task.resCh <- prefetchedSourceSlot{item: it, err: fmt.Errorf("input %q is no longer a regular file", it.diskPath)}
+						continue
+					}
+					it.hdr.ModTime = st.ModTime()
+					if st.Size() > prefetchSmallFileMaxBytes {
+						it.hdr.UncompressedSize = st.Size()
+						_ = f.Close()
+						task.resCh <- prefetchedSourceSlot{item: it}
+						continue
+					}
+					sz = int(st.Size())
+				}
+				if sz == 0 {
+					_ = f.Close()
+					it.hdr.UncompressedSize = 0
+					task.resCh <- prefetchedSourceSlot{item: it, inMemory: true}
 					continue
 				}
 				bufPtr := packPrefetchBufPool.Get().(*[]byte)
@@ -446,6 +541,7 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".cpio.xz", "cpio", "xz"},
 		{".cpio", "cpio", ""},
 		{".zip", "zip", out.CodecID},
+		{".sfx", "zip", out.CodecID},
 		{".ar", "ar", ""},
 	}
 	if explicitFormat != "" {
@@ -459,15 +555,47 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 			return row.formatID, out
 		}
 	}
+	if sc, ok := codec.DefaultRegistry.Detect(nil, outputPath, true); ok {
+		if out.CodecID == "" {
+			out.CodecID = sc.ID()
+		}
+		return "rawstream", out
+	}
 	return outputPath, out
 }
 
 func collectPackItems(inputs []string) ([]sourceFileItem, int64, error) {
-	return collectPackItemsWithPrefix(inputs, "")
+	return collectPackItemsFiltered(inputs, "", "")
 }
 
 func collectPackItemsWithPrefix(inputs []string, archivePrefix string) ([]sourceFileItem, int64, error) {
+	return collectPackItemsFiltered(inputs, "", archivePrefix)
+}
+
+func canonicalExcludePath(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if realP, rErr := filepath.EvalSymlinks(abs); rErr == nil {
+		return realP
+	}
+	if parentReal, pErr := filepath.EvalSymlinks(filepath.Dir(abs)); pErr == nil {
+		return filepath.Join(parentReal, filepath.Base(abs))
+	}
+	return abs
+}
+
+func collectPackItemsFiltered(inputs []string, excludeOutPath, archivePrefix string) ([]sourceFileItem, int64, error) {
 	cleanPrefix := strings.Trim(strings.ReplaceAll(archivePrefix, "\\", "/"), "/")
+	if cleanPrefix == ".." || strings.Contains(cleanPrefix, "/..") || strings.HasPrefix(cleanPrefix, "../") {
+		return nil, 0, fmt.Errorf("engine/pack: invalid archive prefix %q", archivePrefix)
+	}
+	absExclude := canonicalExcludePath(excludeOutPath)
+
 	var (
 		items      []sourceFileItem
 		totalBytes int64
@@ -475,10 +603,22 @@ func collectPackItemsWithPrefix(inputs []string, archivePrefix string) ([]source
 	)
 	for _, rawInput := range inputs {
 		cleanIn := filepath.Clean(rawInput)
+		if absExclude != "" && canonicalExcludePath(cleanIn) == absExclude {
+			return nil, 0, fmt.Errorf("engine/pack: output path %q cannot be included as an input", excludeOutPath)
+		}
 		baseParent := filepath.Dir(cleanIn)
+		if cleanIn == "." {
+			baseParent = "."
+		}
 		err := filepath.WalkDir(cleanIn, func(curPath string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
+			}
+			if absExclude != "" && canonicalExcludePath(curPath) == absExclude {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			info, err := d.Info()
 			if err != nil {
@@ -491,6 +631,10 @@ func collectPackItemsWithPrefix(inputs []string, archivePrefix string) ([]source
 			slashRel := filepath.ToSlash(rel)
 			if slashRel == "." || slashRel == "" {
 				return nil
+			}
+			slashRel = strings.TrimLeft(slashRel, "/")
+			if slashRel == "" || slashRel == ".." || strings.HasPrefix(slashRel, "../") || strings.Contains(slashRel, "/../") {
+				return fmt.Errorf("engine/pack: unsafe relative input path %q", rel)
 			}
 			if cleanPrefix != "" {
 				slashRel = cleanPrefix + "/" + slashRel

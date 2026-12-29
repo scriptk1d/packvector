@@ -25,10 +25,19 @@ func (Driver) NewReader(r io.Reader, _ int) (io.ReadCloser, error) {
 	return io.NopCloser(abrotli.NewReader(r)), nil
 }
 
-func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error) {
-	lvl := opts.Level
-	if lvl < abrotli.BestSpeed || lvl > abrotli.BestCompression {
-		lvl = abrotli.DefaultCompression
+func brotliLevel(level int) int {
+	switch {
+	case level <= 0:
+		return abrotli.DefaultCompression
+	case level <= 9:
+		return 1 + ((level-1)*10+4)/8
+	case level > abrotli.BestCompression:
+		return abrotli.BestCompression
+	default:
+		return level
 	}
-	return abrotli.NewWriterLevel(w, lvl), nil
+}
+
+func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error) {
+	return abrotli.NewWriterLevel(w, brotliLevel(opts.Level)), nil
 }

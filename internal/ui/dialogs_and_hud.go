@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -419,6 +420,11 @@ func (wb *Workbench) TriggerExtractTargetsToFolder(explicitKeys []string) {
 
 func (wb *Workbench) renderModalsAndDrawers() {
 	wb.renderZeroPathPackModal()
+	wb.renderExtractModal()
+	wb.renderConflictPromptModal()
+	wb.renderBatchArchiveModal()
+	wb.renderEntryPropertiesModal()
+	wb.renderPasswordBookModal()
 	wb.renderOnDemandPasswordModal()
 	wb.renderWinRARAndSecurityModals()
 
@@ -641,16 +647,18 @@ func (wb *Workbench) renderZeroPathPackModal() {
 								})
 							})
 
-							// 3. Compression Speed & Optional AES-256 Encryption
+							// 3. Compression Speed, Split Volumes & Optional AES-256 Encryption
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 										ui.Text(wb.tPeek("pack.speed")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 										renderSquareSegmented([]input.SegmentOption{
-											{Key: "fast", Label: wb.tPeek("pack.speed.fast")},
-											{Key: "balanced", Label: wb.tPeek("pack.speed.balanced")},
-											{Key: "ultra", Label: wb.tPeek("pack.speed.ultra")},
+											{Key: "store", Label: wb.tPeek("settings.speed.store")},
+											{Key: "fast", Label: wb.tPeek("settings.speed.fast")},
+											{Key: "balanced", Label: wb.tPeek("settings.speed.balanced")},
+											{Key: "maximum", Label: wb.tPeek("settings.speed.maximum")},
+											{Key: "ultra", Label: wb.tPeek("settings.speed.ultra")},
 										}, wb.PackSpeed, nil)
 									})
 
@@ -662,10 +670,89 @@ func (wb *Workbench) renderZeroPathPackModal() {
 
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
+								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Text(wb.tPeek("enc.split")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										renderSquareSegmented([]input.SegmentOption{
+											{Key: "0", Label: wb.tPeek("settings.split.single")},
+											{Key: "100M", Label: "100M"},
+											{Key: "700M", Label: "700M"},
+											{Key: "2G", Label: "2G"},
+											{Key: "4092M", Label: "4092M"},
+											{Key: "4480M", Label: "4480M"},
+										}, wb.PackSplitSize, nil)
+									})
+									renderSquareSwitch(wb.PackCreateRecovery, ".pvrec", nil)
+								})
+							})
+
+							ui.Dynamic(func() {
+								_ = wb.Language.Get()
 								if strings.HasPrefix(wb.PackPreset.Get(), "zip") && wb.PackEncryptAES.Get() {
-									input.Password(wb.PackPassword, input.PasswordOptions{
-										Placeholder: wb.tPeek("pack.pwd_placeholder"),
-										OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+									ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+											ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+												input.Password(wb.PackPassword, input.PasswordOptions{
+													Placeholder: wb.tPeek("pack.pwd_placeholder"),
+													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+												})
+											})
+											ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+												input.Password(wb.PackPasswordConfirm, input.PasswordOptions{
+													Placeholder: wb.tPeek("pack.pwd_placeholder") + " (Confirm)",
+													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+												})
+											})
+										})
+										ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Justify(s.End)).Children(func() {
+											if entries := wb.PasswordBook.Get(); len(entries) > 0 {
+												ui.ButtonBase().
+													Label("Pick Saved Password").
+													PopoverMenu(func(m *ui.Menu) {
+														applySquareMenuTheme(m)
+														for _, pe := range entries {
+															entryCopy := pe
+															lbl := entryCopy.Label
+															if lbl == "" {
+																lbl = "Saved Password"
+															}
+															m.Item(lbl).OnClick(func() {
+																wb.PackPassword.Set(entryCopy.Password)
+																wb.PackPasswordConfirm.Set(entryCopy.Password)
+															})
+														}
+													}).
+													Style(
+														s.Height(24), s.Padding(0, 8), s.Radius(0),
+														s.Align(s.Center), s.Justify(s.Center),
+														s.Background(s.Palette.Background),
+														s.BorderWidth(1), s.BorderColor(s.Palette.BorderStrong),
+														s.TextColor(s.Palette.Text),
+														s.Cursor(s.CursorPointer),
+													).
+													Children(func() {
+														ui.Text(wb.tPeek("pwdbook.pick")).Style(s.FontSize(10), s.FontWeight(s.Medium))
+													})
+											}
+											if curPwd := wb.PackPassword.Get(); len(curPwd) >= 4 {
+												renderSquareToolbarButton(wb.tPeek("pwdbook.save_this"), wb.tPeek("pwdbook.save_this"), icons.Lock, false, func() {
+													wb.AddPasswordBookEntry("Pack", wb.PackPassword.Peek(), true)
+												})
+											}
+										})
+									})
+								}
+							})
+
+							ui.Dynamic(func() {
+								_ = wb.Language.Get()
+								if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+										ui.Text(wb.tPeek("pack.comment_label")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										input.Text(wb.PackComment, input.TextOptions{
+											Placeholder: wb.tPeek("pack.comment_placeholder"),
+											OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+										})
 									})
 								}
 							})
@@ -771,17 +858,36 @@ func (wb *Workbench) renderOnDemandPasswordModal() {
 }
 
 func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []string) {
+	wb.runWorkbenchExtractWithOptions(
+		dest,
+		explicitKeys,
+		wb.SettingConflictPolicy.Peek(),
+		false,
+		0,
+		"",
+		false,
+		false,
+	)
+}
+
+func (wb *Workbench) runWorkbenchExtractWithOptions(
+	dest string,
+	explicitKeys []string,
+	policyStr string,
+	flatPaths bool,
+	stripComponents int,
+	trimPrefix string,
+	keepBroken bool,
+	deleteSource bool,
+) {
 	dest = strings.TrimSpace(dest)
 	if dest == "" {
 		return
 	}
+	wb.setLastDir(dest)
 	smart := wb.ExtractSmartRoot.Peek()
 	strict := wb.SettingStrictThreats.Peek()
-	fastOverwrite := wb.SettingConflictPolicy.Peek() == "overwrite"
-	var conflictFn security.ConflictResolver
-	if !fastOverwrite {
-		conflictFn = wb.buildConflictResolver()
-	}
+	policy, conflictInfoFn := wb.buildRichConflictResolver(policyStr)
 	meta, _, _, ok := wb.Session.ActiveLayerMeta()
 	if !ok {
 		return
@@ -812,22 +918,33 @@ func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []str
 	var lastUIEmitNs atomic.Int64
 	run := func() {
 		start := time.Now()
-		res, err := wb.Session.ExtractActive(xferCtx, dest, smart, targets, security.RootWriterOptions{
-			StrictThreats: strict,
-			FastOverwrite: fastOverwrite,
-			OnConflict:    conflictFn,
-			OnProgress: func(_, _ int64) {
-				// Strict 40ms (~25 FPS) atomic throttle eliminates 100,000+ cross-thread UI event posts!
-				now := time.Now().UnixNano()
-				prev := lastUIEmitNs.Load()
-				if now-prev < int64(40*time.Millisecond) || !lastUIEmitNs.CompareAndSwap(prev, now) {
-					return
-				}
-				snap := wb.Session.Telemetry().Snapshot()
-				wb.UpdateTransferProgress(xferSeq, snap)
-				wb.postUI(func() {
-					wb.XferQueue.UpdateProgress(jobID, snap.BytesDone, int64(snap.MBPerSec*1024*1024))
-				})
+		res, err := wb.Session.ExtractActiveWithOptions(xferCtx, engine.ExtractOptions{
+			DestDir:         dest,
+			UseSmartDir:     smart,
+			Targets:         targets,
+			FlattenPaths:    flatPaths,
+			StripComponents: stripComponents,
+			TrimPrefix:      trimPrefix,
+			SourceCleanup:   deleteSource,
+			WriterOpts: security.RootWriterOptions{
+				StrictThreats:  strict,
+				FastOverwrite:  policy == security.ConflictPolicyOverwriteAll,
+				KeepBroken:     keepBroken,
+				Policy:         policy,
+				OnConflictInfo: conflictInfoFn,
+				OnProgress: func(_, _ int64) {
+					// Strict 40ms (~25 FPS) atomic throttle eliminates 100,000+ cross-thread UI event posts!
+					now := time.Now().UnixNano()
+					prev := lastUIEmitNs.Load()
+					if now-prev < int64(40*time.Millisecond) || !lastUIEmitNs.CompareAndSwap(prev, now) {
+						return
+					}
+					snap := wb.Session.Telemetry().Snapshot()
+					wb.UpdateTransferProgress(xferSeq, snap)
+					wb.postUI(func() {
+						wb.XferQueue.UpdateProgress(jobID, snap.BytesDone, int64(snap.MBPerSec*1024*1024))
+					})
+				},
 			},
 		})
 		elapsed := time.Since(start)
@@ -843,6 +960,9 @@ func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []str
 				return
 			}
 			wb.XferQueue.UpdateProgress(jobID, max(meta.Audit.TotalUncompressed, 1), 0)
+			if res.SourceCleaned {
+				wb.afterLayerChanged()
+			}
 			wb.ToastMgr.Push(
 				wb.tPeek("toast.extract_done.title"),
 				wb.tPeek("toast.extract_done.msg", res.FinalDestDir, elapsed.Round(time.Millisecond)),
@@ -858,6 +978,178 @@ func (wb *Workbench) runWorkbenchExtractWithKeys(dest string, explicitKeys []str
 	}
 }
 
+func (wb *Workbench) renderExtractModal() {
+	ui.Show(wb.ExtractModal.Get, func() {
+		ui.Box().
+			OnClick(func() { wb.ExtractModal.Set(false) }).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.RGBA(0, 0, 0, 0.58)),
+			).
+			Children(func() {
+				ui.Column().
+					OnClick(func() {}).
+					Style(
+						s.Width(600),
+						s.MaxWidth(s.Percent(94)),
+						s.Radius(0),
+						s.Background(s.Palette.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.BorderStrong),
+						s.Shadow(s.BoxShadow{Y: 12, Blur: 32, Color: s.RGBA(0, 0, 0, 0.5)}),
+						s.Overflow(s.Clip),
+					).
+					Children(func() {
+						ui.Dynamic(func() {
+							_ = wb.Language.Get()
+							ui.Row().Style(
+								s.Width(s.Fill), s.Padding(12, 16), s.Align(s.Center), s.Justify(s.SpaceBetween),
+								s.Background(s.Palette.Background), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+							).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Icon(icons.Download).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
+									ui.Text(wb.tPeek("extract.title")).
+										Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+								})
+								renderSquareHeaderBtn("", icons.Close, wb.tPeek("search.close"), func() { wb.ExtractModal.Set(false) })
+							})
+
+							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+									ui.Text(wb.tPeek("extract.dest_label")).
+										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+									ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+										ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+											input.Text(wb.ExtractDestDir, input.TextOptions{
+												OuterStyle: []s.Attr{s.Width(s.Fill), s.Radius(0)},
+											})
+										})
+										renderSquareToolbarButton(wb.tPeek("extract.browse"), wb.tPeek("extract.browse"), icons.FolderOpen, false, func() {
+											if wb.PickExtractDir == nil {
+												return
+											}
+											go func() {
+												chosen, err := wb.PickExtractDir(wb.ExtractDestDir.Peek())
+												if err == nil && strings.TrimSpace(chosen) != "" {
+													wb.postUI(func() { wb.ExtractDestDir.Set(chosen) })
+												}
+											}()
+										})
+									})
+								})
+
+								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+									ui.Text(wb.tPeek("extract.conflict_label")).
+										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "overwrite", Label: wb.tPeek("extract.conflict.overwrite")},
+										{Key: "skip", Label: wb.tPeek("extract.conflict.skip")},
+										{Key: "autorename", Label: wb.tPeek("extract.conflict.autorename")},
+										{Key: "older", Label: wb.tPeek("extract.conflict.older")},
+										{Key: "identical", Label: wb.tPeek("extract.conflict.identical")},
+										{Key: "ask", Label: wb.tPeek("extract.conflict.ask")},
+									}, wb.ExtractPolicy, nil)
+								})
+
+								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+									ui.Text(wb.tPeek("extract.path_mode_label")).
+										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "full", Label: wb.tPeek("extract.path.full")},
+										{Key: "relative", Label: wb.tPeek("extract.path.relative")},
+										{Key: "flat", Label: wb.tPeek("extract.path.flat")},
+									}, wb.ExtractPathMode, nil)
+								})
+
+								ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(8, 10), s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+									renderSquareSwitch(wb.ExtractSmartRoot, wb.tPeek("extract.smart_root"), nil)
+									renderSquareSwitch(wb.ExtractKeepBroken, wb.tPeek("extract.keep_broken"), nil)
+									renderSquareSwitch(wb.ExtractDeleteSource, wb.tPeek("extract.delete_source"), nil)
+								})
+							})
+
+							ui.Row().Style(
+								s.Width(s.Fill), s.Padding(10, 16), s.Gap(8), s.Justify(s.End),
+								s.Background(s.Palette.Background), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border),
+							).Children(func() {
+								renderSquareToolbarButton(wb.tPeek("pack.cancel"), wb.tPeek("search.close"), nil, false, func() {
+									wb.ExtractModal.Set(false)
+								})
+								renderSquareToolbarButton(wb.tPeek("extract.start_btn"), wb.tPeek("extract.start_btn"), icons.Download, true, func() {
+									wb.ExecuteExtractOptionsModal()
+								})
+							})
+						})
+					})
+			})
+	})
+}
+
+func (wb *Workbench) renderConflictPromptModal() {
+	ui.Show(wb.ConflictModal.Get, func() {
+		ui.Box().
+			OnClick(func() { wb.ResolveConflictPrompt(security.ConflictSkip) }).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(s.RGBA(0, 0, 0, 0.62)),
+			).
+			Children(func() {
+				ui.Column().
+					OnClick(func() {}).
+					Style(
+						s.Width(480),
+						s.MaxWidth(s.Percent(92)),
+						s.Radius(0),
+						s.Background(s.Palette.Surface),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.BorderStrong),
+						s.Shadow(s.BoxShadow{Y: 12, Blur: 32, Color: s.RGBA(0, 0, 0, 0.55)}),
+					).
+					Children(func() {
+						ui.Dynamic(func() {
+							_ = wb.Language.Get()
+							ui.Row().Style(
+								s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Align(s.Center),
+								s.Background(s.Palette.Background), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+							).Children(func() {
+								ui.Icon(icons.Warning).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Warning))
+								ui.Text(wb.tPeek("conflict.title")).
+									Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.Grow(1))
+							})
+							ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(10)).Children(func() {
+								ui.Text(func() string { return wb.ConflictPromptPath.Get() }).
+									Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
+								renderSquareSwitch(wb.ConflictApplyAll, wb.tPeek("conflict.apply_all"), nil)
+							})
+							ui.Row().Style(
+								s.Width(s.Fill), s.Padding(10, 14), s.Gap(6), s.Justify(s.End), s.Wrap(true),
+								s.Background(s.Palette.Background), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border),
+							).Children(func() {
+								renderSquareToolbarButton(wb.tPeek("conflict.btn.abort"), wb.tPeek("conflict.btn.abort"), nil, false, func() {
+									wb.ResolveConflictPrompt(security.ConflictAbort)
+								})
+								renderSquareToolbarButton(wb.tPeek("conflict.btn.skip"), wb.tPeek("conflict.btn.skip"), nil, false, func() {
+									wb.ResolveConflictPrompt(security.ConflictSkip)
+								})
+								renderSquareToolbarButton(wb.tPeek("conflict.btn.rename"), wb.tPeek("conflict.btn.rename"), nil, false, func() {
+									wb.ResolveConflictPrompt(security.ConflictAutoRename)
+								})
+								renderSquareToolbarButton(wb.tPeek("conflict.btn.overwrite"), wb.tPeek("conflict.btn.overwrite"), icons.Check, true, func() {
+									wb.ResolveConflictPrompt(security.ConflictOverwrite)
+								})
+							})
+						})
+					})
+			})
+	})
+}
+
 func (wb *Workbench) triggerSaveAndExecutePack() {
 	sources := slices.Clone(wb.PackSources.Peek())
 	if len(sources) == 0 {
@@ -868,9 +1160,15 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 	preset := wb.PackPreset.Peek()
 	encryptAES := strings.HasPrefix(preset, "zip") && wb.PackEncryptAES.Peek()
 	pwd := wb.PackPassword.Peek()
-	if encryptAES && len(pwd) < 4 {
-		wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("toast.pwd_short.msg"), feedback.ToneWarning)
-		return
+	if encryptAES {
+		if len(pwd) < 4 {
+			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("toast.pwd_short.msg"), feedback.ToneWarning)
+			return
+		}
+		if pwd != wb.PackPasswordConfirm.Peek() {
+			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), "Passwords do not match.", feedback.ToneWarning)
+			return
+		}
 	}
 
 	ext := "." + preset
@@ -886,15 +1184,13 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 	}
 	defaultOut := filepath.Join(filepath.Dir(sources[0].Path), baseStem+ext)
 
-	var lvl int
-	switch wb.PackSpeed.Peek() {
-	case "fast":
-		lvl = 2
-	case "ultra":
-		lvl = 9
-	default:
-		lvl = 5
+	lvl := speedPresetToLevel(wb.PackSpeed.Peek())
+	workers, _ := strconv.Atoi(wb.SettingWorkerThreads.Peek())
+	comment := ""
+	if strings.HasPrefix(preset, "zip") {
+		comment = wb.PackComment.Peek()
 	}
+	createRecovery := wb.PackCreateRecovery.Peek()
 
 	var formatID, codecID string
 	switch preset {
@@ -924,11 +1220,14 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 		if err != nil || strings.TrimSpace(outPath) == "" {
 			return
 		}
-		wb.LastDir = filepath.Dir(outPath)
+		wb.setLastDir(filepath.Dir(outPath))
 
 		var jobID string
 		wb.postUI(func() {
 			wb.PackPassword.Set("")
+			wb.PackPasswordConfirm.Set("")
+			wb.PackComment.Set("")
+			wb.PackCreateRecovery.Set(false)
 			wb.PackModal.Set(false)
 			jobID = wb.XferQueue.Enqueue(transfer.Job{
 				Title:     "Pack " + filepath.Base(outPath),
@@ -951,7 +1250,7 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			totalSrcBytes += max(src.Bytes, 0)
 		}
 
-		splitBytes := parseSplitVolumeBytes(wb.SettingDefaultSplit.Peek())
+		splitBytes := parseSplitVolumeBytes(wb.PackSplitSize.Peek())
 		packCtx, xferSeq := wb.BeginTransfer(
 			"pack",
 			filepath.Base(outPath),
@@ -981,16 +1280,21 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			OutputPath: outPath,
 			FormatID:   formatID,
 			Inputs:     inputs,
+			Comment:    comment,
 			WriteOpts: vfs.WriteOptions{
-				CodecID:    codecID,
-				Level:      lvl,
-				Encryption: encMode,
-				Password:   pwdBytes,
-				SplitBytes: splitBytes,
+				CodecID:     codecID,
+				Level:       lvl,
+				Concurrency: max(workers, 0),
+				Encryption:  encMode,
+				Password:    pwdBytes,
+				SplitBytes:  splitBytes,
 			},
 			Telemetry: wb.Session.Telemetry(),
 		})
 		close(stopTicker)
+		if pErr == nil && createRecovery && splitBytes <= 0 {
+			_ = wb.createSidecarRecoveryForFile(outPath, 10)
+		}
 		wb.FinishTransfer(xferSeq)
 
 		wb.postUI(func() {
@@ -1028,6 +1332,7 @@ const (
 type HUDCapsuleState struct {
 	ThemeMgr     *theme.Manager
 	ZoomCtrl     *zoom.Controller
+	Language     string
 	ArchivePath  string
 	ArchiveTitle string
 	DestDir      string
@@ -1042,15 +1347,25 @@ type HUDCapsuleState struct {
 	OnCancel     func()
 }
 
+func (h *HUDCapsuleState) lang() string {
+	if h == nil || h.Language == "" {
+		return i18n.LangAuto
+	}
+	return i18n.Normalize(h.Language)
+}
+
 // NewHUDCapsuleState initializes state for a Quick-Extract HUD capsule.
 func NewHUDCapsuleState(archivePath, destDir string) *HUDCapsuleState {
 	base := filepath.Base(archivePath)
 	if base == "" || base == "." {
 		base = "packvector-release-bundle.zip"
 	}
+	mgr := nothing.NewThemeManager("Catppuccin Mocha")
+	mgr.SetRadius(theme.RadiusSharp)
 	return &HUDCapsuleState{
-		ThemeMgr:     nothing.NewThemeManager("Catppuccin Mocha"),
+		ThemeMgr:     mgr,
 		ZoomCtrl:     nothing.NewZoomController(100),
+		Language:     i18n.LangAuto,
 		ArchivePath:  archivePath,
 		ArchiveTitle: base,
 		DestDir:      destDir,
@@ -1070,6 +1385,7 @@ func (h *HUDCapsuleState) RenderView() {
 		c.SetMenuPresentation(ui.PopoverMenus)
 	}
 	nothing.BindThemeAndZoom(h.ThemeMgr, h.ZoomCtrl)
+	loc := h.lang()
 
 	ui.Column().
 		DragWindow().
@@ -1093,7 +1409,7 @@ func (h *HUDCapsuleState) RenderView() {
 					ui.Dynamic(func() {
 						badge.Pill(h.TargetBadge.Get(), badge.ToneAccent)
 					})
-					renderSquareHeaderBtn("", icons.Close, i18n.T(i18n.LangAuto, "hud.cancel.tip"), func() {
+					renderSquareHeaderBtn("", icons.Close, i18n.T(loc, "hud.cancel.tip"), func() {
 						if h.OnCancel != nil {
 							h.OnCancel()
 						}
@@ -1105,13 +1421,13 @@ func (h *HUDCapsuleState) RenderView() {
 				pct := h.Percent.Get()
 				ph := h.Phase.Get()
 				tone := feedback.ToneAccent
-				label := i18n.T(i18n.LangAuto, "hud.extracting")
+				label := i18n.T(loc, "hud.extracting")
 				if ph == HUDDone {
 					tone = feedback.ToneSuccess
-					label = i18n.T(i18n.LangAuto, "hud.done")
+					label = i18n.T(loc, "hud.done")
 				} else if ph == HUDError {
 					tone = feedback.ToneDanger
-					label = i18n.T(i18n.LangAuto, "hud.blocked")
+					label = i18n.T(loc, "hud.blocked")
 				}
 				feedback.Progress(pct, tone, label)
 			})
@@ -1136,7 +1452,7 @@ func (h *HUDCapsuleState) RenderView() {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 						ui.Box().Style(s.Grow(1)).Children(func() {
 							input.Password(h.PasswordBuf, input.PasswordOptions{
-								Placeholder: i18n.T(i18n.LangAuto, "hud.pwd_placeholder"),
+								Placeholder: i18n.T(loc, "hud.pwd_placeholder"),
 								AutoFocus:   true,
 								OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 								OnSubmit: func() {
@@ -1146,7 +1462,7 @@ func (h *HUDCapsuleState) RenderView() {
 								},
 							})
 						})
-						renderSquareToolbarButton(i18n.T(i18n.LangAuto, "pwd.unlock"), i18n.T(i18n.LangAuto, "pwd.unlock.tip"), nil, true, func() {
+						renderSquareToolbarButton(i18n.T(loc, "pwd.unlock"), i18n.T(loc, "pwd.unlock.tip"), nil, true, func() {
 							if h.OnSubmitPwd != nil {
 								h.OnSubmitPwd(h.PasswordBuf.Peek())
 							}

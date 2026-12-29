@@ -713,7 +713,55 @@ func parseDecimalIdentifier(s string) (uint64, error) {
 	return strconv.ParseUint(s, 10, 64)
 }
 
-// SelectBestAssetForPlatform picks the best matching PackVector release asset for goos/goarch.
+func isExcludedReleaseAsset(lowerName string) bool {
+	if lowerName == "" || lowerName == "pkgbuild" || strings.Contains(lowerName, "pkgbuild") {
+		return true
+	}
+	if strings.Contains(lowerName, "sha256") || strings.Contains(lowerName, "sha512") || strings.Contains(lowerName, "checksum") {
+		return true
+	}
+	excludedSuffixes := []string{
+		".deb", ".rpm", ".dmg", ".msi", ".pkg", ".appimage", ".apk", ".ebuild",
+		".sig", ".asc", ".pem", ".sbom", ".spdx", ".txt", ".json", ".pvrec", ".pvrev",
+	}
+	for _, suf := range excludedSuffixes {
+		if strings.HasSuffix(lowerName, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func portableArchiveFormatBonus(lowerName, goos string) (int, bool) {
+	isTarZst := strings.HasSuffix(lowerName, ".tar.zst") || strings.HasSuffix(lowerName, ".tzst")
+	isTarGz := strings.HasSuffix(lowerName, ".tar.gz") || strings.HasSuffix(lowerName, ".tgz")
+	isZip := strings.HasSuffix(lowerName, ".zip")
+
+	if !isTarZst && !isTarGz && !isZip {
+		return 0, false
+	}
+	if goos == "windows" {
+		switch {
+		case isZip:
+			return 25, true
+		case isTarZst:
+			return 20, true
+		default:
+			return 15, true
+		}
+	}
+	switch {
+	case isTarZst:
+		return 25, true
+	case isTarGz:
+		return 20, true
+	default:
+		return 15, true
+	}
+}
+
+// SelectBestAssetForPlatform picks the best matching portable PackVector release archive
+// (.tar.zst, .tzst, .tar.gz, .tgz, .zip) for goos/goarch while excluding OS installer packages.
 func SelectBestAssetForPlatform(assets []ReleaseAsset, goos, goarch string) *ReleaseAsset {
 	if len(assets) == 0 {
 		return nil
@@ -726,37 +774,33 @@ func SelectBestAssetForPlatform(assets []ReleaseAsset, goos, goarch string) *Rel
 
 	for i := range assets {
 		name := strings.ToLower(strings.TrimSpace(assets[i].Name))
-		if name == "" || strings.Contains(name, "sha256") || strings.HasSuffix(name, ".sig") || strings.HasSuffix(name, ".asc") {
+		if isExcludedReleaseAsset(name) {
 			continue
 		}
-		score := 0
+		fmtBonus, ok := portableArchiveFormatBonus(name, goos)
+		if !ok {
+			continue
+		}
+
+		score := fmtBonus
 		switch goos {
 		case "windows":
-			if strings.Contains(name, "windows") || strings.HasSuffix(name, ".zip") && strings.Contains(name, "win") {
+			if strings.Contains(name, "windows") || strings.Contains(name, "win64") || strings.Contains(name, "win32") || strings.Contains(name, "win") {
 				score += 50
 			} else {
 				continue
-			}
-			if strings.HasSuffix(name, ".zip") {
-				score += 15
 			}
 		case "darwin":
-			if strings.Contains(name, "darwin") || strings.Contains(name, "macos") {
+			if strings.Contains(name, "darwin") || strings.Contains(name, "macos") || strings.Contains(name, "osx") {
 				score += 50
 			} else {
 				continue
-			}
-			if strings.HasSuffix(name, ".tar.gz") {
-				score += 15
 			}
 		case "linux":
 			if strings.Contains(name, "linux") {
 				score += 50
 			} else {
 				continue
-			}
-			if strings.HasSuffix(name, ".tar.gz") {
-				score += 15
 			}
 		default:
 			if strings.Contains(name, goos) {
@@ -779,14 +823,14 @@ func SelectBestAssetForPlatform(assets []ReleaseAsset, goos, goarch string) *Rel
 				archMatched = true
 			}
 		default:
-			if strings.Contains(name, goarch) {
+			if goarch != "" && strings.Contains(name, goarch) {
 				score += 35
 				archMatched = true
 			}
 		}
 		if !archMatched {
 			if strings.Contains(name, "arm64") || strings.Contains(name, "aarch64") ||
-				strings.Contains(name, "amd64") || strings.Contains(name, "x86_64") {
+				strings.Contains(name, "amd64") || strings.Contains(name, "x86_64") || strings.Contains(name, "x64") {
 				continue
 			}
 		}

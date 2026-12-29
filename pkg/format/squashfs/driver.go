@@ -8,6 +8,7 @@ package squashfs
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"github.com/pierrec/lz4/v4"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 	uxz "github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 const (
@@ -205,6 +207,15 @@ type fileLoc struct {
 	blockSizes  []uint32
 }
 
+const sqfsFragCacheSlots = 8
+
+type fragCacheSlot struct {
+	fragIdx uint32
+	valid   bool
+	data    []byte
+	stamp   uint64
+}
+
 type sqfsReader struct {
 	r       io.ReaderAt
 	size    int64
@@ -215,6 +226,10 @@ type sqfsReader struct {
 
 	metaMu    sync.Mutex
 	metaCache map[uint64]metaBlock
+
+	fragMu    sync.Mutex
+	fragClock uint64
+	fragCache [sqfsFragCacheSlots]fragCacheSlot
 }
 
 type metaBlock struct {
@@ -301,21 +316,47 @@ func (sr *sqfsReader) compName() string {
 	}
 }
 
+var (
+	sqfsZstdOnce sync.Once
+	sqfsZstdDec  *zstd.Decoder
+	sqfsZstdErr  error
+)
+
+func getSqfsZstdDecoder() (*zstd.Decoder, error) {
+	sqfsZstdOnce.Do(func() {
+		sqfsZstdDec, sqfsZstdErr = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	})
+	return sqfsZstdDec, sqfsZstdErr
+}
+
 func (sr *sqfsReader) decompressBlock(raw []byte, maxOut int) ([]byte, error) {
 	switch sr.sb.compressionID {
 	case compGzip:
-		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+			gr, err := gzip.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				return nil, err
+			}
+			defer gr.Close()
+			return io.ReadAll(io.LimitReader(gr, int64(maxOut)+1))
+		}
+		zr, err := zlib.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
-		defer gr.Close()
-		return io.ReadAll(io.LimitReader(gr, int64(maxOut)+1))
+		defer zr.Close()
+		return io.ReadAll(io.LimitReader(zr, int64(maxOut)+1))
+	case compLZMA:
+		lr, err := lzma.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		return io.ReadAll(io.LimitReader(lr, int64(maxOut)+1))
 	case compZstd:
-		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		dec, err := getSqfsZstdDecoder()
 		if err != nil {
 			return nil, err
 		}
-		defer dec.Close()
 		return dec.DecodeAll(raw, nil)
 	case compXZ:
 		xr, err := uxz.NewReader(bytes.NewReader(raw))
@@ -590,12 +631,23 @@ func (sr *sqfsReader) walkInode(
 		}
 
 		blkSize := uint64(sr.sb.blockSize)
-		var numBlocks int
+		var numBlocksU uint64
 		if loc.fragIdx == invalidFrag {
-			numBlocks = int((loc.fileSize + blkSize - 1) / blkSize)
+			if loc.fileSize > ^uint64(0)-blkSize {
+				return vfs.ErrCorruptArchive
+			}
+			numBlocksU = (loc.fileSize + blkSize - 1) / blkSize
 		} else {
-			numBlocks = int(loc.fileSize / blkSize)
+			numBlocksU = loc.fileSize / blkSize
 		}
+		maxBlocks := max(uint64(sr.size)/4, 1024)
+		if maxBlocks > 4_000_000 {
+			maxBlocks = 4_000_000
+		}
+		if numBlocksU > maxBlocks {
+			return vfs.ErrCorruptArchive
+		}
+		numBlocks := int(numBlocksU)
 		if numBlocks > 0 {
 			bsRaw, err := cur.read(numBlocks * 4)
 			if err != nil {
@@ -762,25 +814,9 @@ func (f *sqfsFileStream) loadNextChunk() error {
 
 	if !f.fragDone && f.loc.fragIdx != invalidFrag {
 		f.fragDone = true
-		if int(f.loc.fragIdx) >= len(f.sr.frags) {
-			return vfs.ErrCorruptArchive
-		}
-		fe := f.sr.frags[f.loc.fragIdx]
-		rawLen := int(fe.size & 0x00ffffff)
-		uncomp := (fe.size & 0x01000000) != 0
-		raw := make([]byte, rawLen)
-		if _, err := f.sr.r.ReadAt(raw, int64(fe.start)); err != nil {
+		fragData, err := f.sr.readFragment(f.loc.fragIdx)
+		if err != nil {
 			return err
-		}
-		var fragData []byte
-		if uncomp {
-			fragData = raw
-		} else {
-			var err error
-			fragData, err = f.sr.decompressBlock(raw, blkSize)
-			if err != nil {
-				return err
-			}
 		}
 		start := int(f.loc.fragOff)
 		if start > len(fragData) {
@@ -792,6 +828,72 @@ func (f *sqfsFileStream) loadNextChunk() error {
 		return nil
 	}
 	return errors.New("squashfs: unexpected EOF in file block stream")
+}
+
+func (sr *sqfsReader) readFragment(fragIdx uint32) ([]byte, error) {
+	if int(fragIdx) >= len(sr.frags) {
+		return nil, vfs.ErrCorruptArchive
+	}
+	sr.fragMu.Lock()
+	for i := range sr.fragCache {
+		if sr.fragCache[i].valid && sr.fragCache[i].fragIdx == fragIdx {
+			sr.fragClock++
+			sr.fragCache[i].stamp = sr.fragClock
+			data := sr.fragCache[i].data
+			sr.fragMu.Unlock()
+			return data, nil
+		}
+	}
+	sr.fragMu.Unlock()
+
+	fe := sr.frags[fragIdx]
+	rawLen := int(fe.size & 0x00ffffff)
+	uncomp := (fe.size & 0x01000000) != 0
+	if rawLen <= 0 || int64(fe.start) < 0 || int64(fe.start) >= sr.size || int64(rawLen) > sr.size-int64(fe.start) {
+		return nil, vfs.ErrCorruptArchive
+	}
+	raw := make([]byte, rawLen)
+	if _, err := sr.r.ReadAt(raw, int64(fe.start)); err != nil {
+		return nil, err
+	}
+	var fragData []byte
+	if uncomp {
+		fragData = raw
+	} else {
+		var err error
+		fragData, err = sr.decompressBlock(raw, int(sr.sb.blockSize))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sr.fragMu.Lock()
+	defer sr.fragMu.Unlock()
+	for i := range sr.fragCache {
+		if sr.fragCache[i].valid && sr.fragCache[i].fragIdx == fragIdx {
+			sr.fragClock++
+			sr.fragCache[i].stamp = sr.fragClock
+			return sr.fragCache[i].data, nil
+		}
+	}
+	victim := 0
+	for i := range sr.fragCache {
+		if !sr.fragCache[i].valid {
+			victim = i
+			break
+		}
+		if sr.fragCache[i].stamp < sr.fragCache[victim].stamp {
+			victim = i
+		}
+	}
+	sr.fragClock++
+	sr.fragCache[victim] = fragCacheSlot{
+		fragIdx: fragIdx,
+		valid:   true,
+		data:    fragData,
+		stamp:   sr.fragClock,
+	}
+	return fragData, nil
 }
 
 func (f *sqfsFileStream) Close() error { return nil }

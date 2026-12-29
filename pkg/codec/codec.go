@@ -38,6 +38,7 @@ type RandomAccessStreamCodec interface {
 type Registry struct {
 	mu     sync.RWMutex
 	codecs map[string]StreamCodec
+	sorted []StreamCodec
 }
 
 // NewRegistry allocates an empty StreamCodec registry.
@@ -53,6 +54,14 @@ func (reg *Registry) Register(c StreamCodec) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	reg.codecs[c.ID()] = c
+	sorted := make([]StreamCodec, 0, len(reg.codecs))
+	for _, sc := range reg.codecs {
+		sorted = append(sorted, sc)
+	}
+	slices.SortFunc(sorted, func(a, b StreamCodec) int {
+		return cmp.Compare(a.ID(), b.ID())
+	})
+	reg.sorted = sorted
 }
 
 // Register adds a StreamCodec to DefaultRegistry.
@@ -73,23 +82,20 @@ func Get(id string) (StreamCodec, bool) {
 	return DefaultRegistry.Get(id)
 }
 
-// All returns all registered codecs sorted deterministically by ID.
-func (reg *Registry) All() []StreamCodec {
+func (reg *Registry) allCached() []StreamCodec {
 	reg.mu.RLock()
 	defer reg.mu.RUnlock()
-	out := make([]StreamCodec, 0, len(reg.codecs))
-	for _, c := range reg.codecs {
-		out = append(out, c)
-	}
-	slices.SortFunc(out, func(a, b StreamCodec) int {
-		return cmp.Compare(a.ID(), b.ID())
-	})
-	return out
+	return reg.sorted
+}
+
+// All returns all registered codecs sorted deterministically by ID.
+func (reg *Registry) All() []StreamCodec {
+	return slices.Clone(reg.allCached())
 }
 
 // Detect identifies a StreamCodec first by magic bytes, then by file suffix when allowExt is true.
 func (reg *Registry) Detect(header []byte, filename string, allowExt bool) (StreamCodec, bool) {
-	all := reg.All()
+	all := reg.allCached()
 	for _, c := range all {
 		if len(header) > 0 && c.MatchMagic(header) {
 			return c, true

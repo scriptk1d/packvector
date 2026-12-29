@@ -81,6 +81,20 @@ func (m *MultiVolumeReaderAt) TotalSize() int64 { return m.total }
 // VolumeCount returns the number of concatenated volume parts.
 func (m *MultiVolumeReaderAt) VolumeCount() int { return len(m.parts) }
 
+// PartOffsets returns a copy of the cumulative starting global byte offsets of each volume part.
+func (m *MultiVolumeReaderAt) PartOffsets() []int64 {
+	return append([]int64(nil), m.offsets...)
+}
+
+// PartSizes returns the byte lengths of each volume part in order.
+func (m *MultiVolumeReaderAt) PartSizes() []int64 {
+	out := make([]int64, len(m.parts))
+	for i, p := range m.parts {
+		out[i] = p.Size
+	}
+	return out
+}
+
 // ReadAt reads across volume boundaries transparently.
 func (m *MultiVolumeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
@@ -255,9 +269,15 @@ func OpenLocalArchiveSource(filePath string) (*LocalArchiveSource, error) {
 		return openNumericSplitVolumes(dir, stem, len(digits))
 	}
 
-	// 2. Detect WinZip split suffix (.z01, .z02, ...) or .zip with sibling .z01.
-	if stem, ok := splitWinZipSuffix(baseName); ok {
+	// 2. Detect WinZip split suffix (.z01, .z02, ...) or .zip with sibling .z01 (case-insensitive).
+	if stem, _, ok := parseWinZipPartName(baseName); ok {
 		return openWinZipSplitVolumes(dir, stem, baseName)
+	}
+	if len(baseName) > 4 && strings.EqualFold(baseName[len(baseName)-4:], ".zip") {
+		stem := baseName[:len(baseName)-4]
+		if hasWinZipSplitSibling(dir, stem) {
+			return openWinZipSplitVolumes(dir, stem, baseName)
+		}
 	}
 
 	// 3. Standard single-file archive.
@@ -391,29 +411,82 @@ func openNumericSplitVolumes(dir, stem string, width int) (*LocalArchiveSource, 
 	}, nil
 }
 
-func splitWinZipSuffix(name string) (stem string, ok bool) {
-	lower := strings.ToLower(name)
-	dot := strings.LastIndexByte(lower, '.')
-	if dot <= 0 || dot >= len(lower)-2 {
-		return "", false
+func parseWinZipPartName(name string) (stem string, seq int, ok bool) {
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 || dot >= len(name)-3 {
+		return "", 0, false
 	}
-	ext := lower[dot+1:]
-	if len(ext) < 3 || ext[0] != 'z' {
-		return "", false
+	ext := name[dot+1:]
+	if len(ext) < 3 || len(ext) > 6 || (ext[0] != 'z' && ext[0] != 'Z') {
+		return "", 0, false
 	}
 	for i := 1; i < len(ext); i++ {
 		if ext[i] < '0' || ext[i] > '9' {
-			return "", false
+			return "", 0, false
 		}
 	}
-	seq, err := strconv.Atoi(ext[1:])
-	if err != nil || seq <= 0 {
-		return "", false
+	n, err := strconv.Atoi(ext[1:])
+	if err != nil || n <= 0 {
+		return "", 0, false
 	}
-	return name[:dot], true
+	return name[:dot], n, true
+}
+
+func hasWinZipSplitSibling(dir, stem string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		_, statErr := os.Stat(filepath.Join(dir, stem+".z01"))
+		return statErr == nil
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		if pStem, _, ok := parseWinZipPartName(de.Name()); ok && strings.EqualFold(pStem, stem) {
+			return true
+		}
+	}
+	return false
 }
 
 func openWinZipSplitVolumes(dir, stem, origName string) (*LocalArchiveSource, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	partBySeq := make(map[int]string)
+	highestSeq := 0
+	var zipName string
+	wantZip := stem + ".zip"
+
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		en := de.Name()
+		if strings.EqualFold(en, wantZip) {
+			if zipName == "" || en == origName || en == wantZip {
+				zipName = en
+			}
+			continue
+		}
+		pStem, seq, ok := parseWinZipPartName(en)
+		if !ok || !strings.EqualFold(pStem, stem) {
+			continue
+		}
+		if prev, exists := partBySeq[seq]; !exists || strings.HasPrefix(en, stem+".") || prev == "" {
+			partBySeq[seq] = en
+		}
+		if seq > highestSeq {
+			highestSeq = seq
+		}
+	}
+
+	if highestSeq == 0 || partBySeq[1] == "" {
+		return nil, fmt.Errorf("%w: missing first split volume %s.z01", ErrMissingVolume, stem)
+	}
+
 	var (
 		parts     []VolumePart
 		paths     []string
@@ -425,15 +498,17 @@ func openWinZipSplitVolumes(dir, stem, origName string) (*LocalArchiveSource, er
 		}
 	}
 
-	for seq := 1; seq < 1000; seq++ {
-		partName := fmt.Sprintf("%s.z%02d", stem, seq)
+	for seq := 1; seq <= highestSeq; seq++ {
+		partName, exists := partBySeq[seq]
+		if !exists {
+			closeOpened()
+			return nil, fmt.Errorf("%w: missing split volume %s.z%02d", ErrMissingVolume, stem, seq)
+		}
 		partPath := filepath.Join(dir, partName)
 		f, err := os.Open(partPath)
 		if err != nil {
-			if seq == 1 {
-				return nil, fmt.Errorf("%w: missing first split volume %s", ErrMissingVolume, partName)
-			}
-			break
+			closeOpened()
+			return nil, fmt.Errorf("%w: missing split volume %s", ErrMissingVolume, partName)
 		}
 		st, err := f.Stat()
 		if err != nil {
@@ -451,8 +526,10 @@ func openWinZipSplitVolumes(dir, stem, origName string) (*LocalArchiveSource, er
 		})
 	}
 
-	// Append terminating .zip central-directory volume if present.
-	zipName := stem + ".zip"
+	if zipName == "" {
+		closeOpened()
+		return nil, fmt.Errorf("%w: missing final volume %s.zip", ErrMissingVolume, stem)
+	}
 	zipPath := filepath.Join(dir, zipName)
 	zf, err := os.Open(zipPath)
 	if err != nil {
@@ -547,24 +624,44 @@ func FindSignatureInPrefix(r io.ReaderAt, size int64, sig []byte, maxScan int64)
 	return -1
 }
 
-// FindSignatureInSuffix scans up to maxScan trailing bytes of r for the last occurrence of sig.
-// Returns the exact byte offset or -1 if not found.
+// DefaultSuffixScanLimit caps trailing signature scans when maxScan <= 0 (64 MiB).
+const DefaultSuffixScanLimit int64 = 64 << 20
+
+// FindSignatureInSuffix scans up to maxScan trailing bytes of r for the last occurrence of sig
+// in bounded memory chunks. Returns the exact byte offset or -1 if not found.
 func FindSignatureInSuffix(r io.ReaderAt, size int64, sig []byte, maxScan int64) int64 {
 	if r == nil || len(sig) == 0 || size < int64(len(sig)) {
 		return -1
 	}
+	scanLimit := maxScan
+	if scanLimit <= 0 {
+		scanLimit = max(DefaultSuffixScanLimit, int64(len(sig)))
+	}
 	start := int64(0)
-	if maxScan > 0 && size > maxScan {
-		start = size - maxScan
+	if size > scanLimit {
+		start = size - scanLimit
 	}
-	bufLen := int(size - start)
-	buf := make([]byte, bufLen)
-	n, _ := r.ReadAt(buf, start)
-	if n < len(sig) {
-		return -1
-	}
-	if idx := bytes.LastIndex(buf[:n], sig); idx >= 0 {
-		return start + int64(idx)
+	step := max(int64(64<<10), int64(len(sig)))
+	overlap := int64(len(sig) - 1)
+	buf := make([]byte, min(size-start, step+overlap))
+
+	winEnd := size
+	for winEnd-start >= int64(len(sig)) {
+		winStart := max(start, winEnd-(step+overlap))
+		toRead := int(winEnd - winStart)
+		n, err := r.ReadAt(buf[:toRead], winStart)
+		if n >= len(sig) {
+			if idx := bytes.LastIndex(buf[:n], sig); idx >= 0 {
+				return winStart + int64(idx)
+			}
+		}
+		if winStart == start || (err != nil && err != io.EOF) {
+			break
+		}
+		if n < toRead {
+			break
+		}
+		winEnd -= step
 	}
 	return -1
 }

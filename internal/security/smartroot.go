@@ -29,10 +29,13 @@ const (
 
 var windowsReservedNames = map[string]bool{
 	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"CONIN$": true, "CONOUT$": true,
 	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
 	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"COM\u00b9": true, "COM\u00b2": true, "COM\u00b3": true,
 	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
 	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+	"LPT\u00b9": true, "LPT\u00b2": true, "LPT\u00b3": true,
 }
 
 func isWindowsReservedSegment(seg string) bool {
@@ -59,16 +62,26 @@ func hasDangerousPathChars(s string) (string, bool) {
 	if allPrintable {
 		return "", false
 	}
-	for _, r := range s {
+	for idx, r := range s {
 		if r == 0 {
 			return "NUL byte", true
 		}
 		if r < 0x20 || r == 0x7f {
 			return "ASCII control character", true
 		}
-		// Reject Unicode BiDi override/isolate spoofing characters (Trojan Source / RLO filename spoofing).
-		if (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+		if r >= 0x80 && r <= 0x9f {
+			return "Unicode C1 control character", true
+		}
+		// Reject Unicode BiDi override/isolate/directional marks (Trojan Source / RLO filename spoofing).
+		if (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f || r == 0x061c {
 			return "Unicode BiDi override character", true
+		}
+		// Reject zero-width spoofing codepoints and non-initial BOM.
+		if (r >= 0x200b && r <= 0x200d) || r == 0x2060 {
+			return "Unicode zero-width character", true
+		}
+		if r == 0xfeff && idx > 0 {
+			return "Unicode non-initial BOM character", true
 		}
 	}
 	return "", false
@@ -131,6 +144,9 @@ func ValidateLinkTarget(entryRelPath, target string, isHardlink bool) (string, e
 	if target == "" {
 		return "", fmt.Errorf("%w: empty link target for %q", ErrSymlinkEscape, entryRelPath)
 	}
+	if len(target) > maxRelPathBytes {
+		return "", fmt.Errorf("%w: link target length %d exceeds limit", ErrSymlinkEscape, len(target))
+	}
 	if reason, bad := hasDangerousPathChars(target); bad {
 		return "", fmt.Errorf("%w: %s in link target", ErrSymlinkEscape, reason)
 	}
@@ -146,12 +162,23 @@ func ValidateLinkTarget(entryRelPath, target string, isHardlink bool) (string, e
 		return cleanTarget, nil
 	}
 	// Validate each segment of a relative symlink target (allowing safe internal ".." only if resolved path stays inside root).
+	depth := 0
 	for _, seg := range strings.Split(normTarget, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." {
+			continue
+		}
+		depth++
+		if depth > maxRelPathDepth {
+			return "", fmt.Errorf("%w: symlink target depth %d exceeds limit %d", ErrSymlinkEscape, depth, maxRelPathDepth)
+		}
+		if seg == ".." {
 			continue
 		}
 		if isWindowsReservedSegment(seg) {
 			return "", fmt.Errorf("%w: reserved device name in symlink %q -> %q", ErrSymlinkEscape, entryRelPath, target)
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", fmt.Errorf("%w: trailing dot or space in symlink target segment %q", ErrSymlinkEscape, seg)
 		}
 	}
 	cleanEntry, err := SanitizeRelPath(entryRelPath)
@@ -159,6 +186,9 @@ func ValidateLinkTarget(entryRelPath, target string, isHardlink bool) (string, e
 		return "", fmt.Errorf("%w: invalid link path %q", ErrSymlinkEscape, entryRelPath)
 	}
 	resolved := path.Clean(path.Join(path.Dir(cleanEntry), normTarget))
+	if len(resolved) > maxRelPathBytes {
+		return "", fmt.Errorf("%w: resolved symlink target length %d exceeds limit", ErrSymlinkEscape, len(resolved))
+	}
 	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
 		return "", fmt.Errorf("%w: relative symlink escape %q -> %q", ErrSymlinkEscape, entryRelPath, target)
 	}

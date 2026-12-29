@@ -129,3 +129,107 @@ func TestCLITestInfoConvertAndDiffWorkflow(t *testing.T) {
 		t.Fatalf("expected invalid regex search to exit 2, got %d", code)
 	}
 }
+
+func TestCLICommercialSubcommandsAndFlags(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	srcDir := filepath.Join(tmp, "bundle")
+	subDir := filepath.Join(srcDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(subDir, "alpha.txt"), []byte("Line One\nFindMeHere\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "extra.txt"), []byte("Extra Data\n"), 0o644)
+	pwdFile := filepath.Join(tmp, "pass.txt")
+	_ = os.WriteFile(pwdFile, []byte("PassWord123!\n"), 0o600)
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := cli.Run(ctx, args, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	arcPath := filepath.Join(tmp, "app.zip")
+	if code, _, errOut := run("pack", "-o", arcPath, "-prefix", "v1", "-comment", "InitNote", srcDir); code != 0 {
+		t.Fatalf("pack -prefix -comment failed (%d): %s", code, errOut)
+	}
+	// comment inspect + comment -set
+	code, out, errOut := run("comment", arcPath)
+	if code != 0 || strings.TrimSpace(out) != "InitNote" {
+		t.Fatalf("comment read failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if code, _, errOut := run("comment", "-set", "UpdatedNote", arcPath); code != 0 {
+		t.Fatalf("comment -set failed (%d): %s", code, errOut)
+	}
+	if code, out, _ := run("comment", arcPath); code != 0 || strings.TrimSpace(out) != "UpdatedNote" {
+		t.Fatalf("expected UpdatedNote, got %q", out)
+	}
+
+	// add, rn, cat, grep, rm
+	if code, _, errOut := run("add", "-prefix", "v1/added", arcPath, filepath.Join(tmp, "extra.txt")); code != 0 {
+		t.Fatalf("add failed (%d): %s", code, errOut)
+	}
+	if code, _, errOut := run("rn", arcPath, "v1/added/extra.txt", "extra2.txt"); code != 0 {
+		t.Fatalf("rn failed (%d): %s", code, errOut)
+	}
+	code, out, errOut = run("cat", arcPath, "v1/added/extra2.txt")
+	if code != 0 || out != "Extra Data\n" {
+		t.Fatalf("cat failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = run("grep", "-path", "*alpha*", "findmehere", arcPath)
+	if code != 0 || !strings.Contains(out, ":2:FindMeHere") {
+		t.Fatalf("grep failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if code, _, errOut := run("rm", arcPath, "v1/added/extra2.txt"); code != 0 {
+		t.Fatalf("rm failed (%d): %s", code, errOut)
+	}
+
+	// Encrypted pack via -p-file + flat extract 'e' + multi-archive test
+	encArc := filepath.Join(tmp, "enc.zip")
+	if code, _, errOut := run("pack", "-o", encArc, "-p-file", pwdFile, srcDir); code != 0 {
+		t.Fatalf("pack -p-file failed (%d): %s", code, errOut)
+	}
+	flatDir := filepath.Join(tmp, "flat_e")
+	if code, _, errOut := run("e", "-o", flatDir, "-p-file", pwdFile, encArc); code != 0 {
+		t.Fatalf("e flat extract failed (%d): %s", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(flatDir, "alpha.txt")); err != nil {
+		t.Fatalf("expected alpha.txt flat in %s: %v", flatDir, err)
+	}
+
+	// Verify -overwrite skip preserves existing file AND keeps source archive safe when conflicts were skipped.
+	stripDir := filepath.Join(tmp, "strip_dir")
+	_ = os.MkdirAll(stripDir, 0o755)
+	_ = os.WriteFile(filepath.Join(stripDir, "alpha.txt"), []byte("keep-old"), 0o644)
+	if code, _, errOut := run("x", "-o", stripDir, "-smart-root=false", "-overwrite", "skip", "-flat", "-delete-after", arcPath); code != 0 {
+		t.Fatalf("extract skip failed (%d): %s", code, errOut)
+	}
+	gotKeep, _ := os.ReadFile(filepath.Join(stripDir, "alpha.txt"))
+	if string(gotKeep) != "keep-old" {
+		t.Fatalf("expected -overwrite skip to preserve existing file, got %q", gotKeep)
+	}
+	if _, statErr := os.Stat(arcPath); statErr != nil {
+		t.Fatalf("expected source kept when conflict skip occurred: %v", statErr)
+	}
+
+	// Clean extract with -strip and -delete-after removes source archive cleanly.
+	stripCleanDir := filepath.Join(tmp, "strip_clean_dir")
+	if code, _, errOut := run("x", "-o", stripCleanDir, "-smart-root=false", "-strip", "1", "-delete-after", arcPath); code != 0 {
+		t.Fatalf("extract strip/delete-after failed (%d): %s", code, errOut)
+	}
+	if _, statErr := os.Stat(filepath.Join(stripCleanDir, "bundle", "sub", "alpha.txt")); statErr != nil {
+		t.Fatalf("expected stripped alpha.txt in %s: %v", stripCleanDir, statErr)
+	}
+	if _, statErr := os.Stat(arcPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected -delete-after to remove %s cleanly", arcPath)
+	}
+
+	// Multi-archive test/info + version flag
+	if code, out, errOut := run("test", "-p-file", pwdFile, encArc, encArc); code != 0 || strings.Count(out, "==>") != 2 {
+		t.Fatalf("multi-archive test failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if code, out, _ := run("-v"); code != 0 || !strings.Contains(out, "PackVector") {
+		t.Fatalf("-v flag failed: code=%d out=%q", code, out)
+	}
+}

@@ -55,7 +55,7 @@ const (
 
 	maxTextPreviewRenderBytes = 64 << 10
 	maxEditableEntryBytes     = 4 << 20
-	maxImagePreviewBytes      = 8 << 20
+	maxImagePreviewBytes      = 32 << 20
 	ParentNavRowKey           = "nav:parent"
 )
 
@@ -326,12 +326,16 @@ type Workbench struct {
 	DedupReport   *ui.Signal[engine.DedupReport]
 
 	// Zero-path-input Pack workflow signals
-	PackModal      *ui.Signal[bool]
-	PackSources    *ui.Signal[[]PackSourceItem]
-	PackPreset     *ui.Signal[string]
-	PackSpeed      *ui.Signal[string]
-	PackEncryptAES *ui.Signal[bool]
-	PackPassword   *ui.Signal[string]
+	PackModal           *ui.Signal[bool]
+	PackSources         *ui.Signal[[]PackSourceItem]
+	PackPreset          *ui.Signal[string]
+	PackSpeed           *ui.Signal[string]
+	PackEncryptAES      *ui.Signal[bool]
+	PackPassword        *ui.Signal[string]
+	PackPasswordConfirm *ui.Signal[string]
+	PackSplitSize       *ui.Signal[string]
+	PackComment         *ui.Signal[string]
+	PackCreateRecovery  *ui.Signal[bool]
 
 	// SmartRoot preference & on-demand delayed Password Unlock signals
 	ExtractSmartRoot *ui.Signal[bool]
@@ -361,21 +365,61 @@ type Workbench struct {
 	SettingUpdateChannel    *ui.Signal[string]
 	SettingAutoCheckUpdates *ui.Signal[bool]
 
+	// Commercial parity modals, password book, recent history, extraction & content search
+	BatchModal             *ui.Signal[bool]
+	BatchArchivePaths      *ui.Signal[[]string]
+	EntryPropModal         *ui.Signal[bool]
+	EntryPropData          *ui.Signal[EntryPropertiesData]
+	entryPropMu            sync.Mutex
+	entryPropCancel        context.CancelFunc
+	entryPropSeq           uint64
+	PwdBookModal           *ui.Signal[bool]
+	PasswordBook           *ui.Signal[[]PasswordBookEntry]
+	PasswordBookPath       string
+	PwdBookLabelInput      *ui.Signal[string]
+	PwdBookPwdInput        *ui.Signal[string]
+	PwdBookAutoTryInput    *ui.Signal[bool]
+	RecentArchives         *ui.Signal[[]RecentArchiveItem]
+	CustomRulesPath        string
+	ExtractModal           *ui.Signal[bool]
+	ExtractDestDir         *ui.Signal[string]
+	ExtractPolicy          *ui.Signal[string]
+	ExtractPathMode        *ui.Signal[string]
+	ExtractStripText       *ui.Signal[string]
+	ExtractKeepBroken      *ui.Signal[bool]
+	ExtractDeleteSource    *ui.Signal[bool]
+	extractExplicitKeys    []string
+	ConflictModal          *ui.Signal[bool]
+	ConflictPromptPath     *ui.Signal[string]
+	ConflictApplyAll       *ui.Signal[bool]
+	conflictMu             sync.Mutex
+	conflictRespCh         chan conflictPromptReply
+	SearchContentMode      *ui.Signal[bool]
+	SearchContentCase      *ui.Signal[bool]
+	SearchContentRegex     *ui.Signal[bool]
+	SearchContentResults   *ui.Signal[engine.SearchContentResult]
+	EncryptPasswordConfirm *ui.Signal[string]
+	PreviewImageActual     *ui.Signal[bool]
+	recoveryMu             sync.Mutex
+	recoveryCancel         context.CancelFunc
+
 	// Status bar & telemetry signals
 	DrawerOpen   *ui.Signal[bool]
 	StatusText   *ui.Signal[string]
 	ThroughputMB *ui.Signal[float64]
 	RateHistory  *ui.Signal[[]float64]
+	lastDirMu    sync.Mutex
 	LastDir      string
 
 	// Pluggable native OS dialog hooks (default to mygo.Dialog; overridable in headless tests)
-	PickOpenArchive  func() (string, error)
-	PickExtractDir   func(defaultDir string) (string, error)
-	PickPackFiles    func() ([]string, error)
-	PickPackFolder   func() (string, error)
-	PickSaveArchive  func(defaultPath string) (string, error)
-	PickYAMLFile     func() (string, error)
-	PickSaveYAMLFile func(defaultPath string) (string, error)
+	PickOpenArchive      func() (string, error)
+	PickExtractDir       func(defaultDir string) (string, error)
+	PickPackFiles        func() ([]string, error)
+	PickPackFolder       func() (string, error)
+	PickSaveArchive      func(defaultPath string) (string, error)
+	PickYAMLFile         func() (string, error)
+	PickSaveYAMLFile     func(defaultPath string) (string, error)
+	PickExportSHA256Path func(defaultPath string) (string, error)
 }
 
 var archiveDialogFilters = []mygo.FileFilter{
@@ -615,12 +659,42 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		DedupEpoch:    ui.NewSignal[uint64](0),
 		DedupReport:   ui.NewSignalFunc(engine.DedupReport{}, nil),
 
-		PackModal:      ui.NewSignal(false),
-		PackSources:    ui.NewSignalFunc([]PackSourceItem(nil), nil),
-		PackPreset:     ui.NewSignal(defCfg.DefaultFormat),
-		PackSpeed:      ui.NewSignal(defCfg.DefaultSpeed),
-		PackEncryptAES: ui.NewSignal(false),
-		PackPassword:   ui.NewSignal(""),
+		PackModal:              ui.NewSignal(false),
+		PackSources:            ui.NewSignalFunc([]PackSourceItem(nil), nil),
+		PackPreset:             ui.NewSignal(defCfg.DefaultFormat),
+		PackSpeed:              ui.NewSignal(defCfg.DefaultSpeed),
+		PackEncryptAES:         ui.NewSignal(false),
+		PackPassword:           ui.NewSignal(""),
+		PackPasswordConfirm:    ui.NewSignal(""),
+		PackSplitSize:          ui.NewSignal(defCfg.DefaultSplit),
+		PackComment:            ui.NewSignal(""),
+		PackCreateRecovery:     ui.NewSignal(false),
+		BatchModal:             ui.NewSignal(false),
+		BatchArchivePaths:      ui.NewSignalFunc([]string(nil), nil),
+		EntryPropModal:         ui.NewSignal(false),
+		EntryPropData:          ui.NewSignal(EntryPropertiesData{}),
+		PwdBookModal:           ui.NewSignal(false),
+		PasswordBook:           ui.NewSignalFunc([]PasswordBookEntry(nil), nil),
+		PwdBookLabelInput:      ui.NewSignal(""),
+		PwdBookPwdInput:        ui.NewSignal(""),
+		PwdBookAutoTryInput:    ui.NewSignal(true),
+		RecentArchives:         ui.NewSignalFunc(slices.Clone(defCfg.RecentArchives), nil),
+		ExtractModal:           ui.NewSignal(false),
+		ExtractDestDir:         ui.NewSignal(""),
+		ExtractPolicy:          ui.NewSignal(defCfg.ConflictPolicy),
+		ExtractPathMode:        ui.NewSignal("full"),
+		ExtractStripText:       ui.NewSignal("0"),
+		ExtractKeepBroken:      ui.NewSignal(false),
+		ExtractDeleteSource:    ui.NewSignal(false),
+		ConflictModal:          ui.NewSignal(false),
+		ConflictPromptPath:     ui.NewSignal(""),
+		ConflictApplyAll:       ui.NewSignal(false),
+		SearchContentMode:      ui.NewSignal(false),
+		SearchContentCase:      ui.NewSignal(false),
+		SearchContentRegex:     ui.NewSignal(false),
+		SearchContentResults:   ui.NewSignalFunc(engine.SearchContentResult{}, nil),
+		EncryptPasswordConfirm: ui.NewSignal(""),
+		PreviewImageActual:     ui.NewSignal(false),
 
 		ExtractSmartRoot: ui.NewSignal(defCfg.SmartRoot),
 		PasswordModal:    ui.NewSignal(false),
@@ -650,6 +724,7 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		RateHistory:  ui.NewSignalFunc([]float64{0, 0, 0, 0, 0, 0, 0, 0}, slices.Equal),
 	}
 
+	wb.ThemeMgr.SetRadius(theme.RadiusSharp)
 	wb.configureFloatingManager()
 	wb.installDefaultNativePickers()
 
@@ -657,7 +732,7 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		wb.ApplyWorkspacePreset(startView)
 	}
 	if wb.initialPending != "" {
-		wb.LastDir = filepath.Dir(wb.initialPending)
+		wb.setLastDir(filepath.Dir(wb.initialPending))
 	}
 	return wb
 }
@@ -670,13 +745,27 @@ func (wb *Workbench) EnableDiskSettingsPersistence(diskPath string) {
 	}
 	wb.SettingsPath = diskPath
 	if diskPath != "" {
+		cfgDir := filepath.Dir(diskPath)
 		wb.ApplyLoadedSettings(LoadSettingsFromFile(diskPath))
+		rulesPath := filepath.Join(cfgDir, "custom-rules.yaml")
+		wb.CustomRulesPath = rulesPath
+		wb.loadCustomRulesFromDisk(rulesPath)
+		pwdPath := filepath.Join(cfgDir, "passwords.json")
+		wb.PasswordBookPath = pwdPath
+		if wb.PasswordBook != nil {
+			wb.PasswordBook.Set(LoadPasswordBookFromFile(pwdPath))
+		}
 	}
 }
 
 // AnyModalOpen reports whether any modal overlay is currently active.
 func (wb *Workbench) AnyModalOpen() bool {
 	return wb.PackModal.Peek() ||
+		wb.ExtractModal.Peek() ||
+		wb.ConflictModal.Peek() ||
+		wb.BatchModal.Peek() ||
+		wb.EntryPropModal.Peek() ||
+		wb.PwdBookModal.Peek() ||
 		wb.PasswordModal.Peek() ||
 		wb.EncryptModal.Peek() ||
 		wb.NamePromptModal.Peek() ||
@@ -1772,7 +1861,7 @@ func (wb *Workbench) openArchivePathAsync(filePath string, returnToBrowser bool)
 	if returnToBrowser {
 		wb.postUI(wb.returnToBrowserMainView)
 	}
-	wb.LastDir = filepath.Dir(cleanPath)
+	wb.setLastDir(filepath.Dir(cleanPath))
 	baseName := filepath.Base(cleanPath)
 	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.opening", baseName), wb.tPeek("load.probing"))
 
@@ -1782,6 +1871,10 @@ func (wb *Workbench) openArchivePathAsync(filePath string, returnToBrowser bool)
 		})
 		if !wb.finishLoadOperation(seq) {
 			return
+		}
+		var diskSize int64
+		if st, sErr := os.Stat(cleanPath); sErr == nil {
+			diskSize = st.Size()
 		}
 		wb.postUI(func() {
 			if err != nil {
@@ -1794,6 +1887,9 @@ func (wb *Workbench) openArchivePathAsync(filePath string, returnToBrowser bool)
 				return
 			}
 			wb.afterLayerChanged()
+			if _, caps, _, ok := wb.Session.ActiveLayerMeta(); ok {
+				wb.RecordRecentArchive(cleanPath, caps.FormatID, diskSize)
+			}
 			if returnToBrowser {
 				wb.returnToBrowserMainView()
 			}
@@ -2080,6 +2176,9 @@ func (wb *Workbench) OpenEncryptConvertModal(preferPassword bool) {
 		wb.EncryptInPlace.Set(false)
 	}
 	wb.EncryptPassword.Set("")
+	if wb.EncryptPasswordConfirm != nil {
+		wb.EncryptPasswordConfirm.Set("")
+	}
 	wb.EncryptModal.Set(true)
 }
 
@@ -2088,9 +2187,15 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	fmtKey := wb.EncryptFormat.Peek()
 	enablePwd := strings.HasPrefix(fmtKey, "zip") && wb.EncryptEnablePwd.Peek()
 	pwd := wb.EncryptPassword.Peek()
-	if enablePwd && len(pwd) < 4 {
-		wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("toast.pwd_short.msg"), feedback.ToneWarning)
-		return
+	if enablePwd {
+		if len(pwd) < 4 {
+			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("toast.pwd_short.msg"), feedback.ToneWarning)
+			return
+		}
+		if wb.EncryptPasswordConfirm != nil && pwd != wb.EncryptPasswordConfirm.Peek() {
+			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), "Passwords do not match.", feedback.ToneWarning)
+			return
+		}
 	}
 	inPlace := wb.EncryptInPlace.Peek()
 	splitBytes := parseSplitVolumeBytes(wb.EncryptSplitSize.Peek())
@@ -2098,15 +2203,8 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 		inPlace = false
 	}
 
-	var lvl int
-	switch wb.EncryptSpeed.Peek() {
-	case "fast":
-		lvl = 2
-	case "ultra":
-		lvl = 9
-	default:
-		lvl = 5
-	}
+	lvl := speedPresetToLevel(wb.EncryptSpeed.Peek())
+	workers, _ := strconv.Atoi(wb.SettingWorkerThreads.Peek())
 	var formatID, codecID, outExt string
 	switch fmtKey {
 	case "zip.zst":
@@ -2122,9 +2220,10 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	}
 
 	wOpts := vfs.WriteOptions{
-		CodecID:    codecID,
-		Level:      lvl,
-		SplitBytes: splitBytes,
+		CodecID:     codecID,
+		Level:       lvl,
+		Concurrency: max(workers, 0),
+		SplitBytes:  splitBytes,
 	}
 	if enablePwd {
 		wOpts.Encryption = vfs.EncryptAES256
@@ -2132,6 +2231,9 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	}
 
 	wb.EncryptPassword.Set("")
+	if wb.EncryptPasswordConfirm != nil {
+		wb.EncryptPasswordConfirm.Set("")
+	}
 	wb.EncryptModal.Set(false)
 
 	if inPlace {
@@ -2182,7 +2284,7 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	} else {
 		stem += "-converted"
 	}
-	baseDir := wb.LastDir
+	baseDir := wb.getLastDir()
 	if meta.DiskPath != "" {
 		baseDir = filepath.Dir(meta.DiskPath)
 	}
@@ -2193,7 +2295,7 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 		if err != nil || strings.TrimSpace(chosenOut) == "" {
 			return
 		}
-		wb.LastDir = filepath.Dir(chosenOut)
+		wb.setLastDir(filepath.Dir(chosenOut))
 		ctx, seq := wb.beginLoadOperation(wb.tPeek("load.converting", filepath.Base(chosenOut)), wb.tPeek("load.streaming_compress"))
 		res, cErr := wb.Session.ConvertOrEncryptActive(ctx, engine.ConvertArchiveJob{
 			OutputPath: chosenOut,
@@ -2437,6 +2539,7 @@ func (wb *Workbench) SaveRuleEditorModal() {
 		return
 	}
 	wb.RuleEditorModal.Set(false)
+	wb.persistCustomRulesToDisk()
 	wb.rescanMetadataRulesAsync(fmt.Sprintf("Saved rule %s (%s)", compiled.ID, compiled.Name))
 }
 
@@ -2445,6 +2548,7 @@ func (wb *Workbench) DeleteRuleByID(ruleID string) {
 	if !wb.Session.RuleEngine().DeleteRule(ruleID) {
 		return
 	}
+	wb.persistCustomRulesToDisk()
 	wb.rescanMetadataRulesAsync("Deleted rule " + ruleID)
 }
 
@@ -2545,6 +2649,22 @@ func (wb *Workbench) HandleDroppedPaths(paths []string) {
 			}
 			if info, err := os.Stat(single); err == nil && !info.IsDir() && looksOpenableArchive(single) {
 				wb.OpenArchivePathAsync(single)
+				return
+			}
+		} else if !packAlreadyOpen && len(cleaned) > 1 {
+			allArchives := true
+			for _, candidate := range cleaned {
+				info, err := os.Stat(candidate)
+				if err != nil || info.IsDir() || !looksOpenableArchive(candidate) {
+					allArchives = false
+					break
+				}
+			}
+			if allArchives {
+				batchCopy := slices.Clone(cleaned)
+				wb.postUI(func() {
+					wb.OpenBatchArchiveModal(batchCopy)
+				})
 				return
 			}
 		}
@@ -2706,7 +2826,7 @@ func (wb *Workbench) TriggerNativeImportYAMLRules() {
 
 // InteractivePasswordProvider returns a PasswordProvider that prompts the user on demand.
 func (wb *Workbench) InteractivePasswordProvider() vfs.PasswordProvider {
-	return func(ctx context.Context, req vfs.PasswordRequest) ([]byte, error) {
+	promptFn := func(ctx context.Context, req vfs.PasswordRequest) ([]byte, error) {
 		wb.pwdMu.Lock()
 		ch := make(chan passwordReply, 1)
 		wb.pwdWaitCh = ch
@@ -2718,7 +2838,7 @@ func (wb *Workbench) InteractivePasswordProvider() vfs.PasswordProvider {
 		}
 		hint := "This archive is encrypted. Enter password to unlock:"
 		if req.Attempt > 1 {
-			hint = fmt.Sprintf("Incorrect password (attempt %d/3). Please try again:", req.Attempt)
+			hint = fmt.Sprintf("Incorrect password (attempt %d). Please try again:", req.Attempt)
 		}
 
 		wb.postUI(func() {
@@ -2738,6 +2858,7 @@ func (wb *Workbench) InteractivePasswordProvider() vfs.PasswordProvider {
 			return []byte(rep.password), nil
 		}
 	}
+	return wb.buildPasswordBookProvider(promptFn)
 }
 
 // SubmitPasswordModal resolves a pending on-demand password request.
@@ -2842,6 +2963,347 @@ func (wb *Workbench) afterLayerChangedKeepHistory(restoreDir string) {
 	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
 	wb.NavEpoch.Update(func(v uint64) uint64 { return v + 1 })
 	wb.StatusText.Set(wb.tPeek("status.mounted", meta.Name, caps.FormatID, meta.TotalEntries, meta.TotalDirs))
+}
+
+type conflictPromptReply struct {
+	Action   security.ConflictAction
+	ApplyAll bool
+}
+
+func (wb *Workbench) getLastDir() string {
+	wb.lastDirMu.Lock()
+	defer wb.lastDirMu.Unlock()
+	return wb.LastDir
+}
+
+func (wb *Workbench) setLastDir(dirPath string) {
+	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	if clean == "" || clean == "." {
+		return
+	}
+	wb.lastDirMu.Lock()
+	wb.LastDir = clean
+	wb.lastDirMu.Unlock()
+}
+
+func (wb *Workbench) loadCustomRulesFromDisk(filePath string) {
+	if strings.TrimSpace(filePath) == "" || wb.Session == nil {
+		return
+	}
+	if _, err := os.Stat(filePath); err != nil {
+		return
+	}
+	if _, err := wb.Session.RuleEngine().LoadYAMLFile(filePath); err == nil {
+		wb.RulesEpoch.Update(func(v uint64) uint64 { return v + 1 })
+	}
+}
+
+func (wb *Workbench) persistCustomRulesToDisk() {
+	if strings.TrimSpace(wb.CustomRulesPath) == "" || wb.Session == nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(wb.CustomRulesPath), 0o755); err != nil {
+		return
+	}
+	_ = wb.Session.RuleEngine().SaveYAMLFile(wb.CustomRulesPath)
+}
+
+// OpenExtractOptionsModal opens the commercial extraction options dialog with optional selected row keys.
+func (wb *Workbench) OpenExtractOptionsModal(explicitKeys []string) {
+	if !wb.Session.HasActive() {
+		wb.ToastMgr.Push(wb.tPeek("toast.no_archive.title"), wb.tPeek("toast.no_archive.msg"), feedback.ToneWarning)
+		return
+	}
+	wb.extractExplicitKeys = slices.Clone(explicitKeys)
+	dest := wb.getLastDir()
+	if diskPath := wb.Session.ActiveDiskPath(); diskPath != "" {
+		dest = filepath.Dir(diskPath)
+	}
+	if dest == "" {
+		dest, _ = os.Getwd()
+	}
+	wb.ExtractDestDir.Set(dest)
+	if pol := wb.SettingConflictPolicy.Peek(); pol != "" {
+		wb.ExtractPolicy.Set(pol)
+	} else {
+		wb.ExtractPolicy.Set("overwrite")
+	}
+	wb.ExtractPathMode.Set("full")
+	wb.ExtractStripText.Set("0")
+	wb.ExtractKeepBroken.Set(false)
+	wb.ExtractDeleteSource.Set(false)
+	wb.ExtractModal.Set(true)
+}
+
+// ExecuteExtractOptionsModal validates extraction settings and launches extraction off the UI thread.
+func (wb *Workbench) ExecuteExtractOptionsModal() {
+	dest := strings.TrimSpace(wb.ExtractDestDir.Peek())
+	if dest == "" {
+		return
+	}
+	wb.setLastDir(dest)
+	wb.ExtractModal.Set(false)
+
+	mode := wb.ExtractPathMode.Peek()
+	flat := mode == "flat"
+	trimPrefix := ""
+	strip := 0
+	if mode == "relative" {
+		trimPrefix = strings.Trim(wb.CurrentDir.Peek(), "/")
+	} else if sVal, err := strconv.Atoi(strings.TrimSpace(wb.ExtractStripText.Peek())); err == nil && sVal > 0 {
+		strip = sVal
+	}
+	wb.runWorkbenchExtractWithOptions(
+		dest,
+		slices.Clone(wb.extractExplicitKeys),
+		wb.ExtractPolicy.Peek(),
+		flat,
+		strip,
+		trimPrefix,
+		wb.ExtractKeepBroken.Peek(),
+		wb.ExtractDeleteSource.Peek(),
+	)
+}
+
+// ResolveConflictPrompt unblocks a waiting RootWriter OnConflictInfo prompt with the user's decision.
+func (wb *Workbench) ResolveConflictPrompt(action security.ConflictAction) {
+	applyAll := wb.ConflictApplyAll.Peek()
+	wb.ConflictModal.Set(false)
+
+	wb.conflictMu.Lock()
+	ch := wb.conflictRespCh
+	wb.conflictRespCh = nil
+	wb.conflictMu.Unlock()
+
+	if ch != nil {
+		select {
+		case ch <- conflictPromptReply{Action: action, ApplyAll: applyAll}:
+		default:
+		}
+	}
+}
+
+func (wb *Workbench) buildRichConflictResolver(policyStr string) (security.ConflictPolicy, func(context.Context, security.ConflictInfo) (security.ConflictAction, error)) {
+	pol := security.ParseConflictPolicy(policyStr)
+	if pol == security.ConflictPolicyDefault {
+		pol = security.ConflictPolicyOverwriteAll
+	}
+	if pol != security.ConflictPolicyAsk {
+		return pol, nil
+	}
+	var stickyMu sync.Mutex
+	var stickyAction security.ConflictAction
+	promptFn := func(ctx context.Context, info security.ConflictInfo) (security.ConflictAction, error) {
+		stickyMu.Lock()
+		cached := stickyAction
+		stickyMu.Unlock()
+		if cached != 0 {
+			return cached, nil
+		}
+
+		wb.conflictMu.Lock()
+		ch := make(chan conflictPromptReply, 1)
+		wb.conflictRespCh = ch
+		wb.conflictMu.Unlock()
+
+		wb.postUI(func() {
+			wb.ConflictPromptPath.Set(info.RelPath)
+			wb.ConflictApplyAll.Set(false)
+			wb.ConflictModal.Set(true)
+		})
+
+		select {
+		case <-ctx.Done():
+			return security.ConflictAbort, ctx.Err()
+		case rep := <-ch:
+			if rep.ApplyAll && rep.Action != 0 {
+				stickyMu.Lock()
+				stickyAction = rep.Action
+				stickyMu.Unlock()
+			}
+			if rep.Action == 0 {
+				return security.ConflictSkip, nil
+			}
+			return rep.Action, nil
+		}
+	}
+	return security.ConflictPolicyAsk, promptFn
+}
+
+// CleanOSJunkInActive removes OS metadata junk files (.DS_Store, __MACOSX, Thumbs.db, desktop.ini) from a writable archive.
+func (wb *Workbench) CleanOSJunkInActive() {
+	if !wb.Session.HasActive() {
+		return
+	}
+	writable, _, reason := wb.Session.CanMutateInPlace()
+	if !writable {
+		wb.ToastMgr.Push(wb.tPeek("toast.readonly.title"), reason, feedback.ToneWarning)
+		return
+	}
+	curDir := wb.CurrentDir.Peek()
+	ctx, seq := wb.beginLoadOperation(wb.tPeek("menu.clean_junk"), wb.tPeek("load.rewriting"))
+
+	run := func() {
+		removed, err := wb.Session.CleanOSJunkInActive(ctx, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
+			wb.updateLoadProgress(seq, p)
+		})
+		if !wb.finishLoadOperation(seq) {
+			return
+		}
+		wb.postUI(func() {
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					wb.ToastMgr.Push(wb.tPeek("menu.clean_junk"), err.Error(), feedback.ToneDanger)
+				}
+				return
+			}
+			wb.afterLayerChangedKeepHistory(curDir)
+			wb.ToastMgr.Push(wb.tPeek("menu.clean_junk"), fmt.Sprintf("Removed %d OS junk item(s)", removed), feedback.ToneSuccess)
+		})
+	}
+	if wb.MainWin == nil {
+		run()
+		return
+	}
+	go run()
+}
+
+// RunContentSearchActive executes multi-core streaming text/regex search inside the active archive layer.
+func (wb *Workbench) RunContentSearchActive() {
+	if !wb.Session.HasActive() {
+		wb.SearchContentResults.Set(engine.SearchContentResult{})
+		return
+	}
+	query := wb.SearchQuery.Peek()
+	useRegex := wb.SearchContentRegex.Peek()
+	caseSens := wb.SearchContentCase.Peek()
+	workers, _ := strconv.Atoi(wb.SettingWorkerThreads.Peek())
+	run := func() {
+		res := wb.Session.SearchContentActive(context.Background(), engine.SearchContentOptions{
+			Query:         query,
+			UseRegex:      useRegex,
+			CaseSensitive: caseSens,
+			Concurrency:   max(workers, 0),
+		})
+		wb.postUI(func() {
+			wb.SearchContentResults.Set(res)
+		})
+	}
+	if wb.MainWin == nil {
+		run()
+		return
+	}
+	go run()
+}
+
+func (wb *Workbench) sortedBrowserRows() []engine.EntryRow {
+	curDir := wb.CurrentDir.Peek()
+	filterQ := wb.FilterQuery.Peek()
+	rawRows := wb.Session.QueryRows(curDir, filterQ)
+	col := wb.SortBy.Peek()
+	desc := wb.SortDesc.Peek()
+	cols := []table.Column[engine.EntryRow]{
+		{ID: "name", Less: func(a, b engine.EntryRow) bool {
+			if a.IsDir != b.IsDir {
+				return a.IsDir
+			}
+			return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+		}},
+		{ID: "raw_size", Less: func(a, b engine.EntryRow) bool { return a.RawSize < b.RawSize }},
+		{ID: "comp_size", Less: func(a, b engine.EntryRow) bool { return a.CompSize < b.CompSize }},
+		{ID: "ratio", Less: func(a, b engine.EntryRow) bool { return a.RatioPct < b.RatioPct }},
+		{ID: "method", Less: func(a, b engine.EntryRow) bool { return a.Method < b.Method }},
+		{ID: "mode", Less: func(a, b engine.EntryRow) bool { return a.ModeStr < b.ModeStr }},
+		{ID: "crc32", Less: func(a, b engine.EntryRow) bool { return a.CRC32 < b.CRC32 }},
+		{ID: "mtime", Less: func(a, b engine.EntryRow) bool { return a.ModTimeStr < b.ModTimeStr }},
+	}
+	if col != "name" || desc {
+		rawRows = table.SortRows(rawRows, cols, col, desc)
+	}
+	return rawRows
+}
+
+// MoveSelectedBrowserRow steps the browser selection up (-1) or down (+1) across sorted rows.
+func (wb *Workbench) MoveSelectedBrowserRow(delta int, extend bool) bool {
+	if !wb.Session.HasActive() {
+		return false
+	}
+	rows := wb.sortedBrowserRows()
+	if len(rows) == 0 {
+		return false
+	}
+	curKey := wb.SelectedRow.Peek()
+	curIdx := -1
+	for i := range rows {
+		if rows[i].Key == curKey {
+			curIdx = i
+			break
+		}
+	}
+	nextIdx := 0
+	if curIdx >= 0 {
+		nextIdx = min(max(curIdx+delta, 0), len(rows)-1)
+	} else if delta < 0 {
+		nextIdx = len(rows) - 1
+	}
+	target := rows[nextIdx]
+	wb.SelectedRow.Set(target.Key)
+	if extend {
+		curSel := wb.SelectedRows.Peek()
+		nextSel := make(map[string]bool, len(curSel)+2)
+		for k, v := range curSel {
+			if v {
+				nextSel[k] = true
+			}
+		}
+		if curKey != "" && curKey != ParentNavRowKey {
+			nextSel[curKey] = true
+		}
+		if target.Key != ParentNavRowKey {
+			nextSel[target.Key] = true
+		}
+		wb.SelectedRows.Set(nextSel)
+	}
+	if !target.IsDir && target.HasEntryID {
+		wb.FocusedID.Set(int(target.ID))
+		if wb.IsPaneVisible(PanePreview) {
+			wb.LoadPreviewAsync(target.ID)
+		}
+	}
+	return true
+}
+
+// OpenSiblingImagePreview jumps to the previous (-1) or next (+1) image entry in the active folder.
+func (wb *Workbench) OpenSiblingImagePreview(delta int) {
+	if !wb.Session.HasActive() {
+		return
+	}
+	rows := wb.sortedBrowserRows()
+	var imgs []engine.EntryRow
+	for _, r := range rows {
+		if !r.IsDir && r.HasEntryID && isPreviewImageExt(strings.ToLower(path.Ext(r.Name))) {
+			imgs = append(imgs, r)
+		}
+	}
+	if len(imgs) == 0 {
+		return
+	}
+	focused := vfs.EntryID(max(wb.FocusedID.Peek(), 0))
+	curIdx := 0
+	for i, im := range imgs {
+		if im.ID == focused {
+			curIdx = i
+			break
+		}
+	}
+	nextIdx := (curIdx + delta) % len(imgs)
+	if nextIdx < 0 {
+		nextIdx += len(imgs)
+	}
+	target := imgs[nextIdx]
+	wb.SelectedRow.Set(target.Key)
+	wb.FocusedID.Set(int(target.ID))
+	wb.LoadPreviewAsync(target.ID)
 }
 
 // SelectEntryByPath focuses a named entry in the active layer and loads preview if Preview is open.

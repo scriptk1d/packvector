@@ -125,6 +125,8 @@ type xzWorkTask struct {
 	resCh chan xzChunkResult
 }
 
+const maxParallelXZWriteWindow = 16
+
 type parallelXZWriter struct {
 	dst        io.Writer
 	blockSize  int
@@ -133,12 +135,32 @@ type parallelXZWriter struct {
 	results    chan (<-chan xzChunkResult)
 	workerWG   sync.WaitGroup
 	writerDone chan error
+	errMu      sync.Mutex
+	firstErr   error
 	wroteAny   bool
 	closed     bool
 }
 
+func (p *parallelXZWriter) setErr(err error) {
+	if err == nil {
+		return
+	}
+	p.errMu.Lock()
+	if p.firstErr == nil {
+		p.firstErr = err
+	}
+	p.errMu.Unlock()
+}
+
+func (p *parallelXZWriter) getErr() error {
+	p.errMu.Lock()
+	err := p.firstErr
+	p.errMu.Unlock()
+	return err
+}
+
 func newParallelXZWriter(dst io.Writer, workers, blockSize int, cfg uxz.WriterConfig) *parallelXZWriter {
-	window := max(workers*2, 4)
+	window := min(max(workers*2, 4), maxParallelXZWriteWindow)
 	pw := &parallelXZWriter{
 		dst:        dst,
 		blockSize:  blockSize,
@@ -154,6 +176,10 @@ func newParallelXZWriter(dst io.Writer, workers, blockSize int, cfg uxz.WriterCo
 			defer pw.workerWG.Done()
 			localCfg := cfg
 			for t := range pw.tasks {
+				if prevErr := pw.getErr(); prevErr != nil {
+					t.resCh <- xzChunkResult{err: prevErr}
+					continue
+				}
 				var out bytes.Buffer
 				out.Grow(max(len(t.raw)/3, 256))
 				xw, err := localCfg.NewWriter(&out)
@@ -162,6 +188,9 @@ func newParallelXZWriter(dst io.Writer, workers, blockSize int, cfg uxz.WriterCo
 					if cErr := xw.Close(); err == nil {
 						err = cErr
 					}
+				}
+				if err != nil {
+					pw.setErr(err)
 				}
 				t.resCh <- xzChunkResult{data: out.Bytes(), err: err}
 			}
@@ -177,10 +206,12 @@ func newParallelXZWriter(dst io.Writer, workers, blockSize int, cfg uxz.WriterCo
 			}
 			if res.err != nil {
 				firstErr = res.err
+				pw.setErr(firstErr)
 				continue
 			}
 			if _, wErr := pw.dst.Write(res.data); wErr != nil {
 				firstErr = wErr
+				pw.setErr(firstErr)
 			}
 		}
 		pw.writerDone <- firstErr
@@ -197,19 +228,26 @@ func (p *parallelXZWriter) submitChunk(chunk []byte) {
 }
 
 func (p *parallelXZWriter) Write(b []byte) (int, error) {
-	total := len(b)
+	if err := p.getErr(); err != nil {
+		return 0, err
+	}
+	written := 0
 	for len(b) > 0 {
+		if err := p.getErr(); err != nil {
+			return written, err
+		}
 		space := p.blockSize - len(p.curBuf)
 		take := min(space, len(b))
 		p.curBuf = append(p.curBuf, b[:take]...)
 		b = b[take:]
+		written += take
 		if len(p.curBuf) == p.blockSize {
 			chunk := p.curBuf
 			p.curBuf = make([]byte, 0, p.blockSize)
 			p.submitChunk(chunk)
 		}
 	}
-	return total, nil
+	return written, p.getErr()
 }
 
 func (p *parallelXZWriter) Close() error {
@@ -217,7 +255,7 @@ func (p *parallelXZWriter) Close() error {
 		return nil
 	}
 	p.closed = true
-	if len(p.curBuf) > 0 || !p.wroteAny {
+	if p.getErr() == nil && (len(p.curBuf) > 0 || !p.wroteAny) {
 		chunk := p.curBuf
 		p.curBuf = nil
 		p.submitChunk(chunk)
@@ -669,6 +707,14 @@ func (p *parallelXZReader) Read(dst []byte) (int, error) {
 				}
 				continue
 			}
+			if err != nil {
+				p.curStream = nil
+				p.err = err
+				p.cancel()
+				p.memCond.L.Lock()
+				p.memCond.Broadcast()
+				p.memCond.L.Unlock()
+			}
 			return n, err
 		}
 		if p.err != nil {
@@ -742,18 +788,63 @@ type LZMADriver struct{}
 
 func (LZMADriver) ID() string           { return "lzma" }
 func (LZMADriver) Extensions() []string { return []string{".lzma"} }
-func (LZMADriver) MatchMagic(_ []byte) bool {
+
+func isValidLZMADictSize(d uint32) bool {
+	if d < 4096 || d > 256<<20 {
+		return false
+	}
+	if d&(d-1) == 0 {
+		return true
+	}
+	if d%3 == 0 {
+		q := d / 3
+		return q&(q-1) == 0
+	}
 	return false
 }
 
+// MatchMagic validates the 13-byte classic LZMA-Alone header plus the leading 0x00 range-coder byte.
+func (LZMADriver) MatchMagic(header []byte) bool {
+	if len(header) < 14 {
+		return false
+	}
+	if header[0] >= 225 {
+		return false
+	}
+	dictSize := binary.LittleEndian.Uint32(header[1:5])
+	if !isValidLZMADictSize(dictSize) {
+		return false
+	}
+	uncomp := binary.LittleEndian.Uint64(header[5:13])
+	if uncomp != ^uint64(0) && (uncomp == 0 || uncomp > 256<<30) {
+		return false
+	}
+	return header[13] == 0x00
+}
+
 func (LZMADriver) NewReader(r io.Reader, _ int) (io.ReadCloser, error) {
-	lr, err := lzma.NewReader(r)
+	if _, ok := r.(io.ByteReader); !ok {
+		r = bufio.NewReaderSize(r, 256<<10)
+	}
+	lr, err := lzma.ReaderConfig{DictCap: 128 << 20}.NewReader(r)
 	if err != nil {
 		return nil, err
 	}
 	return io.NopCloser(lr), nil
 }
 
-func (LZMADriver) NewWriter(w io.Writer, _ codec.Options) (io.WriteCloser, error) {
-	return lzma.NewWriter(w)
+func (LZMADriver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error) {
+	var dictCap int
+	switch {
+	case opts.Level > 0 && opts.Level <= 3:
+		dictCap = 1 << 20
+	case opts.Level >= 7:
+		dictCap = 16 << 20
+	default:
+		dictCap = 4 << 20
+	}
+	return lzma.WriterConfig{
+		DictCap: dictCap,
+		Matcher: lzma.HashTable4,
+	}.NewWriter(w)
 }

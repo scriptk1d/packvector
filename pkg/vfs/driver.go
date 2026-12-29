@@ -66,6 +66,7 @@ type WriteOptions struct {
 	CodecID     string
 	Level       int
 	Concurrency int
+	SizeHint    int64
 	Encryption  EncryptionMode
 	Password    []byte
 	SplitBytes  int64
