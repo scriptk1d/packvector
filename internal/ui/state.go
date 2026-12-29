@@ -134,6 +134,23 @@ type Workbench struct {
 	toastScheduled map[string]*time.Timer
 	toastClosed    bool
 
+	// Multi-tab archive sessions, Dual-Pane workspace, and Grid thumbnail cache
+	tabsMu            sync.Mutex
+	tabList           []*workspaceTabState
+	activeTabIdx      int
+	nextTabSeq        int
+	TabInfos          *ui.Signal[[]TabInfo]
+	ActiveTabIndex    *ui.Signal[int]
+	DualPaneEnabled   *ui.Signal[bool]
+	DualSplitPct      *ui.Signal[float32]
+	SecondaryTabIndex *ui.Signal[int]
+	SecondaryDir      *ui.Signal[string]
+	SecondaryFilter   *ui.Signal[string]
+	BrowserViewMode   *ui.Signal[string]
+	ThumbEpoch        *ui.Signal[uint64]
+	thumbMu           sync.Mutex
+	thumbCache        map[string]thumbCacheEntry
+
 	// System file manager context-menu integration status
 	IntegrationStatus *ui.Signal[platform.IntegrationReport]
 
@@ -262,7 +279,9 @@ type Workbench struct {
 	EncryptInPlace   *ui.Signal[bool]
 	EncryptFormat    *ui.Signal[string]
 	EncryptSpeed     *ui.Signal[string]
+	EncryptSolid     *ui.Signal[bool]
 	EncryptEnablePwd *ui.Signal[bool]
+	EncryptHeaders   *ui.Signal[bool]
 	EncryptPassword  *ui.Signal[string]
 	EncryptSplitSize *ui.Signal[string]
 
@@ -330,7 +349,9 @@ type Workbench struct {
 	PackSources         *ui.Signal[[]PackSourceItem]
 	PackPreset          *ui.Signal[string]
 	PackSpeed           *ui.Signal[string]
+	PackSolid           *ui.Signal[bool]
 	PackEncryptAES      *ui.Signal[bool]
+	PackEncryptHeaders  *ui.Signal[bool]
 	PackPassword        *ui.Signal[string]
 	PackPasswordConfirm *ui.Signal[string]
 	PackSplitSize       *ui.Signal[string]
@@ -400,6 +421,18 @@ type Workbench struct {
 	SearchContentResults   *ui.Signal[engine.SearchContentResult]
 	EncryptPasswordConfirm *ui.Signal[string]
 	PreviewImageActual     *ui.Signal[bool]
+	PackCreateSFX          *ui.Signal[bool]
+	PackSFXTarget          *ui.Signal[string]
+	PackSFXBanner          *ui.Signal[string]
+	RecoveryUsePAR2        *ui.Signal[bool]
+	SalvageModal           *ui.Signal[bool]
+	SalvagePath            *ui.Signal[string]
+	SalvageBusy            *ui.Signal[bool]
+	SalvageStatus          *ui.Signal[string]
+	SalvageEntries         *ui.Signal[[]vfs.Entry]
+	SalvageSelected        *ui.Signal[map[vfs.EntryID]bool]
+	salvageMu              sync.Mutex
+	salvageCancel          context.CancelFunc
 	recoveryMu             sync.Mutex
 	recoveryCancel         context.CancelFunc
 
@@ -410,6 +443,8 @@ type Workbench struct {
 	RateHistory  *ui.Signal[[]float64]
 	lastDirMu    sync.Mutex
 	LastDir      string
+	dragMu       sync.Mutex
+	dragTempDirs []string
 
 	// Pluggable native OS dialog hooks (default to mygo.Dialog; overridable in headless tests)
 	PickOpenArchive      func() (string, error)
@@ -508,6 +543,15 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 
 		ToastTTL:          3 * time.Second,
 		toastScheduled:    make(map[string]*time.Timer),
+		TabInfos:          ui.NewSignalFunc([]TabInfo(nil), nil),
+		ActiveTabIndex:    ui.NewSignal(0),
+		DualPaneEnabled:   ui.NewSignal(false),
+		DualSplitPct:      ui.NewSignal[float32](50),
+		SecondaryTabIndex: ui.NewSignal(0),
+		SecondaryDir:      ui.NewSignal(""),
+		SecondaryFilter:   ui.NewSignal(""),
+		BrowserViewMode:   ui.NewSignal("list"),
+		ThumbEpoch:        ui.NewSignal[uint64](1),
 		IntegrationStatus: ui.NewSignalFunc(platform.ContextMenuStatus(), nil),
 
 		navHistory: []navLocation{{viewID: startView, layerDepth: 0, dir: ""}},
@@ -605,7 +649,9 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		EncryptInPlace:   ui.NewSignal(false),
 		EncryptFormat:    ui.NewSignal("zip"),
 		EncryptSpeed:     ui.NewSignal("balanced"),
+		EncryptSolid:     ui.NewSignal(true),
 		EncryptEnablePwd: ui.NewSignal(true),
+		EncryptHeaders:   ui.NewSignal(true),
 		EncryptPassword:  ui.NewSignal(""),
 		EncryptSplitSize: ui.NewSignal("0"),
 
@@ -663,7 +709,9 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		PackSources:            ui.NewSignalFunc([]PackSourceItem(nil), nil),
 		PackPreset:             ui.NewSignal(defCfg.DefaultFormat),
 		PackSpeed:              ui.NewSignal(defCfg.DefaultSpeed),
+		PackSolid:              ui.NewSignal(true),
 		PackEncryptAES:         ui.NewSignal(false),
+		PackEncryptHeaders:     ui.NewSignal(true),
 		PackPassword:           ui.NewSignal(""),
 		PackPasswordConfirm:    ui.NewSignal(""),
 		PackSplitSize:          ui.NewSignal(defCfg.DefaultSplit),
@@ -717,6 +765,16 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		SettingDeepAuditLimit:   ui.NewSignal(strconv.Itoa(defCfg.DeepAuditLimit)),
 		SettingUpdateChannel:    ui.NewSignal(defCfg.UpdateChannel),
 		SettingAutoCheckUpdates: ui.NewSignal(defCfg.AutoCheckUpdates),
+		PackCreateSFX:           ui.NewSignal(false),
+		PackSFXTarget:           ui.NewSignal("auto"),
+		PackSFXBanner:           ui.NewSignal(""),
+		RecoveryUsePAR2:         ui.NewSignal(false),
+		SalvageModal:            ui.NewSignal(false),
+		SalvagePath:             ui.NewSignal(""),
+		SalvageBusy:             ui.NewSignal(false),
+		SalvageStatus:           ui.NewSignal(""),
+		SalvageEntries:          ui.NewSignalFunc([]vfs.Entry(nil), nil),
+		SalvageSelected:         ui.NewSignalFunc(map[vfs.EntryID]bool{}, nil),
 
 		DrawerOpen:   ui.NewSignal(false),
 		StatusText:   ui.NewSignal(i18n.T(defCfg.Language, "status.ready")),
@@ -1163,6 +1221,7 @@ func (wb *Workbench) Close() {
 	if wb.Session != nil {
 		_ = wb.Session.Close()
 	}
+	wb.cleanupDragTempDirs()
 }
 
 // bindToastAutoDismiss subscribes to ToastMgr.Items and automatically dismisses every toast after ToastTTL (default 3s).
@@ -1433,6 +1492,7 @@ func (wb *Workbench) CloseActiveArchive() {
 	wb.CancelActiveAudit()
 	wb.CloseDiffModal()
 	_ = wb.Session.Close()
+	wb.SyncTabMetadata()
 
 	wb.SearchModal.Set(false)
 	wb.EncryptModal.Set(false)
@@ -1793,7 +1853,7 @@ func (wb *Workbench) CopyEntrySHA256Async(id vfs.EntryID, entryPath string) {
 		rc, err := sFrame.Reader.OpenEntry(context.Background(), id)
 		if err != nil {
 			wb.postUI(func() {
-				wb.ToastMgr.Push("SHA-256 Failed", err.Error(), feedback.ToneDanger)
+				wb.ToastMgr.Push(wb.tPeek("toast.sha_failed"), err.Error(), feedback.ToneDanger)
 			})
 			return
 		}
@@ -1804,7 +1864,7 @@ func (wb *Workbench) CopyEntrySHA256Async(id vfs.EntryID, entryPath string) {
 		_ = rc.Close()
 		if cpErr != nil {
 			wb.postUI(func() {
-				wb.ToastMgr.Push("SHA-256 Failed", cpErr.Error(), feedback.ToneDanger)
+				wb.ToastMgr.Push(wb.tPeek("toast.sha_failed"), cpErr.Error(), feedback.ToneDanger)
 			})
 			return
 		}
@@ -1882,11 +1942,13 @@ func (wb *Workbench) openArchivePathAsync(filePath string, returnToBrowser bool)
 					wb.StatusText.Set("Loading canceled")
 					return
 				}
-				wb.ToastMgr.Push("Open Failed", err.Error(), feedback.ToneDanger)
+				wb.ToastMgr.Push(wb.tPeek("toast.open_failed"), err.Error(), feedback.ToneDanger)
 				wb.StatusText.Set("Open failed: " + err.Error())
 				return
 			}
 			wb.afterLayerChanged()
+			wb.clearGridThumbCache()
+			wb.SyncTabMetadata()
 			if _, caps, _, ok := wb.Session.ActiveLayerMeta(); ok {
 				wb.RecordRecentArchive(cleanPath, caps.FormatID, diskSize)
 			}
@@ -2160,12 +2222,17 @@ func (wb *Workbench) OpenEncryptConvertModal(preferPassword bool) {
 	}
 	writable, fid, _ := wb.Session.CanMutateInPlace()
 	if preferPassword {
-		wb.EncryptFormat.Set("zip")
+		encFmt := "zip"
+		if fid == "7z" {
+			encFmt = "7z"
+		}
+		wb.EncryptFormat.Set(encFmt)
 		wb.EncryptEnablePwd.Set(true)
-		wb.EncryptInPlace.Set(writable && fid == "zip")
+		wb.EncryptInPlace.Set(writable && (fid == "zip" || fid == "7z"))
 	} else {
-		wb.EncryptFormat.Set(wb.SettingDefaultFormat.Peek())
-		if !strings.HasPrefix(wb.EncryptFormat.Peek(), "zip") {
+		defFmt := wb.SettingDefaultFormat.Peek()
+		wb.EncryptFormat.Set(defFmt)
+		if !strings.HasPrefix(defFmt, "zip") && defFmt != "7z" {
 			wb.EncryptEnablePwd.Set(false)
 		}
 		wb.EncryptInPlace.Set(false)
@@ -2185,7 +2252,8 @@ func (wb *Workbench) OpenEncryptConvertModal(preferPassword bool) {
 // ExecuteEncryptConvertModal runs background AES-256 encryption and/or format conversion.
 func (wb *Workbench) ExecuteEncryptConvertModal() {
 	fmtKey := wb.EncryptFormat.Peek()
-	enablePwd := strings.HasPrefix(fmtKey, "zip") && wb.EncryptEnablePwd.Peek()
+	is7z := fmtKey == "7z"
+	enablePwd := (strings.HasPrefix(fmtKey, "zip") || is7z) && wb.EncryptEnablePwd.Peek()
 	pwd := wb.EncryptPassword.Peek()
 	if enablePwd {
 		if len(pwd) < 4 {
@@ -2193,13 +2261,13 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 			return
 		}
 		if wb.EncryptPasswordConfirm != nil && pwd != wb.EncryptPasswordConfirm.Peek() {
-			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), "Passwords do not match.", feedback.ToneWarning)
+			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("pack.pwd_mismatch"), feedback.ToneWarning)
 			return
 		}
 	}
 	inPlace := wb.EncryptInPlace.Peek()
 	splitBytes := parseSplitVolumeBytes(wb.EncryptSplitSize.Peek())
-	if splitBytes > 0 {
+	if splitBytes > 0 || (!strings.HasPrefix(fmtKey, "zip") && !is7z) {
 		inPlace = false
 	}
 
@@ -2209,6 +2277,8 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	switch fmtKey {
 	case "zip.zst":
 		formatID, codecID, outExt = "zip", "zstd", ".zip"
+	case "7z":
+		formatID, codecID, outExt = "7z", "lzma2", ".7z"
 	case "tar.zst":
 		formatID, codecID, outExt = "tar", "zstd", ".tar.zst"
 	case "tar.xz":
@@ -2220,10 +2290,12 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 	}
 
 	wOpts := vfs.WriteOptions{
-		CodecID:     codecID,
-		Level:       lvl,
-		Concurrency: max(workers, 0),
-		SplitBytes:  splitBytes,
+		CodecID:        codecID,
+		Level:          lvl,
+		Concurrency:    max(workers, 0),
+		Solid:          is7z && (wb.EncryptSolid == nil || wb.EncryptSolid.Peek()),
+		EncryptHeaders: is7z && enablePwd && (wb.EncryptHeaders == nil || wb.EncryptHeaders.Peek()),
+		SplitBytes:     splitBytes,
 	}
 	if enablePwd {
 		wOpts.Encryption = vfs.EncryptAES256
@@ -2929,6 +3001,7 @@ func (wb *Workbench) CollapseAllDirs() {
 func (wb *Workbench) afterLayerChanged() {
 	wb.afterLayerChangedKeepHistory("")
 	wb.resetNavHistory(wb.activeStackDepth(), "")
+	wb.SyncTabMetadata()
 }
 
 func (wb *Workbench) afterLayerChangedKeepHistory(restoreDir string) {
@@ -3390,8 +3463,8 @@ func (wb *Workbench) LoadPreviewSourceAsync(id vfs.EntryID) {
 // LoadPreviewEditAsync loads the full entry (up to 4 MiB) into the multi-line text editor.
 func (wb *Workbench) LoadPreviewEditAsync(id vfs.EntryID) {
 	if e, ok := wb.Session.EntryAt(id); ok && e.UncompressedSize > maxEditableEntryBytes {
-		wb.ToastMgr.Push("File Too Large for Inline Edit",
-			fmt.Sprintf("%s exceeds %s inline editor limit", path.Base(e.Path), explorer.FormatSize(maxEditableEntryBytes)),
+		wb.ToastMgr.Push(wb.tPeek("preview.file_too_large"),
+			wb.tPeek("preview.file_too_large_msg", path.Base(e.Path), explorer.FormatSize(maxEditableEntryBytes)),
 			feedback.ToneWarning)
 		return
 	}
@@ -3410,8 +3483,8 @@ func (wb *Workbench) ToggleHexEditMode() {
 		return
 	}
 	if e, ok := wb.Session.EntryAt(vfs.EntryID(fid)); ok && e.UncompressedSize > maxEditableEntryBytes {
-		wb.ToastMgr.Push("File Too Large for Hex Edit",
-			fmt.Sprintf("%s exceeds %s inline hex edit limit", path.Base(e.Path), explorer.FormatSize(maxEditableEntryBytes)),
+		wb.ToastMgr.Push(wb.tPeek("preview.file_too_large"),
+			wb.tPeek("preview.file_too_large_msg", path.Base(e.Path), explorer.FormatSize(maxEditableEntryBytes)),
 			feedback.ToneWarning)
 		return
 	}
@@ -3913,9 +3986,14 @@ func (wb *Workbench) loadPreview(id vfs.EntryID, mode previewLoadMode, async boo
 	if mode == previewModeEditText || mode == previewModeEditHex {
 		readLimit = maxEditableEntryBytes
 	} else if e, ok := wb.Session.EntryAt(id); ok {
-		if mode == previewModeAuto && !e.IsDir() && !e.IsSymlink() && isPreviewImageExt(strings.ToLower(path.Ext(e.Path))) {
-			wantImage = true
-			readLimit = maxImagePreviewBytes
+		ext := strings.ToLower(path.Ext(e.Path))
+		if mode == previewModeAuto && !e.IsDir() && !e.IsSymlink() {
+			if isPreviewImageExt(ext) {
+				wantImage = true
+				readLimit = maxImagePreviewBytes
+			} else if isRichDocumentExt(ext) {
+				readLimit = maxEditableEntryBytes
+			}
 		}
 	}
 
@@ -4094,6 +4172,18 @@ func (wb *Workbench) applyPreviewResult(
 	wb.PreviewImageInfo.Set("")
 
 	ext := strings.ToLower(path.Ext(entry.Path))
+	if mode == previewModeAuto && !entry.IsSymlink() && (isRichDocumentExt(ext) || ext == ".svg") {
+		if rKind, rLang, rText, rInfo, ok := ExtractRichDocumentPreview(ext, data); ok {
+			if rInfo != "" {
+				wb.PreviewTitle.Set(fmt.Sprintf("%s (%s)", entry.Path, rInfo))
+			}
+			wb.PreviewLang.Set(rLang)
+			wb.PreviewText.Set(rText)
+			wb.PreviewKind.Set(rKind)
+			return
+		}
+	}
+
 	looksBinary := isBin || ext == ".bin" || ext == ".so" || ext == ".exe" || ext == ".o" || ext == ".zst" || ext == ".gz"
 	switch {
 	case entry.IsSymlink():
@@ -4132,20 +4222,30 @@ func detectCodeLanguage(ext string) string {
 	switch ext {
 	case ".go":
 		return "go"
-	case ".toml":
+	case ".toml", ".ini", ".conf":
 		return "toml"
 	case ".yaml", ".yml":
 		return "yaml"
 	case ".json":
 		return "json"
+	case ".xml", ".svg", ".html", ".htm":
+		return "xml"
 	case ".md", ".markdown":
 		return "markdown"
-	case ".sh", ".bash":
+	case ".sh", ".bash", ".zsh":
 		return "shell"
 	case ".sql":
 		return "sql"
-	case ".js", ".ts":
+	case ".js", ".ts", ".jsx", ".tsx":
 		return "js"
+	case ".py":
+		return "python"
+	case ".rs":
+		return "rust"
+	case ".c", ".h", ".cpp", ".hpp", ".cc":
+		return "c"
+	case ".css":
+		return "css"
 	default:
 		return "text"
 	}

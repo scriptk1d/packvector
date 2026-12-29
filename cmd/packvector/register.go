@@ -38,6 +38,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
 	_ "github.com/scriptk1d/packvector/pkg/format/udf"
+	_ "github.com/scriptk1d/packvector/pkg/format/wim"
 	_ "github.com/scriptk1d/packvector/pkg/format/xar"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )

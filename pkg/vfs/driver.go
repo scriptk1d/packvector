@@ -61,15 +61,17 @@ type OpenOptions struct {
 	OnEntryIndexed func(entriesCount int)
 }
 
-// WriteOptions configures compression, concurrency, encryption, and volume splitting.
+// WriteOptions configures compression, concurrency, encryption, solid blocks, and volume splitting.
 type WriteOptions struct {
-	CodecID     string
-	Level       int
-	Concurrency int
-	SizeHint    int64
-	Encryption  EncryptionMode
-	Password    []byte
-	SplitBytes  int64
+	CodecID        string
+	Level          int
+	Concurrency    int
+	SizeHint       int64
+	Encryption     EncryptionMode
+	EncryptHeaders bool
+	Solid          bool
+	Password       []byte
+	SplitBytes     int64
 }
 
 // ProbeContext pre-fetches leading and trailing bytes once so all FormatDrivers

@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -77,31 +76,24 @@ func (s *Session) CanMutateInPlace() (writable bool, formatID string, reason str
 	if len(s.layers) == 0 {
 		return false, "", "no archive is currently open"
 	}
-	if len(s.layers) > 1 {
-		return false, s.layers[len(s.layers)-1].Reader.Caps().FormatID, "nested inner archives are mounted read-only in memory (use Convert / Encrypt to save as a new archive)"
+	if s.layers[0].DiskPath == "" {
+		return false, s.layers[len(s.layers)-1].Reader.Caps().FormatID, "in-memory archive has no backing file on disk (use Convert / Encrypt to save to disk)"
 	}
-	cur := s.layers[0]
-	caps := cur.Reader.Caps()
-	if cur.DiskPath == "" {
-		return false, caps.FormatID, "in-memory archive has no backing file on disk (use Convert / Encrypt to save to disk)"
+	for i, cur := range s.layers {
+		caps := cur.Reader.Caps()
+		hint := cur.Name
+		if i == 0 {
+			hint = cur.DiskPath
+		}
+		ok, fid, why := checkLayerWritable(hint, caps, cur.Entries)
+		if !ok {
+			if i < len(s.layers)-1 {
+				return false, s.layers[len(s.layers)-1].Reader.Caps().FormatID, fmt.Sprintf("ancestor %s layer (%s): %s", strings.ToUpper(fid), cur.Name, why)
+			}
+			return false, fid, why
+		}
 	}
-	if caps.IsMultiVolume {
-		return false, caps.FormatID, "multi-volume split archives cannot be modified in-place"
-	}
-	if caps.IsSFX {
-		return false, caps.FormatID, "self-extracting (SFX) archives cannot be modified in-place (use Convert / Encrypt)"
-	}
-	baseFmt, wOpts := inferRewriteFormat(cur.DiskPath, caps, cur.Entries)
-	switch strings.ToLower(wOpts.CodecID) {
-	case "lzw", "compress", "lzma", "lz", "lzip":
-		return false, caps.FormatID, fmt.Sprintf("%s uses read-only %s compression (use Convert / Encrypt to save as .zip or .tar.zst)", strings.ToUpper(caps.FormatID), strings.ToUpper(wOpts.CodecID))
-	}
-	switch baseFmt {
-	case "zip", "tar", "cpio", "ar":
-		return true, caps.FormatID, ""
-	default:
-		return false, caps.FormatID, fmt.Sprintf("%s container is read-only (use Convert / Encrypt to repack as .zip or .tar.zst)", strings.ToUpper(caps.FormatID))
-	}
+	return true, s.layers[len(s.layers)-1].Reader.Caps().FormatID, ""
 }
 
 func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entry) (formatID string, opts vfs.WriteOptions) {
@@ -113,12 +105,80 @@ func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 	case fid == "zip":
 		codec := "deflate"
 		for i := range min(len(entries), 64) {
-			if strings.Contains(strings.ToLower(entries[i].Method), "zstd") {
+			m := strings.ToLower(entries[i].Method)
+			switch {
+			case strings.Contains(m, "zstd"):
 				codec = "zstd"
+			case strings.Contains(m, "bzip2"):
+				codec = "bzip2"
+			case strings.Contains(m, "lzma"):
+				codec = "lzma"
+			case strings.Contains(m, "xz"):
+				codec = "xz"
+			}
+			if codec != "deflate" {
 				break
 			}
 		}
 		return "zip", vfs.WriteOptions{CodecID: codec, Level: 6}
+	case fid == "7z":
+		codec := "lzma2"
+		for i := range min(len(entries), 64) {
+			m := strings.ToLower(entries[i].Method)
+			switch {
+			case strings.Contains(m, "lzma2"):
+				codec = "lzma2"
+			case strings.Contains(m, "lzma"):
+				codec = "lzma"
+			case strings.Contains(m, "zstd"):
+				codec = "zstd"
+			case strings.Contains(m, "brotli"):
+				codec = "brotli"
+			case strings.Contains(m, "bzip2"):
+				codec = "bzip2"
+			case strings.Contains(m, "deflate"):
+				codec = "deflate"
+			case strings.Contains(m, "lz4"):
+				codec = "lz4"
+			case strings.Contains(m, "copy") || strings.Contains(m, "store"):
+				codec = "store"
+			}
+			if codec != "lzma2" {
+				break
+			}
+		}
+		wOpts := vfs.WriteOptions{
+			CodecID:        codec,
+			Level:          5,
+			Solid:          caps.Topology == vfs.TopologySolidStream,
+			EncryptHeaders: caps.HeaderEncrypted,
+		}
+		if caps.HeaderEncrypted {
+			wOpts.Encryption = vfs.EncryptAES256
+		}
+		return "7z", wOpts
+	case fid == "wim":
+		codec := "xpress"
+		lvl := 5
+		for i := range min(len(entries), 32) {
+			if strings.Contains(strings.ToLower(entries[i].Method), "store") || strings.Contains(strings.ToLower(entries[i].Method), "none") {
+				codec, lvl = "store", 0
+				break
+			}
+		}
+		return "wim", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "cab":
+		codec := "mszip"
+		lvl := 6
+		for i := range min(len(entries), 32) {
+			if strings.Contains(strings.ToLower(entries[i].Method), "none") || strings.Contains(strings.ToLower(entries[i].Method), "store") {
+				codec, lvl = "store", 0
+				break
+			}
+		}
+		return "cab", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "iso":
+		return "iso", vfs.WriteOptions{}
 	case fid == "tar":
 		return "tar", vfs.WriteOptions{}
 	case strings.HasPrefix(fid, "tar."):
@@ -291,8 +351,8 @@ func (s *Session) CreateFolderInActive(
 
 	s.mu.RLock()
 	if len(s.layers) > 0 {
-		for i := range s.layers[0].Entries {
-			e := &s.layers[0].Entries[i]
+		for i := range s.layers[len(s.layers)-1].Entries {
+			e := &s.layers[len(s.layers)-1].Entries[i]
 			cp := strings.Trim(e.Path, "/")
 			if cp == cleanFolder {
 				if e.IsDir() {
@@ -394,8 +454,8 @@ func (s *Session) RenamePathInActive(
 
 	s.mu.RLock()
 	if len(s.layers) > 0 {
-		for i := range s.layers[0].Entries {
-			e := &s.layers[0].Entries[i]
+		for i := range s.layers[len(s.layers)-1].Entries {
+			e := &s.layers[len(s.layers)-1].Entries[i]
 			cp := strings.Trim(e.Path, "/")
 			if cp == "" || cp == cleanOld || strings.HasPrefix(cp, cleanOld+"/") {
 				continue
@@ -768,363 +828,7 @@ func (s *Session) rewriteActiveInPlace(
 	appendItems []sourceFileItem,
 	overrideWriteOpts *vfs.WriteOptions,
 ) error {
-	s.mu.RLock()
-	if len(s.layers) != 1 || s.layers[0].DiskPath == "" {
-		s.mu.RUnlock()
-		return fmt.Errorf("no writable root archive mounted")
-	}
-	cur := s.layers[0]
-	diskPath := cur.DiskPath
-	archName := cur.Name
-	reader := cur.Reader
-	caps := reader.Caps()
-	entries := slices.Clone(cur.Entries)
-	comment := reader.Comment()
-	s.mu.RUnlock()
-
-	if overrideComment != nil {
-		comment = *overrideComment
-	}
-
-	formatID, wOpts := inferRewriteFormat(diskPath, caps, entries)
-	if overrideWriteOpts != nil {
-		wOpts = *overrideWriteOpts
-		wOpts.Password = bytes.Clone(overrideWriteOpts.Password)
-	}
-	defer clear(wOpts.Password)
-
-	// Capture any password supplied during decryption so encrypted ZIP archives stay encrypted
-	// automatically during Add/Delete/Rename unless overrideWriteOpts explicitly changes encryption.
-	var capturedPwd []byte
-	var pwdMu sync.Mutex
-	wrappingPwd := func(pCtx context.Context, req vfs.PasswordRequest) ([]byte, error) {
-		if pwd == nil {
-			return nil, vfs.ErrPasswordRequired
-		}
-		p, err := pwd(pCtx, req)
-		if err == nil && len(p) > 0 {
-			pwdMu.Lock()
-			capturedPwd = append([]byte(nil), p...)
-			pwdMu.Unlock()
-		}
-		return p, err
-	}
-
-	var (
-		keepIDs  []vfs.EntryID
-		hdrByID  = make(map[vfs.EntryID]vfs.EntryHeader, len(entries))
-		totalRaw = extraBytes
-		hadCrypt bool
-	)
-	for i := range entries {
-		e := &entries[i]
-		if e.Flags&vfs.EntryFlagEncrypted != 0 {
-			hadCrypt = true
-		}
-		keep, newHdr := transform(e)
-		if !keep {
-			continue
-		}
-		keepIDs = append(keepIDs, e.ID)
-		hdrByID[e.ID] = newHdr
-		if e.UncompressedSize > 0 {
-			totalRaw += e.UncompressedSize
-		}
-	}
-
-	allowRawCopy := overrideWriteOpts == nil
-	hasRegularAppend := false
-	for i := range appendItems {
-		if appendItems[i].hdr.Mode.IsRegular() {
-			hasRegularAppend = true
-			break
-		}
-	}
-
-	// If existing ZIP entries were encrypted and we must either re-encrypt (overrideWriteOpts != nil)
-	// or encrypt newly appended regular files, request and verify the password up-front (up to 32 attempts)
-	// so newly appended files never mix a mismatched password with raw-copied existing entries.
-	if overrideWriteOpts == nil && formatID == "zip" && hadCrypt && len(wOpts.Password) == 0 && hasRegularAppend {
-		sampleID := vfs.EntryID(0)
-		samplePath := ""
-		hasSample := false
-		for i := range entries {
-			if entries[i].Flags&vfs.EntryFlagEncrypted != 0 && entries[i].Mode.IsRegular() {
-				sampleID = entries[i].ID
-				samplePath = entries[i].Path
-				hasSample = true
-				break
-			}
-		}
-		var verifiedPwd []byte
-		const maxPwdVerifyAttempts = 32
-		for attempt := 1; attempt <= maxPwdVerifyAttempts; attempt++ {
-			p, pErr := wrappingPwd(ctx, vfs.PasswordRequest{
-				ArchiveName: archName,
-				EntryPath:   samplePath,
-				Attempt:     attempt,
-				Scope:       vfs.PasswordForEntry,
-			})
-			if pErr != nil {
-				return pErr
-			}
-			if !hasSample {
-				verifiedPwd = p
-				break
-			}
-			ok, vErr := verifyLocalZipPassword(ctx, diskPath, sampleID, p)
-			if vErr != nil && !errors.Is(vErr, vfs.ErrInvalidPassword) && !errors.Is(vErr, vfs.ErrPasswordRequired) {
-				clear(p)
-				return vErr
-			}
-			if ok {
-				verifiedPwd = p
-				break
-			}
-			clear(p)
-			if attempt == maxPwdVerifyAttempts {
-				return vfs.ErrInvalidPassword
-			}
-		}
-		wOpts.Encryption = vfs.EncryptAES256
-		wOpts.Password = verifiedPwd
-	}
-
-	targetDiskPath := diskPath
-	if resolved, rErr := filepath.EvalSymlinks(diskPath); rErr == nil && resolved != "" {
-		targetDiskPath = resolved
-	}
-	dir := filepath.Dir(targetDiskPath)
-	tmpFile, err := os.CreateTemp(dir, ".packvector-mutate-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	totalItems := len(keepIDs) + len(appendItems)
-	s.telemetry.BeginTask(max(totalRaw, 1), int64(max(totalItems, 1)))
-	defer s.telemetry.EndTask()
-
-	aw, err := vfs.DefaultRegistry.Create(ctx, formatID, tmpFile, wOpts)
-	if err != nil {
-		return err
-	}
-	if comment != "" {
-		_ = aw.SetComment(comment)
-	}
-
-	sink := &streamRewriteSink{
-		aw:         aw,
-		hdrByID:    hdrByID,
-		archName:   archName,
-		totalBytes: max(totalRaw, 1),
-		totalItems: max(totalItems, 1),
-		tel:        s.telemetry,
-		onProg:     onProg,
-	}
-	if len(keepIDs) > 0 {
-		rawCopier, canRawCopy := aw.(vfs.RawEntryCopier)
-		if allowRawCopy && canRawCopy {
-			var fallbackIDs []vfs.EntryID
-			for _, id := range keepIDs {
-				if err := ctx.Err(); err != nil {
-					_ = aw.Close()
-					return err
-				}
-				hdr := hdrByID[id]
-				copied, rawB, rErr := rawCopier.CopyEntryRaw(ctx, reader, id, hdr)
-				if rErr != nil {
-					_ = aw.Close()
-					return rErr
-				}
-				if copied {
-					sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
-				} else {
-					fallbackIDs = append(fallbackIDs, id)
-				}
-			}
-			if len(fallbackIDs) > 0 {
-				if err := reader.ExtractBatch(ctx, fallbackIDs, sink); err != nil {
-					_ = aw.Close()
-					return err
-				}
-			}
-		} else if bw, ok := aw.(vfs.BatchArchiveWriter); ok && reader.Caps().Topology == vfs.TopologyRandomAccess {
-			batchCh := make(chan vfs.BatchItem, min(len(keepIDs), 128))
-			go func() {
-				defer close(batchCh)
-				for _, id := range keepIDs {
-					entryID := id
-					hdr := hdrByID[entryID]
-					var openFn func(context.Context) (io.ReadCloser, error)
-					if hdr.Mode.IsRegular() {
-						openFn = func(c context.Context) (io.ReadCloser, error) {
-							return reader.OpenEntry(c, entryID)
-						}
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case batchCh <- vfs.BatchItem{Header: hdr, Open: openFn}:
-					}
-				}
-			}()
-			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
-				sink.addProgress(rawDelta, 1, "Processing across CPU cores...")
-			}); err != nil {
-				_ = aw.Close()
-				return err
-			}
-		} else {
-			if err := reader.ExtractBatch(ctx, keepIDs, sink); err != nil {
-				_ = aw.Close()
-				return err
-			}
-		}
-	}
-
-	if len(appendItems) > 0 {
-		if bw, ok := aw.(vfs.BatchArchiveWriter); ok {
-			batchCh := make(chan vfs.BatchItem, min(len(appendItems), 128))
-			go func() {
-				defer close(batchCh)
-				for _, it := range appendItems {
-					itemCopy := it
-					var openFn func(context.Context) (io.ReadCloser, error)
-					if itemCopy.hasMem && itemCopy.hdr.Mode.IsRegular() {
-						data := itemCopy.memData
-						openFn = func(_ context.Context) (io.ReadCloser, error) {
-							return io.NopCloser(bytes.NewReader(data)), nil
-						}
-					} else if itemCopy.diskPath != "" && itemCopy.hdr.Mode.IsRegular() {
-						openFn = func(_ context.Context) (io.ReadCloser, error) {
-							return os.Open(itemCopy.diskPath)
-						}
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case batchCh <- vfs.BatchItem{Header: itemCopy.hdr, Open: openFn}:
-					}
-				}
-			}()
-			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
-				sink.addProgress(rawDelta, 1, "Appending across CPU cores...")
-			}); err != nil {
-				_ = aw.Close()
-				return err
-			}
-		} else {
-			buf := vfs.GetLargeBuf()
-			for _, item := range appendItems {
-				if err := ctx.Err(); err != nil {
-					vfs.PutLargeBuf(buf)
-					_ = aw.Close()
-					return err
-				}
-				ew, cErr := aw.CreateEntry(ctx, item.hdr)
-				if cErr != nil {
-					vfs.PutLargeBuf(buf)
-					_ = aw.Close()
-					return cErr
-				}
-				if item.hasMem && item.hdr.Mode.IsRegular() {
-					n, wErr := ew.Write(item.memData)
-					if wErr != nil {
-						_ = ew.Close()
-						vfs.PutLargeBuf(buf)
-						_ = aw.Close()
-						return wErr
-					}
-					sink.addProgress(int64(n), 1, "Updating "+path.Base(item.hdr.Path)+"...")
-				} else if item.diskPath != "" && item.hdr.Mode.IsRegular() {
-					sf, oErr := os.Open(item.diskPath)
-					if oErr != nil {
-						_ = ew.Close()
-						vfs.PutLargeBuf(buf)
-						_ = aw.Close()
-						return oErr
-					}
-					n, cpErr := io.CopyBuffer(ew, sf, buf)
-					_ = sf.Close()
-					if cpErr != nil {
-						_ = ew.Close()
-						vfs.PutLargeBuf(buf)
-						_ = aw.Close()
-						return cpErr
-					}
-					sink.addProgress(n, 1, "Appending "+path.Base(item.hdr.Path)+"...")
-				} else {
-					sink.addProgress(0, 1, "Updating directory structure...")
-				}
-				if err := ew.Close(); err != nil {
-					vfs.PutLargeBuf(buf)
-					_ = aw.Close()
-					return err
-				}
-			}
-			vfs.PutLargeBuf(buf)
-		}
-	}
-
-	if err := aw.Close(); err != nil {
-		return err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-
-	// Preserve original file permissions when possible.
-	if origInfo, stErr := os.Stat(targetDiskPath); stErr == nil {
-		_ = os.Chmod(tmpPath, origInfo.Mode().Perm())
-	}
-
-	// Remount the updated archive cleanly with any known password (and recover original on rename failure).
-	remountPwd := wrappingPwd
-	if len(wOpts.Password) > 0 {
-		known := append([]byte(nil), wOpts.Password...)
-		remountPwd = func(pCtx context.Context, req vfs.PasswordRequest) ([]byte, error) {
-			if req.Attempt == 1 {
-				return known, nil
-			}
-			return wrappingPwd(pCtx, req)
-		}
-	} else {
-		pwdMu.Lock()
-		known := append([]byte(nil), capturedPwd...)
-		pwdMu.Unlock()
-		if len(known) > 0 {
-			remountPwd = func(pCtx context.Context, req vfs.PasswordRequest) ([]byte, error) {
-				if req.Attempt == 1 {
-					return known, nil
-				}
-				return wrappingPwd(pCtx, req)
-			}
-		}
-	}
-
-	// Release active OS file handle before atomic rename (required on Windows, clean on Unix).
-	s.mu.Lock()
-	_ = s.closeFromLocked(0)
-	s.mu.Unlock()
-
-	if err := os.Rename(tmpPath, targetDiskPath); err != nil {
-		_ = s.OpenRootFileWithProgress(context.WithoutCancel(ctx), diskPath, remountPwd, nil)
-		return err
-	}
-	cleanupTmp = false
-
-	return s.OpenRootFileWithProgress(context.WithoutCancel(ctx), diskPath, remountPwd, onProg)
+	return s.rewriteLayeredInPlace(ctx, pwd, onProg, extraBytes, overrideComment, transform, appendItems, overrideWriteOpts)
 }
 
 func verifyLocalZipPassword(ctx context.Context, diskPath string, entryID vfs.EntryID, pwd []byte) (bool, error) {
@@ -1478,8 +1182,9 @@ func (s *Session) MovePathsInActive(
 	// Verify target paths do not collide with unmoved entries.
 	s.mu.RLock()
 	if len(s.layers) > 0 {
-		for i := range s.layers[0].Entries {
-			cp := strings.Trim(s.layers[0].Entries[i].Path, "/")
+		topEntries := s.layers[len(s.layers)-1].Entries
+		for i := range topEntries {
+			cp := strings.Trim(topEntries[i].Path, "/")
 			if cp == "" {
 				continue
 			}

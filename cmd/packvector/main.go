@@ -25,6 +25,7 @@ import (
 	"github.com/scriptk1d/packvector/internal/cli"
 	"github.com/scriptk1d/packvector/internal/engine"
 	"github.com/scriptk1d/packvector/internal/i18n"
+	"github.com/scriptk1d/packvector/internal/platform"
 	"github.com/scriptk1d/packvector/internal/security"
 	pvui "github.com/scriptk1d/packvector/internal/ui"
 	"github.com/scriptk1d/packvector/pkg/updater"
@@ -52,6 +53,7 @@ func main() {
 	extractTo := flag.Bool("extract-to", false, "open archive and immediately prompt for extraction destination folder")
 	initialView := flag.String("view", pvui.ViewBrowser, "initial workspace view (browser, structure, audit, settings)")
 	shotsDir := flag.String("screenshots", "", "render UI verification screenshots into directory and exit")
+	newWin := flag.Bool("new-window", false, "launch a dedicated window instead of forwarding arguments to an existing instance")
 	flag.Parse()
 
 	if *shotsDir != "" {
@@ -76,6 +78,27 @@ func main() {
 		return
 	}
 
+	if !*newWin && *shotsDir == "" && !*hudMode && !*packHud {
+		ipcMsg := platform.IPCMessage{
+			Action: "focus",
+			View:   *initialView,
+		}
+		switch {
+		case *packDialog && flag.NArg() > 0:
+			ipcMsg.Action = "pack-dialog"
+			ipcMsg.Paths = flag.Args()
+		case *extractTo && flag.NArg() > 0:
+			ipcMsg.Action = "extract-to"
+			ipcMsg.Paths = []string{flag.Arg(0)}
+		case flag.NArg() > 0:
+			ipcMsg.Action = "open"
+			ipcMsg.Paths = []string{flag.Arg(0)}
+		}
+		if platform.TrySendIPC("", ipcMsg) {
+			return
+		}
+	}
+
 	wb := pvui.NewWorkbench(archiveArg, *initialView)
 	if *packDialog && flag.NArg() > 0 {
 		wb.QueueInitialPackPaths(flag.Args())
@@ -84,6 +107,11 @@ func main() {
 	}
 	wb.EnableDiskSettingsPersistence("")
 	defer wb.Close()
+	if !*newWin && *shotsDir == "" && !*hudMode && !*packHud {
+		if ipcSrv, ipcErr := platform.StartIPCServer("", wb.HandleIPCMessage); ipcErr == nil && ipcSrv != nil {
+			defer ipcSrv.Close()
+		}
+	}
 
 	mygo.App.OnReady(func() {
 		appicon.BootstrapAppIcon()

@@ -24,8 +24,12 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
 
 	_ "github.com/scriptk1d/packvector/pkg/format/ar"
+	_ "github.com/scriptk1d/packvector/pkg/format/cab"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
+	_ "github.com/scriptk1d/packvector/pkg/format/iso"
+	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
+	_ "github.com/scriptk1d/packvector/pkg/format/wim"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )
 
@@ -471,5 +475,203 @@ func TestUpdateEntryBytesInActiveZipAndTarZst(t *testing.T) {
 				t.Fatalf("updated binary mismatch (%s): err=%v got=%x", ext, err, gotBin)
 			}
 		})
+	}
+}
+
+func Test7zInPlaceMutationsAndEncryption(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "alpha.txt"), []byte("alpha 7z content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "beta.txt"), []byte("beta 7z content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	arcPath := filepath.Join(tmp, "archive.7z")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: arcPath,
+		Inputs:     []string{srcDir},
+		WriteOpts:  vfs.WriteOptions{CodecID: "lzma2", Level: 5, Solid: true},
+	}); err != nil {
+		t.Fatalf("pack .7z: %v", err)
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, arcPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	writable, fid, reason := sess.CanMutateInPlace()
+	if !writable || fid != "7z" {
+		t.Fatalf("expected 7z writable in-place, got writable=%v fid=%q reason=%q", writable, fid, reason)
+	}
+
+	extra := filepath.Join(tmp, "gamma.txt")
+	if err := os.WriteFile(extra, []byte("gamma appended"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.AddPathsToActive(ctx, "src", []string{extra}, nil, nil); err != nil {
+		t.Fatalf("AddPathsToActive 7z: %v", err)
+	}
+	if err := sess.UpdateEntryBytesInActive(ctx, "src/alpha.txt", []byte("alpha 7z UPDATED"), nil, nil); err != nil {
+		t.Fatalf("UpdateEntryBytesInActive 7z: %v", err)
+	}
+	if _, err := sess.RenamePathInActive(ctx, "src/sub/beta.txt", "beta_renamed.txt", nil, nil); err != nil {
+		t.Fatalf("RenamePathInActive 7z: %v", err)
+	}
+
+	// Encrypt existing .7z in-place with header encryption enabled, then append another file preserving encryption!
+	secret := []byte("sevenz-in-place-pwd")
+	_, err := sess.ConvertOrEncryptActive(ctx, engine.ConvertArchiveJob{
+		InPlace:  true,
+		FormatID: "7z",
+		WriteOpts: vfs.WriteOptions{
+			CodecID:        "lzma2",
+			Level:          5,
+			Solid:          true,
+			Encryption:     vfs.EncryptAES256,
+			EncryptHeaders: true,
+			Password:       secret,
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ConvertOrEncryptActive InPlace 7z: %v", err)
+	}
+
+	info, ok := sess.InspectPhysicalInfo(false)
+	if !ok || !info.HeaderEncrypted {
+		t.Fatalf("expected 7z HeaderEncrypted=true after in-place encrypt, got %+v", info)
+	}
+
+	delta := filepath.Join(tmp, "delta.txt")
+	if err := os.WriteFile(delta, []byte("delta under existing header encryption"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.AddPathsToActive(ctx, "src", []string{delta}, vfs.StaticPassword(string(secret)), nil); err != nil {
+		t.Fatalf("AddPathsToActive on header-encrypted 7z: %v", err)
+	}
+
+	verify := engine.NewSession()
+	defer verify.Close()
+	if err := verify.OpenRootFile(ctx, arcPath, vfs.StaticPassword(string(secret))); err != nil {
+		t.Fatalf("reopen encrypted 7z: %v", err)
+	}
+	vInfo, ok := verify.InspectPhysicalInfo(false)
+	if !ok || !vInfo.HeaderEncrypted {
+		t.Fatalf("header encryption lost after mutation: %+v", vInfo)
+	}
+	eUpd, ok := verify.FindEntryByPath("src/alpha.txt")
+	if !ok {
+		t.Fatal("missing src/alpha.txt")
+	}
+	gotUpd, _, _, err := verify.ReadEntryPreviewWithLimit(ctx, eUpd.ID, 4096)
+	if err != nil || string(gotUpd) != "alpha 7z UPDATED" {
+		t.Fatalf("7z updated content mismatch: err=%v got=%q", err, string(gotUpd))
+	}
+	if _, ok := verify.FindEntryByPath("src/sub/beta_renamed.txt"); !ok {
+		t.Fatal("missing renamed src/sub/beta_renamed.txt in 7z")
+	}
+	if _, ok := verify.FindEntryByPath("src/delta.txt"); !ok {
+		t.Fatal("missing appended src/delta.txt in encrypted 7z")
+	}
+}
+
+func TestNestedArchiveInPlaceCommitBackflow(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	// Build inner.7z -> outer.zip on disk.
+	innerSrc := filepath.Join(tmp, "inner_src")
+	if err := os.MkdirAll(innerSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(innerSrc, "config.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	innerPath := filepath.Join(tmp, "inner.7z")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: innerPath,
+		Inputs:     []string{filepath.Join(innerSrc, "config.txt")},
+		WriteOpts:  vfs.WriteOptions{CodecID: "lzma2", Level: 5, Solid: true},
+	}); err != nil {
+		t.Fatalf("pack inner.7z: %v", err)
+	}
+
+	outerPath := filepath.Join(tmp, "outer.zip")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: outerPath,
+		Inputs:     []string{innerPath},
+		WriteOpts:  vfs.WriteOptions{CodecID: "deflate", Level: 6},
+	}); err != nil {
+		t.Fatalf("pack outer.zip: %v", err)
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, outerPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	eInner, ok := sess.FindEntryByPath("inner.7z")
+	if !ok {
+		t.Fatal("missing inner.7z inside outer.zip")
+	}
+	if err := sess.DrillIntoNested(ctx, eInner.ID, nil); err != nil {
+		t.Fatalf("DrillIntoNested(inner.7z): %v", err)
+	}
+
+	writable, fid, reason := sess.CanMutateInPlace()
+	if !writable || fid != "7z" {
+		t.Fatalf("expected nested inner.7z writable, got writable=%v fid=%q reason=%q", writable, fid, reason)
+	}
+
+	// Mutate inside the drilled inner.7z (update config.txt + add note.txt).
+	if err := sess.UpdateEntryBytesInActive(ctx, "config.txt", []byte("v2_nested_committed\n"), nil, nil); err != nil {
+		t.Fatalf("UpdateEntryBytesInActive nested: %v", err)
+	}
+	noteFile := filepath.Join(tmp, "note.txt")
+	if err := os.WriteFile(noteFile, []byte("nested note persisted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.AddPathsToActive(ctx, "", []string{noteFile}, nil, nil); err != nil {
+		t.Fatalf("AddPathsToActive nested: %v", err)
+	}
+
+	// Active layer must still be the re-drilled inner.7z containing both updates.
+	if _, _, stack, ok := sess.ActiveLayerMeta(); !ok || len(stack) != 2 || stack[1] != "inner.7z" {
+		t.Fatalf("expected active layer stack [outer.zip inner.7z], got %v (ok=%v)", stack, ok)
+	}
+	if _, ok := sess.FindEntryByPath("note.txt"); !ok {
+		t.Fatal("missing note.txt in re-drilled inner.7z")
+	}
+
+	// Reopen outer.zip from scratch in a fresh Session and verify outer.zip holds the committed inner.7z!
+	fresh := engine.NewSession()
+	defer fresh.Close()
+	if err := fresh.OpenRootFile(ctx, outerPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	fe, ok := fresh.FindEntryByPath("inner.7z")
+	if !ok {
+		t.Fatal("outer.zip missing inner.7z after commit-backflow")
+	}
+	if err := fresh.DrillIntoNested(ctx, fe.ID, nil); err != nil {
+		t.Fatalf("fresh DrillIntoNested(inner.7z): %v", err)
+	}
+	cfgE, ok := fresh.FindEntryByPath("config.txt")
+	if !ok {
+		t.Fatal("fresh inner.7z missing config.txt")
+	}
+	gotCfg, _, _, err := fresh.ReadEntryPreviewWithLimit(ctx, cfgE.ID, 4096)
+	if err != nil || string(gotCfg) != "v2_nested_committed\n" {
+		t.Fatalf("nested backflow content mismatch: err=%v got=%q", err, string(gotCfg))
+	}
+	if _, ok := fresh.FindEntryByPath("note.txt"); !ok {
+		t.Fatal("fresh inner.7z missing note.txt after commit-backflow")
 	}
 }

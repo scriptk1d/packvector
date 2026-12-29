@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	s "github.com/egoist/mygo/style"
+	mytransfer "github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
 
@@ -218,7 +219,16 @@ func (wb *Workbench) RenderRootView() {
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyO, func() { wb.TriggerNativeOpenArchive() })
-	ui.Shortcut(ui.Cmd, ui.KeyW, func() { wb.CloseActiveArchive() })
+	ui.Shortcut(ui.Cmd, ui.KeyW, func() {
+		if wb.TabCount() > 1 {
+			wb.CloseTab(wb.ActiveTabIndex.Peek())
+		} else {
+			wb.CloseActiveArchive()
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyT, func() { wb.NewTab("") })
+	ui.Shortcut(ui.Cmd|ui.Alt, ui.KeyT, func() { wb.NewTab("") })
+	ui.Shortcut(0, ui.KeyF3, func() { wb.ToggleDualPane() })
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() { wb.PackModal.Set(true) })
 	ui.Shortcut(ui.Cmd, ui.KeyE, func() { wb.TriggerExtractToFolder() })
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyE, func() { wb.OpenExtractOptionsModal(nil) })
@@ -489,6 +499,7 @@ func (wb *Workbench) RenderRootView() {
 			})
 
 			wb.renderUnifiedTopToolbar()
+			wb.renderArchiveTabStrip()
 			wb.renderTopActivityProgressStrip()
 
 			// Main composable split + floating window host viewport
@@ -503,6 +514,11 @@ func (wb *Workbench) RenderRootView() {
 				ui.Dynamic(func() {
 					_ = wb.ArchiveEpoch.Get()
 					activePreset := wb.ActiveView.Get()
+					dualPane := activePreset == ViewBrowser && wb.DualPaneEnabled.Get()
+					if dualPane {
+						wb.renderDualPaneBrowserWorkspace()
+						return
+					}
 					if !wb.Session.HasActive() && activePreset != ViewAudit && activePreset != ViewSettings {
 						wb.renderWelcomeDropCanvas()
 						return
@@ -2311,11 +2327,16 @@ func (wb *Workbench) renderEntryTablePane() {
 			Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).
 			Children(func() {
 				ui.Dynamic(func() {
-					if len(sortedRowsMemo.Get()) == 0 {
+					rows := sortedRowsMemo.Get()
+					if len(rows) == 0 {
 						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							ui.Text(func() string { return wb.t("table.empty") }).
 								Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 						})
+						return
+					}
+					if wb.BrowserViewMode.Get() == "grid" {
+						wb.renderEntryGridViewport(rows)
 						return
 					}
 
@@ -2380,6 +2401,10 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 		PopoverMenu(func(m *ui.Menu) {
 			applySquareMenuTheme(m)
 			wb.populateFileRowContextMenu(m, r)
+		}).
+		DragStartDistance(6).
+		DragDataFrom(func() mytransfer.Data {
+			return wb.DragDataForRow(r)
 		}).
 		OnClick(func() {
 			wb.SplitTree.ActivePaneID.Set(PaneFiles)
@@ -2833,9 +2858,15 @@ func (wb *Workbench) mountCommandPalette() {
 			},
 			{
 				ID:       "archive.recovery_record",
-				Title:    "Archive: Protect & Repair Recovery Record (.pvrec)...",
-				Keywords: "recovery record reed solomon repair protect simd pvrec",
+				Title:    "Archive: Protect & Repair Recovery Record (.pvrec / .par2)...",
+				Keywords: "recovery record reed solomon repair protect simd pvrec par2",
 				OnSelect: func() { wb.OpenRecoveryModal() },
+			},
+			{
+				ID:       "archive.salvage",
+				Title:    "Archive: Salvage Damaged Archive (Local Header Scan)...",
+				Keywords: "salvage repair corrupt truncated zip local header recover",
+				OnSelect: func() { wb.OpenSalvageModal("") },
 			},
 			{
 				ID:       "archive.extract_options",

@@ -48,6 +48,7 @@ func (wb *Workbench) renderWinRARAndSecurityModals() {
 	wb.renderGlobalSearchModal()
 	wb.renderArchiveDiffModal()
 	wb.renderRecoveryModal()
+	wb.renderSalvageModal()
 	wb.renderBenchModal()
 	wb.renderAboutModal()
 }
@@ -104,24 +105,30 @@ func (wb *Workbench) renderEncryptConvertModal() {
 									renderSquareSegmented([]input.SegmentOption{
 										{Key: "zip", Label: wb.tPeek("enc.fmt.zip")},
 										{Key: "zip.zst", Label: wb.tPeek("enc.fmt.zip_zst")},
+										{Key: "7z", Label: ".7z (LZMA2)"},
 										{Key: "tar.zst", Label: ".tar.zst"},
 										{Key: "tar.xz", Label: ".tar.xz"},
 										{Key: "tar.gz", Label: ".tar.gz"},
 									}, wb.EncryptFormat, func(fmtKey string) {
-										if !strings.HasPrefix(fmtKey, "zip") {
+										if !strings.HasPrefix(fmtKey, "zip") && fmtKey != "7z" {
 											wb.EncryptEnablePwd.Set(false)
 											wb.EncryptInPlace.Set(false)
+										} else {
+											w, fid, _ := wb.Session.CanMutateInPlace()
+											if !w || (fid == "zip" && !strings.HasPrefix(fmtKey, "zip")) || (fid == "7z" && fmtKey != "7z") {
+												wb.EncryptInPlace.Set(false)
+											}
 										}
 									})
 								})
 
-								// In-place vs Save As New File (when active archive is already a writable .zip on disk)
+								// In-place vs Save As New File (when active archive is already a writable .zip or .7z on disk)
 								ui.Dynamic(func() {
 									_ = wb.ArchiveEpoch.Get()
 									writable, fid, _ := wb.Session.CanMutateInPlace()
 									fmtChoice := wb.EncryptFormat.Get()
 									splitChoice := wb.EncryptSplitSize.Get()
-									canInPlace := writable && fid == "zip" && strings.HasPrefix(fmtChoice, "zip") && (splitChoice == "0" || splitChoice == "")
+									canInPlace := writable && ((fid == "zip" && strings.HasPrefix(fmtChoice, "zip")) || (fid == "7z" && fmtChoice == "7z")) && (splitChoice == "0" || splitChoice == "")
 									if canInPlace {
 										ui.Row().Style(
 											s.Width(s.Fill), s.Padding(8, 10), s.Align(s.Center), s.Justify(s.SpaceBetween),
@@ -134,6 +141,16 @@ func (wb *Workbench) renderEncryptConvertModal() {
 													Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 											})
 											renderSquareSwitch(wb.EncryptInPlace, wb.tPeek("enc.inplace.switch"), nil)
+										})
+									}
+									if fmtChoice == "7z" && wb.EncryptSolid != nil {
+										ui.Row().Style(
+											s.Width(s.Fill), s.Padding(8, 10), s.Align(s.Center), s.Justify(s.SpaceBetween),
+											s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+										).Children(func() {
+											ui.Text(wb.tPeek("pack.preset.7z")).
+												Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+											renderSquareSwitch(wb.EncryptSolid, wb.tPeek("pack.solid_7z"), nil)
 										})
 									}
 								})
@@ -169,8 +186,9 @@ func (wb *Workbench) renderEncryptConvertModal() {
 
 								// AES-256 Password Section
 								ui.Dynamic(func() {
-									isZip := strings.HasPrefix(wb.EncryptFormat.Get(), "zip")
-									if !isZip {
+									fmtChoice := wb.EncryptFormat.Get()
+									isEncCapable := strings.HasPrefix(fmtChoice, "zip") || fmtChoice == "7z"
+									if !isEncCapable {
 										ui.Text(wb.tPeek("enc.zip_only_note")).
 											Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 										return
@@ -182,7 +200,12 @@ func (wb *Workbench) renderEncryptConvertModal() {
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 											ui.Text(wb.tPeek("enc.pwd_section")).
 												Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-											renderSquareSwitch(wb.EncryptEnablePwd, wb.tPeek("enc.pwd_switch"), nil)
+											ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+												if fmtChoice == "7z" && wb.EncryptEnablePwd.Get() && wb.EncryptHeaders != nil {
+													renderSquareSwitch(wb.EncryptHeaders, wb.tPeek("pack.encrypt_headers_7z"), nil)
+												}
+												renderSquareSwitch(wb.EncryptEnablePwd, wb.tPeek("enc.pwd_switch"), nil)
+											})
 										})
 										if wb.EncryptEnablePwd.Get() {
 											ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {

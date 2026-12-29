@@ -63,7 +63,7 @@ func (wb *Workbench) LocateSearchMatch(m engine.SearchMatch, openPreview bool) {
 
 func (wb *Workbench) extractSearchMatches(matches []engine.SearchMatch) {
 	if len(matches) == 0 {
-		wb.ToastMgr.Push("No Matches", "Adjust search query or filters before extracting", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.no_matches"), wb.tPeek("toast.no_matches_msg"), feedback.ToneWarning)
 		return
 	}
 	keys := make([]string, 0, len(matches))
@@ -535,7 +535,7 @@ func (wb *Workbench) closeDiffSessionB() {
 // and displays an in-memory structural + line-level diff against the active archive.
 func (wb *Workbench) TriggerCompareWithArchive() {
 	if !wb.Session.HasActive() {
-		wb.ToastMgr.Push("No Active Archive", "Open a base archive first before comparing", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.no_active_archive"), wb.tPeek("toast.no_active_archive_msg"), feedback.ToneWarning)
 		return
 	}
 	if wb.PickOpenArchive == nil {
@@ -555,7 +555,7 @@ func (wb *Workbench) TriggerCompareWithArchive() {
 // CompareActiveWithFile mounts pathB in a secondary Session off the UI thread and opens the Archive Diff modal.
 func (wb *Workbench) CompareActiveWithFile(pathB string) {
 	if !wb.Session.HasActive() {
-		wb.ToastMgr.Push("No Active Archive", "Open a base archive first before comparing", feedback.ToneWarning)
+		wb.ToastMgr.Push(wb.tPeek("toast.no_active_archive"), wb.tPeek("toast.no_active_archive_msg"), feedback.ToneWarning)
 		return
 	}
 

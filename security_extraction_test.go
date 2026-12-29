@@ -25,6 +25,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/cab"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
+	_ "github.com/scriptk1d/packvector/pkg/format/wim"
 	_ "github.com/scriptk1d/packvector/pkg/format/xar"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )

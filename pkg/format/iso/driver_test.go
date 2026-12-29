@@ -7,8 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"io/fs"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -148,5 +151,172 @@ func TestISO9660JolietAndRockRidge(t *testing.T) {
 	defer ar2.Close()
 	if len(ar2.Entries()) != 1 || ar2.Entries()[0].Path != "Joliet_Unicode_File.txt" {
 		t.Fatalf("expected Joliet filename Joliet_Unicode_File.txt, got %+v", ar2.Entries())
+	}
+}
+
+func TestISOWriteRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	drv := Driver{}
+	caps, ok := drv.WriterCaps()
+	if !ok || caps.FormatID != "iso" {
+		t.Fatalf("unexpected ISO WriterCaps: ok=%v caps=%+v", ok, caps)
+	}
+
+	var out bytes.Buffer
+	w, err := drv.Create(ctx, &out, vfs.WriteOptions{})
+	if err != nil {
+		t.Fatalf("Create ISO: %v", err)
+	}
+	if sw, ok := w.(interface{ SetComment(string) error }); ok {
+		_ = sw.SetComment("PV_ISO_WRITE")
+	}
+
+	mtime := time.Date(2025, 6, 15, 12, 30, 0, 0, time.UTC)
+	uniName := "docs/caf\u00e9-\u03b1\u03b2.txt"
+	files := map[string]struct {
+		body []byte
+		mode fs.FileMode
+	}{
+		"README.md":            {body: []byte("hello iso world\n"), mode: 0o644},
+		"bin/tool.sh":          {body: bytes.Repeat([]byte("#!/bin/sh\necho ok\n"), 200), mode: 0o755},
+		"nested/deep/empty.db": {body: nil, mode: 0o600},
+		uniName:                {body: []byte("unicode joliet & rock ridge payload"), mode: 0o644},
+	}
+
+	// Add enough entries in one directory to cross a 2048-byte sector boundary cleanly.
+	for i := range 45 {
+		name := fmt.Sprintf("many/entry_%03d_with_longer_rock_ridge_filename.dat", i)
+		files[name] = struct {
+			body []byte
+			mode fs.FileMode
+		}{
+			body: []byte(fmt.Sprintf("payload-%03d", i)),
+			mode: 0o644,
+		}
+	}
+
+	for name, spec := range files {
+		wc, cErr := w.CreateEntry(ctx, vfs.EntryHeader{
+			Path:             name,
+			UncompressedSize: int64(len(spec.body)),
+			Mode:             spec.mode,
+			ModTime:          mtime,
+		})
+		if cErr != nil {
+			t.Fatalf("CreateEntry(%s): %v", name, cErr)
+		}
+		if len(spec.body) > 0 {
+			if _, wErr := wc.Write(spec.body); wErr != nil {
+				t.Fatalf("Write(%s): %v", name, wErr)
+			}
+		}
+		if clErr := wc.Close(); clErr != nil {
+			t.Fatalf("Close(%s): %v", name, clErr)
+		}
+	}
+
+	// Add symlink entry.
+	symWC, err := w.CreateEntry(ctx, vfs.EntryHeader{
+		Path:       "bin/current-tool",
+		Mode:       fs.ModeSymlink | 0o777,
+		LinkTarget: "tool.sh",
+		ModTime:    mtime,
+	})
+	if err != nil {
+		t.Fatalf("CreateEntry(symlink): %v", err)
+	}
+	_ = symWC.Close()
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close ISO writer: %v", err)
+	}
+
+	raw := out.Bytes()
+	r := bytes.NewReader(raw)
+	if sc := drv.Probe(ctx, vfs.BuildProbeContext("out.iso", int64(len(raw)), r)); sc != 100 {
+		t.Fatalf("expected ISO probe 100, got %d", sc)
+	}
+
+	ar, err := drv.Open(ctx, r, vfs.OpenOptions{Name: "out.iso", Size: int64(len(raw))})
+	if err != nil {
+		t.Fatalf("Open written ISO: %v", err)
+	}
+	defer ar.Close()
+
+	if ar.Comment() != "PV_ISO_WRITE" {
+		t.Fatalf("unexpected volume label %q", ar.Comment())
+	}
+
+	byPath := make(map[string]vfs.Entry)
+	for _, e := range ar.Entries() {
+		byPath[e.Path] = e
+	}
+
+	for name, spec := range files {
+		e, ok := byPath[name]
+		if !ok {
+			t.Fatalf("missing written entry %q", name)
+		}
+		if e.UncompressedSize != int64(len(spec.body)) {
+			t.Fatalf("entry %q size = %d, want %d", name, e.UncompressedSize, len(spec.body))
+		}
+		if e.Mode.Perm() != spec.mode.Perm() {
+			t.Fatalf("entry %q perm = %o, want %o", name, e.Mode.Perm(), spec.mode.Perm())
+		}
+		rc, oErr := ar.OpenEntry(ctx, e.ID)
+		if oErr != nil {
+			t.Fatalf("OpenEntry(%s): %v", name, oErr)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, spec.body) {
+			t.Fatalf("content mismatch for %q", name)
+		}
+	}
+
+	sym, ok := byPath["bin/current-tool"]
+	if !ok || !sym.IsSymlink() || sym.LinkTarget != "tool.sh" {
+		t.Fatalf("unexpected symlink entry: ok=%v entry=%+v", ok, sym)
+	}
+
+	// Verify SVD Joliet descriptor at sector 17 carries UTF-16BE escape & root directory.
+	if string(raw[17*2048+88:17*2048+91]) != "%/E" {
+		t.Fatalf("missing Joliet SVD %%/E signature at sector 17")
+	}
+
+	// Verify the Joliet tree independently by clearing Rock Ridge signatures from PVD root record sector.
+	jolImg := append([]byte(nil), raw...)
+	pvdRootLBA := binary.LittleEndian.Uint32(jolImg[16*2048+156+2 : 16*2048+156+6])
+	secStart := int(pvdRootLBA) * 2048
+	// Truncate root "." system use area to mark PVD root as plain ISO 9660 (forcing Joliet SVD path).
+	rec0Len := int(jolImg[secStart])
+	if rec0Len > 34 {
+		// Shift ".." record or zero SUSP bytes in root "." sector
+		for i := 34; i < rec0Len; i++ {
+			jolImg[secStart+i] = 0
+		}
+	}
+	arJol, jErr := drv.Open(ctx, bytes.NewReader(jolImg), vfs.OpenOptions{Name: "joliet.iso", Size: int64(len(jolImg))})
+	if jErr != nil {
+		t.Fatalf("Open Joliet tree: %v", jErr)
+	}
+	defer arJol.Close()
+	jolFound := false
+	for _, je := range arJol.Entries() {
+		if je.Path == uniName {
+			jolFound = true
+			rc, rErr := arJol.OpenEntry(ctx, je.ID)
+			if rErr != nil {
+				t.Fatalf("OpenEntry Joliet %s: %v", uniName, rErr)
+			}
+			got, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if !bytes.Equal(got, files[uniName].body) {
+				t.Fatalf("Joliet payload mismatch")
+			}
+		}
+	}
+	if !jolFound {
+		t.Fatalf("Joliet tree missing Unicode entry %q", uniName)
 	}
 }

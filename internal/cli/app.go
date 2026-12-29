@@ -343,20 +343,25 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	outPath := fs.String("o", "", "output archive path (or '-' for stdout)")
-	formatID := fs.String("format", "", "explicit format when streaming to stdout (e.g. tar, zip, cpio)")
-	pwd := fs.String("p", "", "AES-256 encryption password (supported for .zip)")
+	formatID := fs.String("format", "", "explicit format when streaming to stdout (e.g. tar, zip, 7z, cpio)")
+	pwd := fs.String("p", "", "AES-256 encryption password (supported for .zip, .7z)")
 	pwdFile := fs.String("p-file", "", "read encryption password from file")
-	codecID := fs.String("codec", "", "inner codec override (zstd, deflate, xz, gzip, lz4, bzip2, brotli)")
+	codecID := fs.String("codec", "", "inner codec override (zstd, lzma2, lzma, deflate, xz, gzip, lz4, bzip2, brotli)")
 	level := fs.Int("l", 5, "compression level (0..9)")
+	solid := fs.Bool("solid", false, "enable solid compression block for supported formats such as .7z")
+	encHeaders := fs.Bool("encrypt-headers", false, "encrypt filenames and metadata headers (for encrypted .7z)")
+	zipCrypto := fs.Bool("zipcrypto", false, "use legacy PKWARE ZipCrypto instead of AES-256 when encrypting .zip")
 	splitMB := fs.Int64("split-mb", 0, "split output into N MiB volume parts (.001, .002)")
 	prefix := fs.String("prefix", "", "optional directory prefix inside archive")
 	createSFX := fs.Bool("sfx", false, "create pure-Go self-extracting ZIP executable stub")
+	sfxTarget := fs.String("sfx-target", "auto", "SFX executable stub target (auto, posix, windows)")
+	sfxBanner := fs.String("sfx-banner", "", "optional banner message displayed when SFX runs")
 	comment := fs.String("comment", "", "optional archive comment")
 	threads := fs.Int("j", 0, "worker concurrency (0 = auto)")
 	inc := fs.String("i", "", "comma-separated include glob patterns")
 	exc := fs.String("x", "", "comma-separated exclude glob patterns")
 	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector pack -o <output|-> [-format tar] [-p password] [-p-file path] [-codec zstd] [-l 5] [-prefix dir] [-sfx] [-comment text] [-i pat] [-x pat] <inputs...>")
+		fmt.Fprintln(stderr, "usage: packvector pack -o <output|-> [-format tar|zip|7z|wim|iso|cab] [-p password] [-zipcrypto] [-encrypt-headers] [-solid] [-codec zstd|lzma2|lzma|bzip2|xz] [-l 5] [-prefix dir] [-sfx] [-sfx-target auto|posix|windows] [-sfx-banner text] [-comment text] [-i pat] [-x pat] <inputs...>")
 		return 2
 	}
 
@@ -366,10 +371,24 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	solidSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "solid" {
+			solidSet = true
+		}
+	})
+	useSolid := *solid
+	if !solidSet && (strings.EqualFold(*formatID, "7z") || strings.EqualFold(*formatID, "sevenz") || strings.HasSuffix(strings.ToLower(*outPath), ".7z")) {
+		useSolid = true
+	}
+
 	encMode := vfs.EncryptNone
 	var pwdBytes []byte
 	if literalPwd != "" {
 		encMode = vfs.EncryptAES256
+		if *zipCrypto {
+			encMode = vfs.EncryptZipCrypto
+		}
 		pwdBytes = []byte(literalPwd)
 	}
 
@@ -378,17 +397,21 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		FormatID:        *formatID,
 		ArchivePrefix:   *prefix,
 		CreateSFX:       *createSFX,
+		SFXTarget:       *sfxTarget,
+		SFXBanner:       *sfxBanner,
 		Inputs:          fs.Args(),
 		IncludePatterns: splitFilterPatterns(*inc),
 		ExcludePatterns: splitFilterPatterns(*exc),
 		Comment:         *comment,
 		WriteOpts: vfs.WriteOptions{
-			CodecID:     *codecID,
-			Level:       *level,
-			Concurrency: max(*threads, 0),
-			Encryption:  encMode,
-			Password:    pwdBytes,
-			SplitBytes:  *splitMB << 20,
+			CodecID:        *codecID,
+			Level:          *level,
+			Concurrency:    max(*threads, 0),
+			Encryption:     encMode,
+			EncryptHeaders: *encHeaders && encMode == vfs.EncryptAES256,
+			Solid:          useSolid,
+			Password:       pwdBytes,
+			SplitBytes:     *splitMB << 20,
 		},
 	}
 	if *outPath == "-" {
@@ -977,14 +1000,17 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	outPath := fs.String("o", "", "output archive path")
 	srcPwd := fs.String("p", "", "source archive password")
 	srcPwdFile := fs.String("p-file", "", "read source archive password from file")
-	outPwd := fs.String("out-p", "", "output AES-256 encryption password (for .zip)")
+	outPwd := fs.String("out-p", "", "output AES-256 encryption password (for .zip, .7z)")
 	outPwdFile := fs.String("out-p-file", "", "read output AES-256 encryption password from file")
-	codecID := fs.String("codec", "", "output codec override (zstd, deflate, xz, gzip, lz4, bzip2, brotli)")
+	codecID := fs.String("codec", "", "output codec override (zstd, lzma2, lzma, deflate, xz, gzip, lz4, bzip2, brotli)")
 	level := fs.Int("l", 5, "compression level (0..9)")
+	solid := fs.Bool("solid", false, "enable solid compression block for supported formats such as .7z")
+	encHeaders := fs.Bool("encrypt-headers", false, "encrypt filenames and metadata headers (for encrypted .7z)")
+	zipCrypto := fs.Bool("zipcrypto", false, "use legacy PKWARE ZipCrypto instead of AES-256 when encrypting .zip")
 	splitMB := fs.Int64("split-mb", 0, "split output into N MiB volume parts")
 	comment := fs.String("comment", "", "optional archive comment")
 	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector convert -o <output> [-p pass] [-p-file path] [-out-p newpass] [-codec zstd] [-l 5] [-split-mb 0] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector convert -o <output> [-p pass] [-p-file path] [-out-p newpass] [-zipcrypto] [-encrypt-headers] [-solid] [-codec zstd|lzma2|lzma|bzip2|xz] [-l 5] [-split-mb 0] <archive>")
 		return 2
 	}
 
@@ -999,6 +1025,17 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return 1
 	}
 
+	solidSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "solid" {
+			solidSet = true
+		}
+	})
+	useSolid := *solid
+	if !solidSet && strings.HasSuffix(strings.ToLower(*outPath), ".7z") {
+		useSolid = true
+	}
+
 	sess := engine.NewSession()
 	defer sess.Close()
 	if err := sess.OpenRootFile(ctx, fs.Arg(0), pwdProv); err != nil {
@@ -1010,6 +1047,9 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	var pwdBytes []byte
 	if outLiteralPwd != "" {
 		encMode = vfs.EncryptAES256
+		if *zipCrypto {
+			encMode = vfs.EncryptZipCrypto
+		}
 		pwdBytes = []byte(outLiteralPwd)
 	}
 
@@ -1017,11 +1057,13 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		OutputPath: *outPath,
 		Comment:    *comment,
 		WriteOpts: vfs.WriteOptions{
-			CodecID:    *codecID,
-			Level:      *level,
-			Encryption: encMode,
-			Password:   pwdBytes,
-			SplitBytes: *splitMB << 20,
+			CodecID:        *codecID,
+			Level:          *level,
+			Encryption:     encMode,
+			EncryptHeaders: *encHeaders && encMode == vfs.EncryptAES256,
+			Solid:          useSolid,
+			Password:       pwdBytes,
+			SplitBytes:     *splitMB << 20,
 		},
 	}, pwdProv, nil)
 	if err != nil {
@@ -1233,11 +1275,29 @@ func runIntegrate(args []string, stdout, stderr io.Writer) int {
 func runProtect(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("protect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	outRec := fs.String("o", "", "output recovery record path (default <archive>.pvrec)")
+	outRec := fs.String("o", "", "output recovery record path (default <archive>.pvrec or <archive>.par2)")
 	redundancy := fs.Int("r", 10, "Reed-Solomon redundancy percent (1..50)")
+	par2Mode := fs.Bool("par2", false, "generate standard PAR 2.0 (.par2) parity volumes")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector protect [-r 10] [-o file.pvrec] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector protect [-par2] [-r 10] [-o file.pvrec|.par2] <files...>")
 		return 2
+	}
+
+	if *par2Mode || strings.HasSuffix(strings.ToLower(*outRec), ".par2") {
+		idxOut := *outRec
+		if idxOut == "" {
+			idxOut = fs.Arg(0) + ".par2"
+		}
+		rep, err := recovery.CreatePAR2(ctx, fs.Args(), idxOut, recovery.PAR2Options{
+			RedundancyPercent: *redundancy,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector protect (par2): %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Protected (PAR 2.0) %d file(s) -> %s + %v (%d data + %d parity slices, slice=%d B) in %s\n",
+			len(rep.InputFiles), rep.IndexPath, rep.VolumePaths, rep.DataSlices, rep.ParitySlices, rep.SliceSize, rep.Elapsed.Round(1e5))
+		return 0
 	}
 
 	rep, err := recovery.Create(ctx, fs.Arg(0), *outRec, recovery.CreateOptions{
@@ -1256,16 +1316,47 @@ func runProtect(ctx context.Context, args []string, stdout, stderr io.Writer) in
 func runRepair(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("repair", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	recPath := fs.String("rec", "", "path to .pvrec recovery record (default <archive>.pvrec)")
+	recPath := fs.String("rec", "", "path to .pvrec or .par2 recovery record (default <archive>.pvrec)")
 	outPath := fs.String("o", "", "repaired output path (default overwrites archive in-place)")
 	verifyOnly := fs.Bool("verify-only", false, "verify shard integrity without writing repaired output")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector repair [-rec file.pvrec] [-o repaired] [-verify-only] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector repair [-rec file.pvrec|.par2] [-o repaired] [-verify-only] <archive|file.par2>")
 		return 2
 	}
 
 	arcPath := fs.Arg(0)
 	rp := *recPath
+	if strings.HasSuffix(strings.ToLower(arcPath), ".par2") && rp == "" {
+		rp = arcPath
+	}
+	if strings.HasSuffix(strings.ToLower(rp), ".par2") {
+		vRep, err := recovery.VerifyPAR2(ctx, rp)
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector repair (par2): verify: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "PAR2 Slices: %d/%d healthy, needed=%d, avail_parity=%d | Repairable: %v\n",
+			vRep.HealthySlices, vRep.TotalDataSlices, vRep.NeededRecovery, vRep.RecoverySlices, vRep.Repairable)
+		if *verifyOnly {
+			if vRep.NeededRecovery > 0 {
+				return 1
+			}
+			return 0
+		}
+		if vRep.NeededRecovery == 0 {
+			fmt.Fprintln(stdout, "PAR2 dataset is 100% healthy — no repair needed.")
+			return 0
+		}
+		rRep, err := recovery.RepairPAR2(ctx, rp)
+		if err != nil {
+			fmt.Fprintf(stderr, "packvector repair (par2): %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Repaired %d slice(s) across %v via PAR2 GF(2^16) in %s\n",
+			rRep.RecoveredSlices, rRep.RepairedFiles, rRep.Elapsed.Round(1e5))
+		return 0
+	}
+
 	if rp == "" {
 		rp = arcPath + ".pvrec"
 	}

@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/scriptk1d/packvector/pkg/vfs"
+)
+
+type layerSnapshot struct {
+	name            string
+	diskPath        string
+	reader          vfs.ArchiveReader
+	entries         []vfs.Entry
+	comment         string
+	parentEntryID   vfs.EntryID
+	parentEntryPath string
+	parentEntryMode fs.FileMode
+}
+
+func (s *Session) snapshotLayersLocked() []layerSnapshot {
+	out := make([]layerSnapshot, len(s.layers))
+	for i, lf := range s.layers {
+		out[i] = layerSnapshot{
+			name:            lf.Name,
+			diskPath:        lf.DiskPath,
+			reader:          lf.Reader,
+			entries:         slices.Clone(lf.Entries),
+			comment:         lf.Reader.Comment(),
+			parentEntryID:   lf.ParentEntryID,
+			parentEntryPath: lf.ParentEntryPath,
+			parentEntryMode: lf.ParentEntryMode,
+		}
+	}
+	return out
+}
+
+func checkLayerWritable(hintPath string, caps vfs.ReaderCaps, entries []vfs.Entry) (bool, string, string) {
+	if caps.IsMultiVolume || caps.VolumeCount > 1 {
+		return false, caps.FormatID, "multi-volume split archives cannot be modified in-place"
+	}
+	if caps.IsSFX {
+		return false, caps.FormatID, "self-extracting (SFX) archives cannot be modified in-place (use Convert / Encrypt)"
+	}
+	baseFmt, wOpts := inferRewriteFormat(hintPath, caps, entries)
+	if baseFmt != "7z" && baseFmt != "zip" {
+		switch strings.ToLower(wOpts.CodecID) {
+		case "lzw", "compress", "lzma", "lz", "lzip":
+			return false, caps.FormatID, fmt.Sprintf("%s uses read-only %s compression (use Convert / Encrypt to save as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID), strings.ToUpper(wOpts.CodecID))
+		}
+	}
+	switch baseFmt {
+	case "zip", "7z", "tar", "cpio", "ar", "wim", "iso", "cab":
+		return true, caps.FormatID, ""
+	default:
+		return false, caps.FormatID, fmt.Sprintf("%s container is read-only (use Convert / Encrypt to repack as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID))
+	}
+}
+
+func verifyLayerEntryPassword(
+	ctx context.Context,
+	layers []layerSnapshot,
+	layerIdx int,
+	archName string,
+	entries []vfs.Entry,
+	headerEncrypted bool,
+	pwdFn vfs.PasswordProvider,
+) ([]byte, error) {
+	sampleID := vfs.EntryID(0)
+	samplePath := ""
+	hasSample := false
+	for i := range entries {
+		if entries[i].Mode.IsRegular() && (entries[i].Flags&vfs.EntryFlagEncrypted != 0 || headerEncrypted) {
+			sampleID = entries[i].ID
+			samplePath = entries[i].Path
+			hasSample = true
+			break
+		}
+	}
+
+	var cachedRaw []byte
+	if layerIdx > 0 {
+		parent := layers[layerIdx-1]
+		rc, err := parent.reader.OpenEntry(ctx, layers[layerIdx].parentEntryID)
+		if err != nil {
+			return nil, err
+		}
+		cachedRaw, err = io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tryPassword := func(candidate []byte) (bool, error) {
+		var (
+			r    io.ReaderAt
+			size int64
+			name string
+		)
+		if layerIdx == 0 {
+			src, err := vfs.OpenLocalArchiveSource(layers[0].diskPath)
+			if err != nil {
+				return false, err
+			}
+			defer src.Close()
+			r = src.Reader
+			size = src.TotalSize
+			name = src.LogicalName
+		} else {
+			r = bytes.NewReader(cachedRaw)
+			size = int64(len(cachedRaw))
+			name = archName
+		}
+
+		ar, err := vfs.DefaultRegistry.Open(ctx, r, vfs.OpenOptions{
+			Name: name,
+			Size: size,
+			Password: func(_ context.Context, req vfs.PasswordRequest) ([]byte, error) {
+				if req.Attempt > 1 {
+					return nil, vfs.ErrInvalidPassword
+				}
+				return bytes.Clone(candidate), nil
+			},
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, vfs.ErrInvalidPassword
+		}
+		defer ar.Close()
+
+		if !hasSample {
+			return true, nil
+		}
+		rc, err := ar.OpenEntry(ctx, sampleID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, vfs.ErrInvalidPassword
+		}
+		defer rc.Close()
+		if _, err := io.Copy(io.Discard, rc); err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, vfs.ErrInvalidPassword
+		}
+		return true, nil
+	}
+
+	const maxPwdVerifyAttempts = 32
+	scope := vfs.PasswordForEntry
+	if headerEncrypted {
+		scope = vfs.PasswordForHeader
+	}
+	for attempt := 1; attempt <= maxPwdVerifyAttempts; attempt++ {
+		p, pErr := pwdFn(ctx, vfs.PasswordRequest{
+			ArchiveName: archName,
+			EntryPath:   samplePath,
+			Attempt:     attempt,
+			Scope:       scope,
+		})
+		if pErr != nil {
+			return nil, pErr
+		}
+		if !hasSample && !headerEncrypted {
+			return p, nil
+		}
+		ok, vErr := tryPassword(p)
+		if vErr != nil && !errors.Is(vErr, vfs.ErrInvalidPassword) && !errors.Is(vErr, vfs.ErrPasswordRequired) {
+			clear(p)
+			return nil, vErr
+		}
+		if ok {
+			return p, nil
+		}
+		clear(p)
+		if attempt == maxPwdVerifyAttempts {
+			return nil, vfs.ErrInvalidPassword
+		}
+	}
+	return nil, vfs.ErrInvalidPassword
+}
+
+func rewriteLayerToFile(
+	ctx context.Context,
+	reader vfs.ArchiveReader,
+	formatID string,
+	wOpts vfs.WriteOptions,
+	comment string,
+	keepIDs []vfs.EntryID,
+	hdrByID map[vfs.EntryID]vfs.EntryHeader,
+	appendItems []sourceFileItem,
+	allowRawCopy bool,
+	totalRaw int64,
+	archName string,
+	tel *Telemetry,
+	onProg LoadProgressFunc,
+	dstFile *os.File,
+) error {
+	totalItems := len(keepIDs) + len(appendItems)
+	tel.BeginTask(max(totalRaw, 1), int64(max(totalItems, 1)))
+	defer tel.EndTask()
+
+	aw, err := vfs.DefaultRegistry.Create(ctx, formatID, dstFile, wOpts)
+	if err != nil {
+		return err
+	}
+	if comment != "" {
+		_ = aw.SetComment(comment)
+	}
+
+	sink := &streamRewriteSink{
+		aw:         aw,
+		hdrByID:    hdrByID,
+		archName:   archName,
+		totalBytes: max(totalRaw, 1),
+		totalItems: max(totalItems, 1),
+		tel:        tel,
+		onProg:     onProg,
+	}
+
+	if len(keepIDs) > 0 {
+		rawCopier, canRawCopy := aw.(vfs.RawEntryCopier)
+		if allowRawCopy && canRawCopy {
+			var fallbackIDs []vfs.EntryID
+			for _, id := range keepIDs {
+				if err := ctx.Err(); err != nil {
+					_ = aw.Close()
+					return err
+				}
+				hdr := hdrByID[id]
+				copied, rawB, rErr := rawCopier.CopyEntryRaw(ctx, reader, id, hdr)
+				if rErr != nil {
+					_ = aw.Close()
+					return rErr
+				}
+				if copied {
+					sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+				} else {
+					fallbackIDs = append(fallbackIDs, id)
+				}
+			}
+			if len(fallbackIDs) > 0 {
+				if err := reader.ExtractBatch(ctx, fallbackIDs, sink); err != nil {
+					_ = aw.Close()
+					return err
+				}
+			}
+		} else if bw, ok := aw.(vfs.BatchArchiveWriter); ok && reader.Caps().Topology == vfs.TopologyRandomAccess {
+			batchCh := make(chan vfs.BatchItem, min(len(keepIDs), 128))
+			go func() {
+				defer close(batchCh)
+				for _, id := range keepIDs {
+					entryID := id
+					hdr := hdrByID[entryID]
+					var openFn func(context.Context) (io.ReadCloser, error)
+					if hdr.Mode.IsRegular() {
+						openFn = func(c context.Context) (io.ReadCloser, error) {
+							return reader.OpenEntry(c, entryID)
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case batchCh <- vfs.BatchItem{Header: hdr, Open: openFn}:
+					}
+				}
+			}()
+			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
+				sink.addProgress(rawDelta, 1, "Processing across CPU cores...")
+			}); err != nil {
+				_ = aw.Close()
+				return err
+			}
+		} else {
+			if err := reader.ExtractBatch(ctx, keepIDs, sink); err != nil {
+				_ = aw.Close()
+				return err
+			}
+		}
+	}
+
+	if len(appendItems) > 0 {
+		if bw, ok := aw.(vfs.BatchArchiveWriter); ok {
+			batchCh := make(chan vfs.BatchItem, min(len(appendItems), 128))
+			go func() {
+				defer close(batchCh)
+				for _, it := range appendItems {
+					itemCopy := it
+					var openFn func(context.Context) (io.ReadCloser, error)
+					if itemCopy.hasMem && itemCopy.hdr.Mode.IsRegular() {
+						data := itemCopy.memData
+						openFn = func(_ context.Context) (io.ReadCloser, error) {
+							return io.NopCloser(bytes.NewReader(data)), nil
+						}
+					} else if itemCopy.diskPath != "" && itemCopy.hdr.Mode.IsRegular() {
+						openFn = func(_ context.Context) (io.ReadCloser, error) {
+							return os.Open(itemCopy.diskPath)
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case batchCh <- vfs.BatchItem{Header: itemCopy.hdr, Open: openFn}:
+					}
+				}
+			}()
+			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
+				sink.addProgress(rawDelta, 1, "Appending across CPU cores...")
+			}); err != nil {
+				_ = aw.Close()
+				return err
+			}
+		} else {
+			buf := vfs.GetLargeBuf()
+			for _, item := range appendItems {
+				if err := ctx.Err(); err != nil {
+					vfs.PutLargeBuf(buf)
+					_ = aw.Close()
+					return err
+				}
+				ew, cErr := aw.CreateEntry(ctx, item.hdr)
+				if cErr != nil {
+					vfs.PutLargeBuf(buf)
+					_ = aw.Close()
+					return cErr
+				}
+				if item.hasMem && item.hdr.Mode.IsRegular() {
+					n, wErr := ew.Write(item.memData)
+					if wErr != nil {
+						_ = ew.Close()
+						vfs.PutLargeBuf(buf)
+						_ = aw.Close()
+						return wErr
+					}
+					sink.addProgress(int64(n), 1, "Updating "+path.Base(item.hdr.Path)+"...")
+				} else if item.diskPath != "" && item.hdr.Mode.IsRegular() {
+					sf, oErr := os.Open(item.diskPath)
+					if oErr != nil {
+						_ = ew.Close()
+						vfs.PutLargeBuf(buf)
+						_ = aw.Close()
+						return oErr
+					}
+					n, cpErr := io.CopyBuffer(ew, sf, buf)
+					_ = sf.Close()
+					if cpErr != nil {
+						_ = ew.Close()
+						vfs.PutLargeBuf(buf)
+						_ = aw.Close()
+						return cpErr
+					}
+					sink.addProgress(n, 1, "Appending "+path.Base(item.hdr.Path)+"...")
+				} else {
+					sink.addProgress(0, 1, "Updating directory structure...")
+				}
+				if err := ew.Close(); err != nil {
+					vfs.PutLargeBuf(buf)
+					_ = aw.Close()
+					return err
+				}
+			}
+			vfs.PutLargeBuf(buf)
+		}
+	}
+
+	if err := aw.Close(); err != nil {
+		return err
+	}
+	return dstFile.Sync()
+}
+
+func (s *Session) rewriteLayeredInPlace(
+	ctx context.Context,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+	extraBytes int64,
+	overrideComment *string,
+	transform func(e *vfs.Entry) (keep bool, newHdr vfs.EntryHeader),
+	appendItems []sourceFileItem,
+	overrideWriteOpts *vfs.WriteOptions,
+) error {
+	s.mu.RLock()
+	if len(s.layers) == 0 || s.layers[0].DiskPath == "" {
+		s.mu.RUnlock()
+		return fmt.Errorf("no writable root archive mounted")
+	}
+	layers := s.snapshotLayersLocked()
+	s.mu.RUnlock()
+
+	topIdx := len(layers) - 1
+	top := layers[topIdx]
+	diskPath := layers[0].diskPath
+	topCaps := top.reader.Caps()
+	comment := top.comment
+	if overrideComment != nil {
+		comment = *overrideComment
+	}
+
+	topHint := top.diskPath
+	if topHint == "" {
+		topHint = top.name
+	}
+	formatID, wOpts := inferRewriteFormat(topHint, topCaps, top.entries)
+	if overrideWriteOpts != nil {
+		wOpts = *overrideWriteOpts
+		wOpts.Password = bytes.Clone(overrideWriteOpts.Password)
+	}
+	defer clear(wOpts.Password)
+
+	var (
+		capturedPwd []byte
+		pwdMu       sync.Mutex
+	)
+	wrappingPwd := func(pCtx context.Context, req vfs.PasswordRequest) ([]byte, error) {
+		if pwd == nil {
+			return nil, vfs.ErrPasswordRequired
+		}
+		p, err := pwd(pCtx, req)
+		if err == nil && len(p) > 0 {
+			pwdMu.Lock()
+			capturedPwd = append([]byte(nil), p...)
+			pwdMu.Unlock()
+		}
+		return p, err
+	}
+
+	var (
+		keepIDs  []vfs.EntryID
+		hdrByID  = make(map[vfs.EntryID]vfs.EntryHeader, len(top.entries))
+		totalRaw = extraBytes
+		hadCrypt bool
+	)
+	for i := range top.entries {
+		e := &top.entries[i]
+		if e.Flags&vfs.EntryFlagEncrypted != 0 {
+			hadCrypt = true
+		}
+		keep, newHdr := transform(e)
+		if !keep {
+			continue
+		}
+		keepIDs = append(keepIDs, e.ID)
+		hdrByID[e.ID] = newHdr
+		if e.UncompressedSize > 0 {
+			totalRaw += e.UncompressedSize
+		}
+	}
+
+	allowRawCopy := overrideWriteOpts == nil
+	hasRegularAppend := false
+	for i := range appendItems {
+		if appendItems[i].hdr.Mode.IsRegular() {
+			hasRegularAppend = true
+			break
+		}
+	}
+
+	needUpfrontPwd := overrideWriteOpts == nil && len(wOpts.Password) == 0 &&
+		((formatID == "zip" && hadCrypt && hasRegularAppend) ||
+			(formatID == "7z" && (hadCrypt || topCaps.HeaderEncrypted)))
+	if needUpfrontPwd {
+		verifiedPwd, vErr := verifyLayerEntryPassword(ctx, layers, topIdx, top.name, top.entries, topCaps.HeaderEncrypted, wrappingPwd)
+		if vErr != nil {
+			return vErr
+		}
+		wOpts.Encryption = vfs.EncryptAES256
+		wOpts.Password = verifiedPwd
+		wOpts.EncryptHeaders = topCaps.HeaderEncrypted
+	}
+
+	targetDiskPath := diskPath
+	if resolved, rErr := filepath.EvalSymlinks(diskPath); rErr == nil && resolved != "" {
+		targetDiskPath = resolved
+	}
+	dir := filepath.Dir(targetDiskPath)
+
+	curTmpFile, err := os.CreateTemp(dir, ".packvector-mutate-*")
+	if err != nil {
+		return err
+	}
+	curTmpPath := curTmpFile.Name()
+	var tempPaths []string
+	tempPaths = append(tempPaths, curTmpPath)
+	cleanupAll := true
+	defer func() {
+		if cleanupAll {
+			for _, tp := range tempPaths {
+				_ = os.Remove(tp)
+			}
+		}
+	}()
+
+	err = rewriteLayerToFile(
+		ctx, top.reader, formatID, wOpts, comment,
+		keepIDs, hdrByID, appendItems, allowRawCopy, totalRaw,
+		top.name, s.telemetry, onProg, curTmpFile,
+	)
+	_ = curTmpFile.Close()
+	if err != nil {
+		return err
+	}
+
+	// Cascade updated inner archives cleanly back through every parent layer to root.
+	drillStack := make([]string, 0, topIdx)
+	for i := 1; i <= topIdx; i++ {
+		drillStack = append(drillStack, layers[i].parentEntryPath)
+	}
+
+	for pIdx := topIdx - 1; pIdx >= 0; pIdx-- {
+		parent := layers[pIdx]
+		pCaps := parent.reader.Caps()
+		pHint := parent.diskPath
+		if pHint == "" {
+			pHint = parent.name
+		}
+		pFmt, pOpts := inferRewriteFormat(pHint, pCaps, parent.entries)
+
+		st, stErr := os.Stat(curTmpPath)
+		if stErr != nil {
+			return stErr
+		}
+		childTarget := layers[pIdx+1].parentEntryPath
+		childMode := layers[pIdx+1].parentEntryMode &^ fs.ModeType
+		if childMode == 0 {
+			childMode = 0o644
+		}
+
+		var pKeep []vfs.EntryID
+		pHdr := make(map[vfs.EntryID]vfs.EntryHeader, len(parent.entries))
+		var pRawTotal int64 = st.Size()
+		var pHadCrypt bool
+		for i := range parent.entries {
+			pe := &parent.entries[i]
+			if pe.Flags&vfs.EntryFlagEncrypted != 0 {
+				pHadCrypt = true
+			}
+			cleanP := strings.Trim(strings.ReplaceAll(pe.Path, "\\", "/"), "/")
+			if cleanP == childTarget {
+				continue
+			}
+			pKeep = append(pKeep, pe.ID)
+			pHdr[pe.ID] = entryToHeader(pe)
+			if pe.UncompressedSize > 0 {
+				pRawTotal += pe.UncompressedSize
+			}
+		}
+		if (pFmt == "zip" && pHadCrypt) || (pFmt == "7z" && (pHadCrypt || pCaps.HeaderEncrypted)) {
+			vp, vErr := verifyLayerEntryPassword(ctx, layers, pIdx, parent.name, parent.entries, pCaps.HeaderEncrypted, wrappingPwd)
+			if vErr != nil {
+				return vErr
+			}
+			pOpts.Encryption = vfs.EncryptAES256
+			pOpts.Password = vp
+			pOpts.EncryptHeaders = pCaps.HeaderEncrypted
+		}
+
+		childAppend := []sourceFileItem{{
+			diskPath: curTmpPath,
+			hdr: vfs.EntryHeader{
+				Path:             childTarget,
+				UncompressedSize: st.Size(),
+				ModTime:          time.Now(),
+				Mode:             childMode,
+			},
+		}}
+
+		nextTmpFile, cErr := os.CreateTemp(dir, ".packvector-mutate-*")
+		if cErr != nil {
+			clear(pOpts.Password)
+			return cErr
+		}
+		nextTmpPath := nextTmpFile.Name()
+		tempPaths = append(tempPaths, nextTmpPath)
+
+		rErr := rewriteLayerToFile(
+			ctx, parent.reader, pFmt, pOpts, parent.comment,
+			pKeep, pHdr, childAppend, true, pRawTotal,
+			parent.name, s.telemetry, nil, nextTmpFile,
+		)
+		clear(pOpts.Password)
+		_ = nextTmpFile.Close()
+		_ = os.Remove(curTmpPath)
+		if rErr != nil {
+			return rErr
+		}
+		curTmpPath = nextTmpPath
+	}
+
+	if origInfo, stErr := os.Stat(targetDiskPath); stErr == nil {
+		_ = os.Chmod(curTmpPath, origInfo.Mode().Perm())
+	}
+
+	remountPwd := wrappingPwd
+	if len(wOpts.Password) > 0 {
+		known := append([]byte(nil), wOpts.Password...)
+		remountPwd = func(pCtx context.Context, req vfs.PasswordRequest) ([]byte, error) {
+			if req.Attempt == 1 {
+				return known, nil
+			}
+			return wrappingPwd(pCtx, req)
+		}
+	} else {
+		pwdMu.Lock()
+		known := append([]byte(nil), capturedPwd...)
+		pwdMu.Unlock()
+		if len(known) > 0 {
+			remountPwd = func(pCtx context.Context, req vfs.PasswordRequest) ([]byte, error) {
+				if req.Attempt == 1 {
+					return known, nil
+				}
+				return wrappingPwd(pCtx, req)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	_ = s.closeFromLocked(0)
+	s.mu.Unlock()
+
+	if err := os.Rename(curTmpPath, targetDiskPath); err != nil {
+		_ = s.OpenRootFileWithProgress(context.WithoutCancel(ctx), diskPath, remountPwd, nil)
+		return err
+	}
+	cleanupAll = false
+
+	var rootProg LoadProgressFunc
+	if len(drillStack) == 0 {
+		rootProg = onProg
+	}
+	if err := s.OpenRootFileWithProgress(context.WithoutCancel(ctx), diskPath, remountPwd, rootProg); err != nil {
+		return err
+	}
+
+	// Automatically re-drill back down into nested archive stack if mutated inside nested layer.
+	for i, targetPath := range drillStack {
+		e, ok := s.FindEntryByPath(targetPath)
+		if !ok {
+			return fmt.Errorf("re-mount nested layer: entry %q disappeared after commit", targetPath)
+		}
+		var dp LoadProgressFunc
+		if i == len(drillStack)-1 {
+			dp = onProg
+		}
+		if err := s.DrillIntoNestedWithProgress(context.WithoutCancel(ctx), e.ID, remountPwd, dp); err != nil {
+			return err
+		}
+	}
+	return nil
+}

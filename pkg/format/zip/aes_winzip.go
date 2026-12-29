@@ -22,10 +22,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	dsbz2 "github.com/dsnet/compress/bzip2"
 	kpzip "github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
 	"github.com/scriptk1d/packvector/pkg/simd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
+	uxz "github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 const (
@@ -489,7 +492,9 @@ func CreateWinZipAES(
 	if innerMethod == MethodWinZipAES {
 		innerMethod = MethodDeflate
 	}
-	if innerMethod != MethodStore && innerMethod != MethodDeflate && innerMethod != MethodZstd {
+	switch innerMethod {
+	case MethodStore, MethodDeflate, MethodZstd, MethodBZip2, MethodLZMA, MethodXZ:
+	default:
 		return nil, fmt.Errorf("%w: method %d", ErrUnsupportedCodec, innerMethod)
 	}
 
@@ -630,6 +635,13 @@ func (w *aesEntryWriteCloser) Close() error {
 }
 
 func wrapInnerCompressor(w io.Writer, method uint16, level int) (io.WriteCloser, error) {
+	return newZipCodecWriter(w, method, level, 1)
+}
+
+func newZipCodecWriter(w io.Writer, method uint16, level, concurrency int) (io.WriteCloser, error) {
+	if concurrency <= 0 {
+		concurrency = 1
+	}
 	switch method {
 	case MethodStore:
 		return nopWriteCloser{w}, nil
@@ -646,10 +658,132 @@ func wrapInnerCompressor(w io.Writer, method uint16, level int) (io.WriteCloser,
 		} else if level <= 2 && level > 0 {
 			encLevel = zstd.SpeedFastest
 		}
-		return zstd.NewWriter(w, zstd.WithEncoderLevel(encLevel), zstd.WithEncoderConcurrency(1))
+		return zstd.NewWriter(w, zstd.WithEncoderLevel(encLevel), zstd.WithEncoderConcurrency(concurrency))
+	case MethodBZip2:
+		bzLvl := max(1, min(level, 9))
+		if level == 0 {
+			bzLvl = 6
+		}
+		return dsbz2.NewWriter(w, &dsbz2.WriterConfig{Level: bzLvl})
+	case MethodLZMA:
+		dict := 1 << 20
+		if level <= 2 {
+			dict = 256 << 10
+		} else if level >= 7 {
+			dict = 4 << 20
+		}
+		return newZipLZMAWriter(w, dict, level)
+	case MethodXZ:
+		dict := 1 << 20
+		if level <= 2 {
+			dict = 256 << 10
+		} else if level >= 7 {
+			dict = 4 << 20
+		}
+		matcher := lzma.BinaryTree
+		if level <= 3 {
+			matcher = lzma.HashTable4
+		}
+		return &lazyZipCompWriter{
+			dst: w,
+			init: func(dst io.Writer) (io.WriteCloser, error) {
+				return (uxz.WriterConfig{DictCap: dict, Matcher: matcher, CheckSum: uxz.CRC64}).NewWriter(dst)
+			},
+		}, nil
 	default:
 		return nil, fmt.Errorf("%w: method %d", ErrUnsupportedCodec, method)
 	}
+}
+
+type zipLZMAStripWriter struct {
+	dst        io.Writer
+	hdr        [13]byte
+	hdrBytes   int
+	wroteFrame bool
+}
+
+func (s *zipLZMAStripWriter) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if s.hdrBytes < len(s.hdr) {
+		take := min(len(s.hdr)-s.hdrBytes, len(p))
+		copy(s.hdr[s.hdrBytes:], p[:take])
+		s.hdrBytes += take
+		p = p[take:]
+		if s.hdrBytes == len(s.hdr) && !s.wroteFrame {
+			s.wroteFrame = true
+			// APPNOTE 5.8.8: 2B LZMA version (0x13, 0x00) + 2B propSize (5) + 5B LZMA properties.
+			var frame [9]byte
+			frame[0] = 0x13
+			frame[1] = 0x00
+			binary.LittleEndian.PutUint16(frame[2:4], 5)
+			copy(frame[4:9], s.hdr[0:5])
+			if _, err := s.dst.Write(frame[:]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if len(p) > 0 {
+		if _, err := s.dst.Write(p); err != nil {
+			return 0, err
+		}
+	}
+	return origLen, nil
+}
+
+type zipLZMAWriteCloser struct {
+	lw *lzma.Writer
+}
+
+func newZipLZMAWriter(dst io.Writer, dictCap, level int) (io.WriteCloser, error) {
+	matcher := lzma.BinaryTree
+	if level <= 3 {
+		matcher = lzma.HashTable4
+	}
+	strip := &zipLZMAStripWriter{dst: dst}
+	lw, err := (lzma.WriterConfig{
+		DictCap:   dictCap,
+		Matcher:   matcher,
+		EOSMarker: true,
+	}).NewWriter(strip)
+	if err != nil {
+		return nil, err
+	}
+	return &zipLZMAWriteCloser{lw: lw}, nil
+}
+
+func (z *zipLZMAWriteCloser) Write(p []byte) (int, error) { return z.lw.Write(p) }
+func (z *zipLZMAWriteCloser) Close() error                { return z.lw.Close() }
+
+type lazyZipCompWriter struct {
+	dst   io.Writer
+	init  func(io.Writer) (io.WriteCloser, error)
+	inner io.WriteCloser
+}
+
+func (l *lazyZipCompWriter) ensure() error {
+	if l.inner != nil {
+		return nil
+	}
+	w, err := l.init(l.dst)
+	if err != nil {
+		return err
+	}
+	l.inner = w
+	return nil
+}
+
+func (l *lazyZipCompWriter) Write(p []byte) (int, error) {
+	if err := l.ensure(); err != nil {
+		return 0, err
+	}
+	return l.inner.Write(p)
+}
+
+func (l *lazyZipCompWriter) Close() error {
+	if err := l.ensure(); err != nil {
+		return err
+	}
+	return l.inner.Close()
 }
 
 type nopWriteCloser struct{ io.Writer }

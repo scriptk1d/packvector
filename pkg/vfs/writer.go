@@ -14,17 +14,20 @@ type EncryptionMode uint8
 const (
 	EncryptNone EncryptionMode = iota
 	EncryptAES256
+	EncryptZipCrypto
 )
 
 // WriterCaps advertises capabilities of a writable FormatDriver to the UI and CLI.
 type WriterCaps struct {
-	FormatID           string
-	MinLevel           int
-	MaxLevel           int
-	DefaultLevel       int
-	SupportsEncryption bool
-	SupportsSplitVol   bool
-	PreservesPOSIX     bool
+	FormatID              string
+	MinLevel              int
+	MaxLevel              int
+	DefaultLevel          int
+	SupportsEncryption    bool
+	SupportsHeaderEncrypt bool
+	SupportsSolid         bool
+	SupportsSplitVol      bool
+	PreservesPOSIX        bool
 }
 
 // ArchiveWriter is the sequential entry creation contract supported by writable archive containers.

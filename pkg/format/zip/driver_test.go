@@ -474,3 +474,115 @@ func TestWinZipMultiDiskSplitZ01Zip(t *testing.T) {
 		}
 	}
 }
+
+func TestZipWriteExtraCodecsAndEncryption(t *testing.T) {
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("PackVector-ZIP-Extended-Codecs-And-Cipher-Test-Data\n"), 64)
+	secret := "LegacyZipCrypto&AESPass!"
+
+	codecs := []string{"deflate", "zstd", "bzip2", "lzma", "xz", "store"}
+	encModes := []struct {
+		name string
+		mode vfs.EncryptionMode
+	}{
+		{"plain", vfs.EncryptNone},
+		{"aes256", vfs.EncryptAES256},
+		{"zipcrypto", vfs.EncryptZipCrypto},
+	}
+
+	for _, cID := range codecs {
+		for _, enc := range encModes {
+			for _, batch := range []bool{false, true} {
+				label := cID + "/" + enc.name
+				if batch {
+					label += "/batch"
+				} else {
+					label += "/stream"
+				}
+				t.Run(label, func(t *testing.T) {
+					var buf bytes.Buffer
+					var pwd []byte
+					if enc.mode != vfs.EncryptNone {
+						pwd = []byte(secret)
+					}
+					aw, err := (Driver{}).Create(ctx, &buf, vfs.WriteOptions{
+						CodecID:     cID,
+						Level:       5,
+						Concurrency: 2,
+						Encryption:  enc.mode,
+						Password:    pwd,
+					})
+					if err != nil {
+						t.Fatalf("Create: %v", err)
+					}
+					if batch {
+						bw := aw.(vfs.BatchArchiveWriter)
+						ch := make(chan vfs.BatchItem, 1)
+						ch <- vfs.BatchItem{
+							Header: vfs.EntryHeader{
+								Path:             "data/sample.txt",
+								Mode:             0o644,
+								UncompressedSize: int64(len(payload)),
+							},
+							Open: func(_ context.Context) (io.ReadCloser, error) {
+								return io.NopCloser(bytes.NewReader(payload)), nil
+							},
+						}
+						close(ch)
+						if err := bw.WriteBatch(ctx, ch, nil); err != nil {
+							t.Fatalf("WriteBatch: %v", err)
+						}
+					} else {
+						ew, err := aw.CreateEntry(ctx, vfs.EntryHeader{
+							Path:             "data/sample.txt",
+							Mode:             0o644,
+							UncompressedSize: int64(len(payload)),
+						})
+						if err != nil {
+							t.Fatalf("CreateEntry: %v", err)
+						}
+						if _, err := ew.Write(payload); err != nil {
+							t.Fatalf("Write: %v", err)
+						}
+						if err := ew.Close(); err != nil {
+							t.Fatalf("Close entry: %v", err)
+						}
+					}
+					if err := aw.Close(); err != nil {
+						t.Fatalf("Close archive: %v", err)
+					}
+
+					raw := buf.Bytes()
+					var pwdProv vfs.PasswordProvider
+					if enc.mode != vfs.EncryptNone {
+						pwdProv = vfs.StaticPassword(secret)
+					}
+					ar, err := (Driver{}).Open(ctx, bytes.NewReader(raw), vfs.OpenOptions{
+						Name:     "test.zip",
+						Size:     int64(len(raw)),
+						Password: pwdProv,
+					})
+					if err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					defer ar.Close()
+					if len(ar.Entries()) != 1 {
+						t.Fatalf("expected 1 entry, got %d", len(ar.Entries()))
+					}
+					rc, err := ar.OpenEntry(ctx, 0)
+					if err != nil {
+						t.Fatalf("OpenEntry: %v", err)
+					}
+					got, err := io.ReadAll(rc)
+					_ = rc.Close()
+					if err != nil {
+						t.Fatalf("ReadAll: %v", err)
+					}
+					if !bytes.Equal(got, payload) {
+						t.Fatalf("payload mismatch: got %dB want %dB", len(got), len(payload))
+					}
+				})
+			}
+		}
+	}
+}

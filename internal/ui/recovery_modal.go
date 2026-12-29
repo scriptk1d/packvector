@@ -91,6 +91,14 @@ func (wb *Workbench) OpenRecoveryModal() {
 	wb.RecoveryModal.Set(true)
 
 	recPath := diskPath + ".pvrec"
+	par2Path := diskPath + ".par2"
+	if _, err := os.Stat(par2Path); err == nil {
+		if _, pErr := os.Stat(recPath); pErr != nil {
+			wb.RecoveryUsePAR2.Set(true)
+			wb.TriggerVerifyRecoveryRecord()
+			return
+		}
+	}
 	if revs, err := recovery.DiscoverRecoveryVolumes(diskPath); err == nil && len(revs) > 0 {
 		wb.TriggerVerifyRecoveryRecord()
 		return
@@ -124,11 +132,42 @@ func (wb *Workbench) TriggerCreateRecoveryRecord() {
 	}
 	vols := wb.activeVolumePaths()
 	recPath := diskPath + ".pvrec"
+	par2Mode := wb.RecoveryUsePAR2 != nil && wb.RecoveryUsePAR2.Peek()
 	wb.RecoveryBusy.Set(true)
 	wb.RecoverySummary.Set(wb.tPeek("modal.recovery.working"))
 	ctx := wb.beginRecoveryCtx()
 
 	run := func() {
+		if par2Mode {
+			par2Idx := diskPath + ".par2"
+			inFiles := []string{diskPath}
+			if len(vols) > 1 {
+				inFiles = vols
+			}
+			pRep, pErr := recovery.CreatePAR2(ctx, inFiles, par2Idx, recovery.PAR2Options{
+				RedundancyPercent: redPct,
+			})
+			wb.postUI(func() {
+				wb.RecoveryBusy.Set(false)
+				if pErr != nil {
+					if errors.Is(pErr, context.Canceled) {
+						wb.RecoveryStatus.Set("none")
+						wb.RecoverySummary.Set("Canceled.")
+						return
+					}
+					wb.RecoveryStatus.Set("error")
+					wb.RecoverySummary.Set(pErr.Error())
+					wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), pErr.Error(), feedback.ToneDanger)
+					return
+				}
+				wb.RecoveryStatus.Set("healthy")
+				wb.RecoveryCanRepair.Set(false)
+				msg := fmt.Sprintf("Created PAR 2.0 set %s (%d data + %d parity slices, slice=%d B, %s)", filepath.Base(pRep.IndexPath), pRep.DataSlices, pRep.ParitySlices, pRep.SliceSize, pRep.Elapsed.Round(1e5))
+				wb.RecoverySummary.Set(msg)
+				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), msg, feedback.ToneSuccess)
+			})
+			return
+		}
 		if len(vols) > 1 {
 			vRep, vErr := recovery.CreateVolumeSet(ctx, vols, filepath.Dir(diskPath), recovery.VolumeOptions{
 				RedundancyPercent: redPct,
@@ -195,6 +234,49 @@ func (wb *Workbench) TriggerCreateRecoveryRecord() {
 func (wb *Workbench) TriggerVerifyRecoveryRecord() {
 	diskPath := wb.activeRootDiskPath()
 	if diskPath == "" || wb.RecoveryBusy.Peek() {
+		return
+	}
+	if wb.RecoveryUsePAR2 != nil && wb.RecoveryUsePAR2.Peek() {
+		par2Path := diskPath + ".par2"
+		if _, err := os.Stat(par2Path); err != nil {
+			wb.RecoveryStatus.Set("none")
+			wb.RecoveryCanRepair.Set(false)
+			wb.RecoverySummary.Set(wb.tPeek("modal.recovery.missing_hint", filepath.Base(par2Path)))
+			return
+		}
+		wb.RecoveryBusy.Set(true)
+		wb.RecoverySummary.Set(wb.tPeek("modal.recovery.verifying"))
+		ctx := wb.beginRecoveryCtx()
+		runP := func() {
+			vRep, vErr := recovery.VerifyPAR2(ctx, par2Path)
+			wb.postUI(func() {
+				wb.RecoveryBusy.Set(false)
+				if vErr != nil {
+					wb.RecoveryStatus.Set("error")
+					wb.RecoveryCanRepair.Set(false)
+					wb.RecoverySummary.Set(vErr.Error())
+					return
+				}
+				if vRep.NeededRecovery == 0 {
+					wb.RecoveryStatus.Set("healthy")
+					wb.RecoveryCanRepair.Set(false)
+					wb.RecoverySummary.Set(fmt.Sprintf("PAR2: %d/%d slices healthy, %d parity slices available", vRep.HealthySlices, vRep.TotalDataSlices, vRep.RecoverySlices))
+				} else if vRep.Repairable {
+					wb.RecoveryStatus.Set("repairable")
+					wb.RecoveryCanRepair.Set(true)
+					wb.RecoverySummary.Set(fmt.Sprintf("PAR2: %d damaged slices repairable using %d parity slices", vRep.NeededRecovery, vRep.RecoverySlices))
+				} else {
+					wb.RecoveryStatus.Set("unrepairable")
+					wb.RecoveryCanRepair.Set(false)
+					wb.RecoverySummary.Set(fmt.Sprintf("PAR2: %d damaged slices exceed %d available parity slices", vRep.NeededRecovery, vRep.RecoverySlices))
+				}
+			})
+		}
+		if wb.MainWin == nil {
+			runP()
+		} else {
+			go runP()
+		}
 		return
 	}
 	if revs, err := recovery.DiscoverRecoveryVolumes(diskPath); err == nil && len(revs) > 0 {
@@ -307,6 +389,34 @@ func (wb *Workbench) TriggerRepairWithRecoveryRecord() {
 	wb.RecoveryBusy.Set(true)
 	wb.RecoverySummary.Set(wb.tPeek("modal.recovery.repairing"))
 	ctx := wb.beginRecoveryCtx()
+
+	if wb.RecoveryUsePAR2 != nil && wb.RecoveryUsePAR2.Peek() {
+		par2Path := diskPath + ".par2"
+		runP := func() {
+			rRep, rErr := recovery.RepairPAR2(ctx, par2Path)
+			wb.postUI(func() {
+				wb.RecoveryBusy.Set(false)
+				if rErr != nil {
+					wb.RecoveryStatus.Set("error")
+					wb.RecoverySummary.Set(rErr.Error())
+					wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), rErr.Error(), feedback.ToneDanger)
+					return
+				}
+				wb.RecoveryStatus.Set("healthy")
+				wb.RecoveryCanRepair.Set(false)
+				msg := fmt.Sprintf("PAR2: Repaired %d slice(s) across %v in %s", rRep.RecoveredSlices, rRep.RepairedFiles, rRep.Elapsed.Round(1e5))
+				wb.RecoverySummary.Set(msg)
+				wb.ToastMgr.Push(wb.tPeek("modal.recovery.title"), msg, feedback.ToneSuccess)
+				wb.OpenArchivePathAsync(diskPath)
+			})
+		}
+		if wb.MainWin == nil {
+			runP()
+		} else {
+			go runP()
+		}
+		return
+	}
 
 	if revs, err := recovery.DiscoverRecoveryVolumes(diskPath); err == nil && len(revs) > 0 {
 		runVol := func() {
@@ -445,17 +555,24 @@ func (wb *Workbench) renderRecoveryModal() {
 								badge.Pill(fmt.Sprintf("SIMD: %s", caps.PrimarySIMD), tone)
 							})
 
-							// Redundancy selector
-							ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-								ui.Text(wb.tPeek("modal.recovery.redundancy")).
-									Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-								renderSquareSegmented([]input.SegmentOption{
-									{Key: "5", Label: "5%"},
-									{Key: "10", Label: "10%"},
-									{Key: "15", Label: "15%"},
-									{Key: "20", Label: "20%"},
-									{Key: "30", Label: "30%"},
-								}, wb.RecoveryRedundancy, nil)
+							// Redundancy selector + PAR 2.0 mode toggle
+							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+								ui.Column().Style(s.Gap(5)).Children(func() {
+									ui.Text(wb.tPeek("modal.recovery.redundancy")).
+										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "5", Label: "5%"},
+										{Key: "10", Label: "10%"},
+										{Key: "15", Label: "15%"},
+										{Key: "20", Label: "20%"},
+										{Key: "30", Label: "30%"},
+									}, wb.RecoveryRedundancy, nil)
+								})
+								if wb.RecoveryUsePAR2 != nil {
+									renderSquareSwitch(wb.RecoveryUsePAR2, wb.tPeek("modal.recovery.use_par2"), func(_ bool) {
+										wb.TriggerVerifyRecoveryRecord()
+									})
+								}
 							})
 
 							// Live verification / status box

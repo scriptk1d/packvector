@@ -61,16 +61,24 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:     "cab",
+		MinLevel:     0,
+		MaxLevel:     9,
+		DefaultLevel: 6,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newCABWriter(ctx, w, opts)
 }
 
 type cabFolder struct {
 	dataOffset uint32
 	numBlocks  uint16
 	compType   uint16
+	compRaw    uint16
 }
 
 type cabFileLoc struct {
@@ -154,10 +162,12 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		if _, err := r.ReadAt(fBuf[:], pos); err != nil {
 			return nil, err
 		}
+		compRaw := binary.LittleEndian.Uint16(fBuf[6:8])
 		folders[i] = cabFolder{
 			dataOffset: binary.LittleEndian.Uint32(fBuf[0:4]),
 			numBlocks:  binary.LittleEndian.Uint16(fBuf[4:6]),
-			compType:   binary.LittleEndian.Uint16(fBuf[6:8]) & compMask,
+			compType:   compRaw & compMask,
+			compRaw:    compRaw,
 		}
 		pos += folderStride
 	}
@@ -309,11 +319,15 @@ func (cr *cabReader) decompressFolder(folderIdx int) ([]byte, error) {
 	cr.cacheMu.Unlock()
 
 	folder := cr.folders[folderIdx]
-	if folder.compType != compNone && folder.compType != compMSZIP {
-		return nil, fmt.Errorf("cab: unsupported folder compression type %d (supported: NONE, MSZIP)", folder.compType)
+	switch folder.compType {
+	case compNone, compMSZIP, compQuant, compLZX:
+	default:
+		return nil, fmt.Errorf("cab: unsupported folder compression type %d", folder.compType)
 	}
 
 	var out bytes.Buffer
+	var combinedRaw bytes.Buffer
+	totalUncomp := 0
 	var prevDict []byte
 	pos := int64(folder.dataOffset)
 	var dh [8]byte
@@ -341,6 +355,7 @@ func (cr *cabReader) decompressFolder(folderIdx int) ([]byte, error) {
 		if cbUncomp == 0 {
 			continue
 		}
+		totalUncomp += cbUncomp
 
 		switch folder.compType {
 		case compNone:
@@ -366,7 +381,25 @@ func (cr *cabReader) decompressFolder(folderIdx int) ([]byte, error) {
 			} else {
 				prevDict = dec
 			}
+		case compQuant, compLZX:
+			combinedRaw.Write(raw)
 		}
+	}
+
+	if folder.compType == compLZX {
+		winBits := int((folder.compRaw >> 8) & 0x1f)
+		dec, err := decompressCABLZXFolder(combinedRaw.Bytes(), totalUncomp, winBits)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(dec)
+	} else if folder.compType == compQuant {
+		winBits := int((folder.compRaw >> 8) & 0x1f)
+		dec, err := decompressCABQuantumFolder(combinedRaw.Bytes(), totalUncomp, winBits)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(dec)
 	}
 
 	result := out.Bytes()

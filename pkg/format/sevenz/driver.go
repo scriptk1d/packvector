@@ -215,6 +215,15 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 		if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
 			flags |= vfs.EntryFlagNestedHint
 		}
+		var linkTarget string
+		if mode&fs.ModeSymlink != 0 && !headerCrypted && f.UncompressedSize <= 4096 {
+			if rc, lErr := f.Open(); lErr == nil {
+				if tb, rErr := io.ReadAll(io.LimitReader(rc, 4096)); rErr == nil {
+					linkTarget = string(tb)
+				}
+				_ = rc.Close()
+			}
+		}
 		method := "7z"
 		if isSolid {
 			method = "7z/Solid"
@@ -231,6 +240,7 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 			Mode:             mode,
 			UID:              -1,
 			GID:              -1,
+			LinkTarget:       linkTarget,
 			CRC32:            f.CRC32,
 			Method:           method,
 			Flags:            flags,
@@ -293,11 +303,28 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	isEncEntry := hasPwd || (r.entries[id].Flags&vfs.EntryFlagEncrypted != 0)
 	rc, err := f.Open()
 	if err == nil {
-		return wrapSevenZipCRC(rc, f.CRC32, f.UncompressedSize, isEncEntry), nil
+		// Probe first byte to catch payload-only encrypted folders (unencrypted header, AES stream)
+		// before returning a raw stream that will immediately fail decompression with empty key.
+		wrapped := wrapSevenZipCRC(rc, f.CRC32, f.UncompressedSize, isEncEntry)
+		if !isEncEntry && f.UncompressedSize > 0 && f.UncompressedSize <= (4<<20) {
+			probeData, readErr := io.ReadAll(wrapped)
+			_ = wrapped.Close()
+			if readErr == nil {
+				return io.NopCloser(bytes.NewReader(probeData)), nil
+			}
+			err = readErr
+		} else {
+			return wrapped, nil
+		}
 	}
 
 	var rErr *sevenzip.ReadError
-	if (errors.As(err, &rErr) && rErr.Encrypted) || strings.Contains(strings.ToLower(err.Error()), "password") {
+	isEncErr := (errors.As(err, &rErr) && rErr.Encrypted) ||
+		errors.Is(err, vfs.ErrCorruptArchive) ||
+		strings.Contains(strings.ToLower(err.Error()), "password") ||
+		strings.Contains(strings.ToLower(err.Error()), "lzma") ||
+		strings.Contains(strings.ToLower(err.Error()), "aes7z")
+	if isEncErr && !hasPwd {
 		if r.pwdProv == nil {
 			return nil, vfs.ErrPasswordRequired
 		}
@@ -318,13 +345,27 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 				continue
 			}
 			rc2, oErr := szWithPwd.File[id].Open()
-			if oErr == nil {
+			if oErr != nil {
+				continue
+			}
+			probeRC := wrapSevenZipCRC(rc2, f.CRC32, f.UncompressedSize, true)
+			if f.UncompressedSize > 0 && f.UncompressedSize <= (4<<20) {
+				probeData, pReadErr := io.ReadAll(probeRC)
+				_ = probeRC.Close()
+				if pReadErr != nil {
+					continue
+				}
 				r.mu.Lock()
 				r.sz = szWithPwd
 				r.activePwd = pwdStr
 				r.mu.Unlock()
-				return wrapSevenZipCRC(rc2, f.CRC32, f.UncompressedSize, true), nil
+				return io.NopCloser(bytes.NewReader(probeData)), nil
 			}
+			r.mu.Lock()
+			r.sz = szWithPwd
+			r.activePwd = pwdStr
+			r.mu.Unlock()
+			return probeRC, nil
 		}
 		return nil, vfs.ErrInvalidPassword
 	}
@@ -391,22 +432,9 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			}
 			continue
 		}
-		r.mu.Lock()
-		batchReader := r.sz
-		hasPwd := r.headerCrypted || r.activePwd != ""
-		r.mu.Unlock()
-
-		zf := batchReader.File[id]
-		rc, err := zf.Open()
+		rc, err := r.OpenEntry(ctx, id)
 		if err != nil {
-			// Fallback to password-resolving OpenEntry on first encrypted file encounter.
-			rc, err = r.OpenEntry(ctx, id)
-			if err != nil {
-				return err
-			}
-		} else {
-			isEnc := hasPwd || (entry.Flags&vfs.EntryFlagEncrypted != 0)
-			rc = wrapSevenZipCRC(rc, zf.CRC32, zf.UncompressedSize, isEnc)
+			return err
 		}
 		err = sink.ConsumeEntry(ctx, &entry, rc)
 		_ = rc.Close()
@@ -417,8 +445,20 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 	return nil
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:              "7z",
+		MinLevel:              0,
+		MaxLevel:              9,
+		DefaultLevel:          5,
+		SupportsEncryption:    true,
+		SupportsHeaderEncrypt: true,
+		SupportsSolid:         true,
+		SupportsSplitVol:      true,
+		PreservesPOSIX:        true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newArchiveWriter(ctx, w, opts)
 }

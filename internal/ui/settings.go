@@ -706,6 +706,7 @@ func (wb *Workbench) renderSettingsView() {
 										{Key: "tar.zst", Label: ".tar.zst"},
 										{Key: "zip", Label: ".zip"},
 										{Key: "zip.zst", Label: ".zip (Zstd)"},
+										{Key: "7z", Label: ".7z"},
 										{Key: "tar.xz", Label: ".tar.xz"},
 										{Key: "tar.gz", Label: ".tar.gz"},
 									}, wb.SettingDefaultFormat, func(_ string) {
@@ -802,6 +803,9 @@ func (wb *Workbench) renderSettingsView() {
 						icons.Explorer,
 						func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+								renderSquareHeaderBtn(wb.tPeek("settings.shell_extensions_btn"), icons.Download, wb.tPeek("settings.shell_extensions_tip"), func() {
+									wb.ExportShellExtensionBundle()
+								})
 								renderSquareHeaderBtn(wb.tPeek("settings.sec5.refresh"), icons.Refresh, wb.tPeek("settings.sec5.refresh.tip"), func() {
 									wb.RefreshIntegrationStatus()
 								})

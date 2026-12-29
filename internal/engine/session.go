@@ -110,17 +110,20 @@ type layerIndex struct {
 
 // LayerFrame represents one mounted archive level in the nested navigation stack.
 type LayerFrame struct {
-	Name          string
-	DiskPath      string
-	ArchiveBytes  int64
-	Reader        vfs.ArchiveReader
-	BackingCloser io.Closer
-	VolumePaths   []string
-	Entries       []vfs.Entry
-	Charset       string
-	Audit         security.AuditReport
-	CurrentDir    string
-	idx           *layerIndex
+	Name            string
+	DiskPath        string
+	ArchiveBytes    int64
+	Reader          vfs.ArchiveReader
+	BackingCloser   io.Closer
+	VolumePaths     []string
+	Entries         []vfs.Entry
+	Charset         string
+	Audit           security.AuditReport
+	CurrentDir      string
+	ParentEntryID   vfs.EntryID
+	ParentEntryPath string
+	ParentEntryMode fs.FileMode
+	idx             *layerIndex
 }
 
 // trackingReaderAt wraps an io.ReaderAt so archive mounting reports smooth byte-level progress
@@ -292,6 +295,52 @@ func (s *Session) closeFromLocked(idx int) error {
 		s.layers = s.layers[:idx]
 	}
 	return firstErr
+}
+
+// OpenRootFileWithSalvage mounts a damaged local archive directly in Salvage recovery mode.
+func (s *Session) OpenRootFileWithSalvage(
+	ctx context.Context,
+	filePath string,
+	pwd vfs.PasswordProvider,
+	onProg LoadProgressFunc,
+) error {
+	src, err := vfs.OpenLocalArchiveSource(filePath)
+	if err != nil {
+		return err
+	}
+	tracker := newTrackingReaderAt(ctx, src.Reader, src.TotalSize, src.DisplayName, onProg)
+	ar, err := vfs.DefaultRegistry.Open(ctx, tracker, vfs.OpenOptions{
+		Name:           src.LogicalName,
+		Size:           src.TotalSize,
+		Password:       pwd,
+		Salvage:        true,
+		OnEntryIndexed: tracker.noteEntries,
+	})
+	tracker.stopTracking()
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	s.mu.RLock()
+	bombRatio := s.maxBombRatio
+	autoScan := s.autoScanRules
+	defCharset := s.defaultCharset
+	s.mu.RUnlock()
+	var activeRules *security.RuleEngine
+	if autoScan {
+		activeRules = s.ruleEngine
+	}
+	frame, idxErr := buildLayerFrameWithProgress(ctx, src.DisplayName, filePath, src.TotalSize, ar, src, src.VolumePaths, activeRules, bombRatio, defCharset, onProg)
+	if idxErr != nil {
+		_ = ar.Close()
+		_ = src.Close()
+		return idxErr
+	}
+	s.mu.Lock()
+	_ = s.closeFromLocked(0)
+	s.layers = []*LayerFrame{frame}
+	s.mu.Unlock()
+	return nil
 }
 
 // OpenRootFile opens a local archive file as depth-0 root of the session stack.
@@ -937,6 +986,9 @@ func (s *Session) DrillIntoNestedWithProgress(
 		cleanupSpool()
 		return idxErr
 	}
+	frame.ParentEntryID = entry.ID
+	frame.ParentEntryPath = strings.Trim(strings.ReplaceAll(entry.Path, "\\", "/"), "/")
+	frame.ParentEntryMode = entry.Mode
 	s.mu.Lock()
 	if len(s.layers) != baseDepth || s.layers[baseDepth-1] != parentFrame {
 		s.mu.Unlock()
@@ -1758,4 +1810,38 @@ func (s *Session) ExtractActiveWithOptions(ctx context.Context, jobOpts ExtractO
 		res.SourceCleaned = allRemoved
 	}
 	return res, nil
+}
+
+// SnapshotEntries returns a shallow slice clone of the active layer's entries (if mounted).
+func (s *Session) SnapshotEntries() ([]vfs.Entry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.layers) == 0 {
+		return nil, false
+	}
+	cur := s.layers[len(s.layers)-1]
+	return slices.Clone(cur.Entries), true
+}
+
+// StreamEntryToWriter decompresses and copies a single entry directly into w (used for on-demand OS Drag-Out file promises).
+func (s *Session) StreamEntryToWriter(ctx context.Context, id vfs.EntryID, w io.Writer) error {
+	s.mu.RLock()
+	if len(s.layers) == 0 {
+		s.mu.RUnlock()
+		return vfs.ErrEntryNotFound
+	}
+	cur := s.layers[len(s.layers)-1]
+	reader := cur.Reader
+	s.mu.RUnlock()
+
+	rc, err := reader.OpenEntry(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+
+	buf := vfs.GetLargeBuf()
+	defer vfs.PutLargeBuf(buf)
+	_, err = io.CopyBuffer(w, rc, buf)
+	return err
 }

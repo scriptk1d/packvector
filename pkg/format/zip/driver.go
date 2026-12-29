@@ -589,25 +589,33 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 		}
 		return &pooledFlateWriteCloser{fw: fw, idx: idx}, nil
 	})
-	zw.RegisterCompressor(MethodZstd, func(out io.Writer) (io.WriteCloser, error) {
-		encLvl := zstd.SpeedDefault
-		if lvl >= 7 {
-			encLvl = zstd.SpeedBetterCompression
-		} else if lvl > 0 && lvl <= 2 {
-			encLvl = zstd.SpeedFastest
-		}
+	for _, m := range []uint16{MethodZstd, MethodBZip2, MethodLZMA, MethodXZ} {
+		methodID := m
 		encWorkers := opts.Concurrency
 		if encWorkers <= 0 {
 			encWorkers = max(runtime.GOMAXPROCS(0), 1)
 		}
-		return zstd.NewWriter(out, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(encWorkers))
-	})
+		zw.RegisterCompressor(methodID, func(out io.Writer) (io.WriteCloser, error) {
+			return newZipCodecWriter(out, methodID, lvl, encWorkers)
+		})
+	}
 
 	method := MethodDeflate
-	if strings.EqualFold(opts.CodecID, "zstd") {
+	switch strings.ToLower(strings.TrimSpace(opts.CodecID)) {
+	case "zstd":
 		method = MethodZstd
-	} else if strings.EqualFold(opts.CodecID, "store") || opts.Level == 0 {
+	case "bzip2", "bz2":
+		method = MethodBZip2
+	case "lzma":
+		method = MethodLZMA
+	case "xz":
+		method = MethodXZ
+	case "store", "copy", "none":
 		method = MethodStore
+	default:
+		if opts.Level == 0 {
+			method = MethodStore
+		}
 	}
 
 	return &archiveWriter{
@@ -678,6 +686,9 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 	if w.opts.Encryption == vfs.EncryptAES256 && len(w.pwd) > 0 {
 		return CreateWinZipAES(w.zw, fh, w.pwd, AES256, w.level)
 	}
+	if w.opts.Encryption == vfs.EncryptZipCrypto && len(w.pwd) > 0 {
+		return CreateLegacyZipCrypto(w.zw, fh, w.pwd, w.level)
+	}
 
 	ew, err := w.zw.CreateHeader(fh)
 	if err != nil {
@@ -710,6 +721,7 @@ type compressedBatchSlot struct {
 	method       uint16
 	actualMethod uint16
 	encryptedAES bool
+	encryptedZC  bool
 	compData     []byte
 	budget       int64
 	err          error
@@ -964,6 +976,7 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 	}
 
 	wantAES := w.opts.Encryption == vfs.EncryptAES256 && len(w.pwd) > 0
+	wantZC := w.opts.Encryption == vfs.EncryptZipCrypto && len(w.pwd) > 0
 	var crc uint32
 	if !wantAES {
 		crc = crc32.ChecksumIEEE(rawBytes)
@@ -1020,6 +1033,19 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 				}
 			}
 
+		case MethodBZip2, MethodLZMA, MethodXZ:
+			cw, err := newZipCodecWriter(&compBuf, chosenMethod, w.level, 1)
+			if err != nil {
+				return compressedBatchSlot{item: it, err: err}
+			}
+			if _, wErr := cw.Write(rawBytes); wErr != nil {
+				_ = cw.Close()
+				return compressedBatchSlot{item: it, err: wErr}
+			}
+			if cErr := cw.Close(); cErr != nil {
+				return compressedBatchSlot{item: it, err: cErr}
+			}
+
 		default:
 			fw, idx, err := acquireFlateWriter(&compBuf, w.level)
 			if err != nil {
@@ -1062,6 +1088,22 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 		}
 	}
 
+	if wantZC {
+		encBlob, encErr := encryptZipCryptoPayload(payload, crc, w.pwd)
+		if encErr != nil {
+			return compressedBatchSlot{item: it, err: encErr}
+		}
+		return compressedBatchSlot{
+			item:        it,
+			canRaw:      true,
+			rawLen:      uint64(len(rawBytes)),
+			crc:         crc,
+			method:      actualMethod,
+			encryptedZC: true,
+			compData:    encBlob,
+		}
+	}
+
 	return compressedBatchSlot{
 		item:     it,
 		canRaw:   true,
@@ -1098,6 +1140,9 @@ func (w *archiveWriter) commitRawSlot(slot compressedBatchSlot, onBytes func(raw
 		}
 		if requiresUTF8Flag(cleanPath) {
 			fh.Flags |= flagUTF8
+		}
+		if slot.encryptedZC {
+			fh.Flags |= flagEncrypted
 		}
 	}
 	rw, err := w.zw.CreateRaw(fh)

@@ -35,7 +35,8 @@ type PackJob struct {
 	OutputWriter    io.Writer // Optional destination writer (e.g. os.Stdout when CLI passes "-o -")
 	FormatID        string    // Optional override ("zip", "tar", "ar", "cpio", "rawstream")
 	ArchivePrefix   string    // Optional path prefix inside archive
-	CreateSFX       bool      // Prepend pure-Go POSIX self-extracting ZIP stub (.sfx/.sh/.run/.exe)
+	CreateSFX       bool      // Prepend self-extracting ZIP stub (.sfx/.sh/.run/.exe)
+	SFXTarget       string    // "auto", "posix", or "windows" (PE32+ .exe)
 	SFXBanner       string    // Optional header banner printed when SFX executes
 	Inputs          []string
 	IncludePatterns []string
@@ -154,7 +155,8 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	}
 
 	if job.CreateSFX {
-		if _, sErr := io.WriteString(rawOut, buildPOSIXSFXStub(job.SFXBanner)); sErr != nil {
+		stub := BuildSFXStub(job.SFXTarget, job.OutputPath, job.SFXBanner)
+		if _, sErr := rawOut.Write(stub); sErr != nil {
 			_ = rawOut.Close()
 			removePartial()
 			return PackResult{}, sErr
@@ -250,21 +252,6 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	}, nil
 }
 
-func buildPOSIXSFXStub(banner string) string {
-	cleanBanner := strings.ReplaceAll(strings.ReplaceAll(banner, "\r", " "), "\n", " ")
-	var echoLine string
-	if cleanBanner != "" {
-		cleanBanner = strings.ReplaceAll(cleanBanner, "'", "")
-		echoLine = fmt.Sprintf("printf '%%s\\n' '%s'\n", cleanBanner)
-	}
-	return "#!/bin/sh\nset -eu\n" + echoLine +
-		"DEST=\"${1:-.}\"\nmkdir -p \"$DEST\"\n" +
-		"if command -v packvector >/dev/null 2>&1; then\n  exec packvector x -o \"$DEST\" \"$0\"\n" +
-		"elif command -v unzip >/dev/null 2>&1; then\n  exec unzip -q \"$0\" -d \"$DEST\"\n" +
-		"elif command -v python3 >/dev/null 2>&1; then\n  exec python3 -c \"import sys,zipfile;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])\" \"$0\" \"$DEST\"\n" +
-		"fi\necho \"packvector, unzip, or python3 required to extract $0\" >&2\nexit 1\n"
-}
-
 type bufferedFileWriteCloser struct {
 	bw *bufio.Writer
 	f  io.Closer
@@ -279,6 +266,17 @@ func newBufferedFileWriteCloser(w io.WriteCloser, size int) io.WriteCloser {
 
 func (b *bufferedFileWriteCloser) Write(p []byte) (int, error) {
 	return b.bw.Write(p)
+}
+
+func (b *bufferedFileWriteCloser) Seek(offset int64, whence int) (int64, error) {
+	sk, ok := b.f.(io.Seeker)
+	if !ok {
+		return 0, fmt.Errorf("underlying writer is not seekable")
+	}
+	if err := b.bw.Flush(); err != nil {
+		return 0, err
+	}
+	return sk.Seek(offset, whence)
 }
 
 func (b *bufferedFileWriteCloser) Close() error {
@@ -541,10 +539,18 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".cpio.xz", "cpio", "xz"},
 		{".cpio", "cpio", ""},
 		{".zip", "zip", out.CodecID},
+		{".7z", "7z", out.CodecID},
+		{".wim", "wim", out.CodecID},
+		{".iso", "iso", ""},
+		{".cab", "cab", out.CodecID},
 		{".sfx", "zip", out.CodecID},
 		{".ar", "ar", ""},
 	}
 	if explicitFormat != "" {
+		norm := strings.ToLower(strings.TrimSpace(explicitFormat))
+		if norm == "sevenz" || norm == "7zip" {
+			return "7z", out
+		}
 		return explicitFormat, out
 	}
 	for _, row := range inferTable {

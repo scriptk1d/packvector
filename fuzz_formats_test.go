@@ -25,6 +25,7 @@ import (
 	"github.com/scriptk1d/packvector/pkg/format/squashfs"
 	"github.com/scriptk1d/packvector/pkg/format/tar"
 	"github.com/scriptk1d/packvector/pkg/format/udf"
+	"github.com/scriptk1d/packvector/pkg/format/wim"
 	"github.com/scriptk1d/packvector/pkg/format/xar"
 	"github.com/scriptk1d/packvector/pkg/format/zip"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -82,6 +83,7 @@ func FuzzARJOpen(f *testing.F)      { fuzzDriver(f, arj.Driver{}, "fuzz.arj", fa
 func FuzzHFSPlusOpen(f *testing.F)  { fuzzDriver(f, hfsplus.Driver{}, "fuzz.hfs", false) }
 func FuzzLZHOpen(f *testing.F)      { fuzzDriver(f, lzh.Driver{}, "fuzz.lzh", false) }
 func FuzzUDFOpen(f *testing.F)      { fuzzDriver(f, udf.Driver{}, "fuzz.iso", false) }
+func FuzzWIMOpen(f *testing.F)      { fuzzDriver(f, wim.Driver{}, "fuzz.wim", false) }
 
 func FuzzVHD(f *testing.F) {
 	f.Add([]byte{})

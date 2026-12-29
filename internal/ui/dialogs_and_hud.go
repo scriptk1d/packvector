@@ -610,6 +610,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 										{"tar.zst", ".tar.zst", wb.tPeek("pack.preset.tar_zst")},
 										{"zip", ".zip", wb.tPeek("pack.preset.zip")},
 										{"zip.zst", ".zip (Zstd)", wb.tPeek("pack.preset.zip_zst")},
+										{"7z", ".7z", wb.tPeek("pack.preset.7z")},
 										{"tar.xz", ".tar.xz", wb.tPeek("pack.preset.tar_xz")},
 										{"tar.gz", ".tar.gz", wb.tPeek("pack.preset.tar_gz")},
 									}
@@ -650,6 +651,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 							// 3. Compression Speed, Split Volumes & Optional AES-256 Encryption
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
+								curFmt := wb.PackPreset.Get()
 								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 										ui.Text(wb.tPeek("pack.speed")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
@@ -662,9 +664,17 @@ func (wb *Workbench) renderZeroPathPackModal() {
 										}, wb.PackSpeed, nil)
 									})
 
-									if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
-										renderSquareSwitch(wb.PackEncryptAES, wb.tPeek("pack.encrypt_aes"), nil)
-									}
+									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+										if curFmt == "7z" && wb.PackSolid != nil {
+											renderSquareSwitch(wb.PackSolid, wb.tPeek("pack.solid_7z"), nil)
+										}
+										if strings.HasPrefix(curFmt, "zip") || curFmt == "7z" {
+											renderSquareSwitch(wb.PackEncryptAES, wb.tPeek("pack.encrypt_aes"), nil)
+										}
+										if curFmt == "7z" && wb.PackEncryptAES.Get() && wb.PackEncryptHeaders != nil {
+											renderSquareSwitch(wb.PackEncryptHeaders, wb.tPeek("pack.encrypt_headers_7z"), nil)
+										}
+									})
 								})
 							})
 
@@ -682,13 +692,43 @@ func (wb *Workbench) renderZeroPathPackModal() {
 											{Key: "4480M", Label: "4480M"},
 										}, wb.PackSplitSize, nil)
 									})
-									renderSquareSwitch(wb.PackCreateRecovery, ".pvrec", nil)
+									ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+										renderSquareSwitch(wb.PackCreateRecovery, ".pvrec", nil)
+										if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
+											renderSquareSwitch(wb.PackCreateSFX, "SFX", nil)
+										}
+									})
 								})
 							})
 
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
-								if strings.HasPrefix(wb.PackPreset.Get(), "zip") && wb.PackEncryptAES.Get() {
+								curFmt := wb.PackPreset.Get()
+								if strings.HasPrefix(curFmt, "zip") && wb.PackCreateSFX.Get() {
+									ui.Column().Style(
+										s.Width(s.Fill), s.Padding(8, 10), s.Gap(6),
+										s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+									).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+											ui.Text(wb.tPeek("pack.sfx_target")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+											renderSquareSegmented([]input.SegmentOption{
+												{Key: "auto", Label: wb.tPeek("pack.sfx_auto")},
+												{Key: "posix", Label: wb.tPeek("pack.sfx_posix")},
+												{Key: "windows", Label: wb.tPeek("pack.sfx_windows")},
+											}, wb.PackSFXTarget, nil)
+										})
+										input.Text(wb.PackSFXBanner, input.TextOptions{
+											Placeholder: wb.tPeek("pack.sfx_banner_ph"),
+											OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+										})
+									})
+								}
+							})
+
+							ui.Dynamic(func() {
+								_ = wb.Language.Get()
+								curFmt := wb.PackPreset.Get()
+								if (strings.HasPrefix(curFmt, "zip") || curFmt == "7z") && wb.PackEncryptAES.Get() {
 									ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 										ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 											ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
@@ -1158,7 +1198,10 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 	}
 
 	preset := wb.PackPreset.Peek()
-	encryptAES := strings.HasPrefix(preset, "zip") && wb.PackEncryptAES.Peek()
+	is7z := preset == "7z"
+	encryptAES := (strings.HasPrefix(preset, "zip") || is7z) && wb.PackEncryptAES.Peek()
+	solid7z := is7z && (wb.PackSolid == nil || wb.PackSolid.Peek())
+	encHdrs7z := is7z && encryptAES && (wb.PackEncryptHeaders == nil || wb.PackEncryptHeaders.Peek())
 	pwd := wb.PackPassword.Peek()
 	if encryptAES {
 		if len(pwd) < 4 {
@@ -1166,14 +1209,34 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			return
 		}
 		if pwd != wb.PackPasswordConfirm.Peek() {
-			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), "Passwords do not match.", feedback.ToneWarning)
+			wb.ToastMgr.Push(wb.tPeek("toast.pwd_short.title"), wb.tPeek("pack.pwd_mismatch"), feedback.ToneWarning)
 			return
 		}
+	}
+
+	createSFX := strings.HasPrefix(preset, "zip") && wb.PackCreateSFX != nil && wb.PackCreateSFX.Peek()
+	sfxTarget := "auto"
+	sfxBanner := ""
+	if wb.PackSFXTarget != nil {
+		sfxTarget = wb.PackSFXTarget.Peek()
+	}
+	if wb.PackSFXBanner != nil {
+		sfxBanner = wb.PackSFXBanner.Peek()
 	}
 
 	ext := "." + preset
 	if preset == "zip.zst" {
 		ext = ".zip"
+	}
+	if createSFX {
+		switch sfxTarget {
+		case "windows":
+			ext = ".exe"
+		case "posix":
+			ext = ".sh"
+		default:
+			ext = ".sfx"
+		}
 	}
 	baseStem := strings.TrimSuffix(sources[0].Name, filepath.Ext(sources[0].Name))
 	if sources[0].IsDir || baseStem == "" {
@@ -1198,6 +1261,8 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 		formatID, codecID = "zip", "deflate"
 	case "zip.zst":
 		formatID, codecID = "zip", "zstd"
+	case "7z":
+		formatID, codecID = "7z", "lzma2"
 	case "tar.xz":
 		formatID, codecID = "tar", "xz"
 	case "tar.gz":
@@ -1281,13 +1346,18 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			FormatID:   formatID,
 			Inputs:     inputs,
 			Comment:    comment,
+			CreateSFX:  createSFX,
+			SFXTarget:  sfxTarget,
+			SFXBanner:  sfxBanner,
 			WriteOpts: vfs.WriteOptions{
-				CodecID:     codecID,
-				Level:       lvl,
-				Concurrency: max(workers, 0),
-				Encryption:  encMode,
-				Password:    pwdBytes,
-				SplitBytes:  splitBytes,
+				CodecID:        codecID,
+				Level:          lvl,
+				Concurrency:    max(workers, 0),
+				Encryption:     encMode,
+				EncryptHeaders: encHdrs7z,
+				Solid:          solid7z,
+				Password:       pwdBytes,
+				SplitBytes:     splitBytes,
 			},
 			Telemetry: wb.Session.Telemetry(),
 		})

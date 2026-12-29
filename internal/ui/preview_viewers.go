@@ -259,20 +259,77 @@ func (wb *Workbench) renderPreviewCommandBar() {
 func (wb *Workbench) buildPreviewModeTabs(e vfs.Entry, kind PreviewKind) []previewModeTab {
 	id := e.ID
 	ext := strings.ToLower(path.Ext(e.Path))
+	isRichDoc := !e.IsDir() && !e.IsSymlink() && isRichDocumentExt(ext)
 	isImg := !e.IsDir() && !e.IsSymlink() && isPreviewImageExt(ext)
+	isSVG := ext == ".svg"
 	isMD := ext == ".md" || ext == ".markdown"
 	isJSON := ext == ".json"
-	isKnownBin := ext == ".bin" || ext == ".so" || ext == ".exe" || ext == ".o" || ext == ".zst" || ext == ".gz" ||
-		(kind == PreviewCode && wb.PreviewLang.Peek() == "ascii")
+	isKnownBin := !isRichDoc && (ext == ".bin" || ext == ".so" || ext == ".exe" || ext == ".o" || ext == ".zst" || ext == ".gz" ||
+		(kind == PreviewCode && wb.PreviewLang.Peek() == "ascii"))
 
 	// Also treat files whose HexState payload contains NUL / non-UTF8 bytes as binary when currently in Hex.
-	if !isImg && !isMD && !isJSON && !isKnownBin && kind == PreviewHex && wb.HexState != nil {
+	if !isRichDoc && !isImg && !isMD && !isJSON && !isKnownBin && kind == PreviewHex && wb.HexState != nil {
 		if raw := wb.HexState.Data.Peek(); len(raw) > 0 && !isLikelyTextDiffPayload(raw) {
 			isKnownBin = true
 		}
 	}
 
 	switch {
+	case isRichDoc:
+		return []previewModeTab{
+			{
+				Key:     "Document",
+				Label:   wb.tPeek("preview.mode.rich_doc"),
+				Tooltip: wb.tPeek("preview.mode.rich_doc"),
+				Active:  kind == PreviewMarkdown || kind == PreviewCode,
+				OnClick: func() { wb.LoadPreviewAsync(id) },
+			},
+			{
+				Key:     "Hex",
+				Label:   wb.tPeek("preview.mode.hex"),
+				Tooltip: wb.tPeek("preview.mode.hex"),
+				Active:  kind == PreviewHex,
+				OnClick: func() { wb.LoadPreviewHexAsync(id) },
+			},
+			{
+				Key:     "ASCII",
+				Label:   wb.tPeek("preview.mode.ascii"),
+				Tooltip: wb.tPeek("preview.mode.ascii"),
+				Active:  kind == PreviewCode && wb.PreviewLang.Peek() == "ascii",
+				OnClick: func() { wb.LoadPreviewASCIIAsync(id) },
+			},
+		}
+	case isSVG:
+		return []previewModeTab{
+			{
+				Key:     "Image",
+				Label:   wb.tPeek("preview.mode.image"),
+				Tooltip: wb.tPeek("preview.mode.image"),
+				Active:  kind == PreviewImage,
+				OnClick: func() { wb.LoadPreviewAsync(id) },
+			},
+			{
+				Key:     "Source",
+				Label:   wb.tPeek("preview.mode.source"),
+				Tooltip: wb.tPeek("preview.mode.source"),
+				Active:  kind == PreviewCode,
+				OnClick: func() { wb.LoadPreviewSourceAsync(id) },
+			},
+			{
+				Key:     "Edit",
+				Label:   wb.tPeek("preview.mode.edit"),
+				Tooltip: wb.tPeek("preview.mode.edit"),
+				Active:  kind == PreviewEdit,
+				OnClick: func() { wb.LoadPreviewEditAsync(id) },
+			},
+			{
+				Key:     "Hex",
+				Label:   wb.tPeek("preview.mode.hex"),
+				Tooltip: wb.tPeek("preview.mode.hex"),
+				Active:  kind == PreviewHex,
+				OnClick: func() { wb.LoadPreviewHexAsync(id) },
+			},
+		}
 	case isImg:
 		return []previewModeTab{
 			{
@@ -818,9 +875,9 @@ func (wb *Workbench) renderFullHeightEditPreview() {
 					writable, _, _ := wb.Session.CanMutateInPlace()
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
-						wrapLbl := "Wrap: OFF"
+						wrapLbl := wb.t("preview.wrap_off")
 						if wrapOn {
-							wrapLbl = "Wrap: ON"
+							wrapLbl = wb.t("preview.wrap_on")
 						}
 						renderSquareHeaderBtn(wrapLbl, nil, "Toggle soft line wrap", func() {
 							wb.PreviewEditWrap.Set(!wb.PreviewEditWrap.Peek())
@@ -1056,26 +1113,24 @@ func (wb *Workbench) renderFullHeightImagePreview() {
 						s.SingleLine(true),
 					)
 
-				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
-					renderSquareHeaderBtn("", icons.ArrowLeft, "Previous Image", func() {
-						wb.OpenSiblingImagePreview(-1)
-					})
-					renderSquareHeaderBtn("", icons.ArrowRight, "Next Image", func() {
-						wb.OpenSiblingImagePreview(1)
-					})
-					ui.Dynamic(func() {
+				ui.Dynamic(func() {
+					_ = wb.Language.Get()
+					ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+						renderSquareHeaderBtn("", icons.ArrowLeft, wb.tPeek("preview.prev_image"), func() {
+							wb.OpenSiblingImagePreview(-1)
+						})
+						renderSquareHeaderBtn("", icons.ArrowRight, wb.tPeek("preview.next_image"), func() {
+							wb.OpenSiblingImagePreview(1)
+						})
 						actual := wb.PreviewImageActual.Get()
-						lbl := "Fit"
+						lbl := wb.tPeek("preview.fit")
 						if actual {
 							lbl = "100%"
 						}
-						renderSquareHeaderBtn(lbl, nil, "Toggle Fit / Actual Size", func() {
+						renderSquareHeaderBtn(lbl, nil, wb.tPeek("preview.actual_fit_tip"), func() {
 							wb.PreviewImageActual.Set(!wb.PreviewImageActual.Peek())
 						})
-					})
-					ui.Text(func() string { return wb.t("preview.backdrop") }).Style(s.FontSize(9.5), s.TextColor(s.Palette.TextMuted))
-					ui.Dynamic(func() {
-						_ = wb.Language.Get()
+						ui.Text(wb.tPeek("preview.backdrop")).Style(s.FontSize(9.5), s.TextColor(s.Palette.TextMuted))
 						cur := wb.PreviewImageBackdrop.Get()
 						for _, opt := range []struct {
 							key, lbl string
