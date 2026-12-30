@@ -10,7 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/scriptk1d/packvector?include_prereleases&sort=semver&label=Release&color=10b981)](https://github.com/scriptk1d/packvector/releases)
 [![License](https://img.shields.io/badge/License-MIT%20%26%20MITNC--1.0-red)](./LICENSE)
 
-[Capabilities](#what-you-can-do) · [Supported Formats](#supported-formats) · [Quick Start](#quick-start) · [Command Line](#command-line-usage) · [Developer Docs](./docs/ARCHITECTURE.md) · [Releases](https://github.com/scriptk1d/packvector/releases)
+[Capabilities](#what-you-can-do) · [Supported Formats](#supported-formats) · [Quick Start](#quick-start) · [User Manual](./docs/USER_MANUAL.md) · [Command Line](#command-line-usage) · [Developer Docs](./docs/ARCHITECTURE.md) · [Releases](https://github.com/scriptk1d/packvector/releases)
 
 </div>
 
@@ -107,6 +107,7 @@ packvector update
 
 ## Documentation
 
+- **[User Manual](./docs/USER_MANUAL.md)** — Visual guide to browsing, Grid/List views, creating & encrypting archives, search, security audits, recovery records, and shortcuts.
 - **[Architecture & Developer Guide](./docs/ARCHITECTURE.md)** — Internal engineering design, security model, building from source, and contributor verification workflows.
 - **[Performance Benchmarks](./docs/BENCHMARKS.md)** — Measured throughput and compression ratio data across codecs, containers, filesystem images, and incremental edits.
 - **[GitHub Releases](https://github.com/scriptk1d/packvector/releases)** — Pre-built installers, packages, checksums, and release notes.
