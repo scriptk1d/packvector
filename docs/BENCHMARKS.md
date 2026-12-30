@@ -26,7 +26,7 @@ Iterative CPU and `alloc_space` `pprof` flamegraphs isolated bottlenecks across 
 | Workload | Before Optimization | After Optimization | Speedup / Alloc Gain | Primary Engineering Optimization |
 | :--- | :---: | :---: | :---: | :--- |
 | **`pbzx` Compress (`4 MiB`)** | `4.3 MB/s` (`26.9k allocs`) | **`684.7 MB/s`** (`54 allocs`) | **159.2x faster** (`-99.8%` allocs) | `512 KiB` parallel chunks + `lzmafast` progressive `litStreak` strides |
-| **`7z_lzma2` Pack (`8 MiB`)** | `4.2 MB/s` (`60.4k allocs`) | **`613.9 MB/s`** (`959 allocs`) | **146.2x faster** (`-98.4%` allocs) | Zero-alloc [pkg/lzmafast](file:///home/antigravity/scriptk1d/packvector/pkg/lzmafast) parallel Hash4 + `CTZ64` matchlen |
+| **`7z_lzma2` Pack (`8 MiB`)** | `4.2 MB/s` (`60.4k allocs`) | **`613.9 MB/s`** (`959 allocs`) | **146.2x faster** (`-98.4%` allocs) | Zero-alloc [pkg/lzmafast](../pkg/lzmafast) parallel Hash4 + `CTZ64` matchlen |
 | **`xz` Compress (`4 MiB`)** | `4.5 MB/s` (`26.0k allocs`) | **`574.9 MB/s`** (`76 allocs`) | **127.8x faster** (`31.09% -> 30.67%` ratio) | Parallel XZ 1.0.4 blocks + pooled flat range coder & `probUpdateTable` |
 | **`tar.xz` Pack (`8 MiB`)** | `5.4 MB/s` (`62.3k allocs`) | **`233.5 MB/s`** (`1.3k allocs`) | **43.2x faster** (`-97.8%` allocs) | Multi-block XZ pipeline + zero rolling-hash allocs |
 | **`cab_mszip` Extract (`8 MiB`)** | `61.4 MB/s` (`60.9 MB/op`) | **`2,040.8 MB/s`** (`365 KB/op`) | **33.2x faster** (`167x` less alloc) | Pooled `flate` readers & CFDATA buffers + parallel folder decode |
@@ -50,19 +50,97 @@ Iterative CPU and `alloc_space` `pprof` flamegraphs isolated bottlenecks across 
 
 ---
 
-## 3. Built-In 32 MiB End-to-End CLI Benchmark
+## 3. Built-In 5-Category CLI Benchmark Suite (`packvector bench -full -json`)
 
-Executed directly with the compiled binary via `packvector bench -mb 32` (`4` worker threads, AVX-512F/BW Goasm active):
+Executed directly with the compiled binary via `packvector bench -full -json` (`8 MiB` synthetic mixed corpus, `2` CPUs, `AVX-512 (Goasm)`, `512`-bit vectors, total elapsed `2843.5 ms`):
 
-| Workload | Pack / Throughput | Extract Speed | Output Size Ratio | Total Elapsed |
-| :--- | :---: | :---: | :---: | :---: |
-| **`.zip` (Deflate Level 5)** | **`268.3 MiB/s`** | **`2,088.5 MiB/s`** | `31.3%` | `134.6 ms` |
-| **`.zip` (AES-256 + Deflate Level 5)** | **`238.9 MiB/s`** | **`848.5 MiB/s`** | `31.3%` | `171.7 ms` |
-| **`.tar.zst` (Zstd Level 3)** | `161.5 MiB/s` | **`905.4 MiB/s`** | `30.4%` | `233.5 ms` |
-| **Recovery Record (`.pvrec` 10% Parity, SIMD)** | `250.1 MiB/s` | — | `+10%` sidecar | `38.9 ms` |
-| **SIMD `GF(2^8)` `MulAdd` (64 MiB L2-hot)** | **`23,103.3 MiB/s`** | — | — | `2.8 ms` |
-| **SIMD `ContainsFoldASCII` (64 MiB L2-hot)** | **`24,627.1 MiB/s`** | — | — | `2.6 ms` |
+### 3.1 Stream Codecs (`codec`)
 
+| Workload | Detail | Pack / Compress | Extract / Decompress | Size Ratio | Elapsed |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`codec/brotli`** | Q4 dictionary | `118.3 MiB/s` | `233.1 MiB/s` | `30.7%` | `102.0 ms` |
+| **`codec/bzip2`** | L5 BWT | `20.3 MiB/s` | `98.8 MiB/s` | `31.7%` | `474.6 ms` |
+| **`codec/compress`** | LZW 12-16 bit | `105.1 MiB/s` | `312.6 MiB/s` | `39.4%` | `101.7 ms` |
+| **`codec/deflate`** | L5 RFC 1951 | `1,056.5 MiB/s` | `2,643.8 MiB/s` | `31.3%` | `10.6 ms` |
+| **`codec/gzip`** | L5 CRC32 | `860.4 MiB/s` | `1,884.3 MiB/s` | `31.3%` | `13.5 ms` |
+| **`codec/lz4`** | L3 block | `484.5 MiB/s` | `920.7 MiB/s` | `32.4%` | `25.2 ms` |
+| **`codec/lzip`** | L3 LZMA CRC32 | `130.7 MiB/s` | `108.8 MiB/s` | `31.0%` | `134.8 ms` |
+| **`codec/lzma`** | L3 single-stream | `116.4 MiB/s` | `93.0 MiB/s` | `30.9%` | `154.7 ms` |
+| **`codec/pbzx`** | 16 MiB XZ chunks | `710.4 MiB/s` | `1,235.6 MiB/s` | `30.6%` | `17.7 ms` |
+| **`codec/s2`** | high-speed | `1,050.0 MiB/s` | `2,226.8 MiB/s` | `32.3%` | `11.2 ms` |
+| **`codec/xz`** | L3 LZMA2 multi-core | `783.9 MiB/s` | `1,327.8 MiB/s` | `30.6%` | `16.2 ms` |
+| **`codec/zstd`** | L3 multi-core | `450.1 MiB/s` | `849.9 MiB/s` | `31.0%` | `27.2 ms` |
+
+### 3.2 Archive Containers (`container`)
+
+| Workload | Detail | Pack / Compress | Extract / Decompress | Size Ratio | Elapsed |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`.tar (Store)`** | uncompressed POSIX tar | `47.8 MiB/s` | `1,800.0 MiB/s` | `100.4%` | `171.8 ms` |
+| **`.tar.zst (Zstd L3)`** | multi-core zstd | `502.6 MiB/s` | `782.2 MiB/s` | `30.4%` | `26.1 ms` |
+| **`.tar.lz4 (LZ4 L3)`** | fast frame lz4 | `489.9 MiB/s` | `1,084.1 MiB/s` | `38.8%` | `23.7 ms` |
+| **`.tar.s2 (S2)`** | high-throughput s2 | `1,171.9 MiB/s` | `1,351.0 MiB/s` | `33.3%` | `12.7 ms` |
+| **`.tar.gz (Gzip L5)`** | deflate + CRC32 | `750.9 MiB/s` | `1,205.5 MiB/s` | `31.3%` | `17.3 ms` |
+| **`.tar.bz2 (Bzip2 L5)`** | Burrows-Wheeler | `21.9 MiB/s` | `89.6 MiB/s` | `31.7%` | `455.3 ms` |
+| **`.tar.xz (XZ L3)`** | parallel LZMA2 blocks | `540.2 MiB/s` | `916.2 MiB/s` | `30.6%` | `23.5 ms` |
+| **`.tar.lz (LZIP L3)`** | GNU LZMA + CRC32 | `117.3 MiB/s` | `107.0 MiB/s` | `30.7%` | `143.0 ms` |
+| **`.zip (Deflate L5)`** | batch worker pool | `1,078.2 MiB/s` | `2,916.2 MiB/s` | `31.3%` | `10.2 ms` |
+| **`.zip (Zstd L5)`** | method 93 Zstandard | `524.3 MiB/s` | `1,834.1 MiB/s` | `30.8%` | `19.6 ms` |
+| **`.zip (AES-256)`** | WinZip AE-2 + Deflate | `828.3 MiB/s` | `1,330.0 MiB/s` | `31.3%` | `15.7 ms` |
+| **`.zip (ZipCrypto)`** | legacy stream cipher | `866.3 MiB/s` | `614.7 MiB/s` | `31.3%` | `22.2 ms` |
+| **`.7z (LZMA2 Solid)`** | solid folder compression | `814.2 MiB/s` | `716.0 MiB/s` | `30.5%` | `21.0 ms` |
+| **`.7z (Zstd Solid)`** | 7z zstd solid | `420.1 MiB/s` | `871.1 MiB/s` | `30.4%` | `28.2 ms` |
+| **`.7z (AES-256 Header+Data)`** | encrypted 7z headers | `244.0 MiB/s` | `100.3 MiB/s` | `30.6%` | `112.6 ms` |
+| **`.cpio (Newc)`** | SVR4 CRC cpio | `1,559.0 MiB/s` | `1,817.9 MiB/s` | `100.0%` | `9.5 ms` |
+| **`.ar (GNU/BSD)`** | static archive container | `1,569.7 MiB/s` | `2,501.1 MiB/s` | `100.0%` | `8.3 ms` |
+| **`.cab (MSZIP)`** | Microsoft Cabinet | `298.4 MiB/s` | `1,224.5 MiB/s` | `31.8%` | `33.3 ms` |
+| **`.wim (XPRESS)`** | Windows Imaging | `204.4 MiB/s` | `2,254.6 MiB/s` | `32.4%` | `42.7 ms` |
+| **`.xar (Zlib)`** | XML TOC + zlib heap | `534.6 MiB/s` | `1,357.5 MiB/s` | `31.3%` | `20.9 ms` |
+| **`.deb (Zstd)`** | Debian ar/tar.zst | `410.6 MiB/s` | `1,194.9 MiB/s` | `30.4%` | `26.2 ms` |
+| **`.rpm (Zstd)`** | RPM v4 cpio.zst | `356.0 MiB/s` | `645.1 MiB/s` | `30.5%` | `34.9 ms` |
+| **`.lzh (LH5)`** | LHA Huffman LZSS | `219.2 MiB/s` | `1,246.3 MiB/s` | `31.1%` | `42.9 ms` |
+| **`.arj (Method 1)`** | ARJ LZ77 Huffman | `151.9 MiB/s` | `2,612.7 MiB/s` | `31.2%` | `55.7 ms` |
+| **`.cfb (Compound)`** | OLE2 structured storage | `989.8 MiB/s` | `2,414.4 MiB/s` | `100.9%` | `11.4 ms` |
+
+### 3.3 Filesystem & Disk Images (`filesystem`)
+
+| Workload | Detail | Pack / Compress | Extract / Decompress | Size Ratio | Elapsed |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`.squashfs (Zstd)`** | 4K-128K block SquashFS | `965.3 MiB/s` | `2,593.8 MiB/s` | `30.9%` | `11.4 ms` |
+| **`.squashfs (Gzip)`** | gzip SquashFS | `823.4 MiB/s` | `1,980.1 MiB/s` | `31.4%` | `13.8 ms` |
+| **`.erofs (Compact)`** | immutable EROFS | `1,694.7 MiB/s` | `2,632.1 MiB/s` | `100.3%` | `7.8 ms` |
+| **`.iso (ISO-9660/RR)`** | Rock Ridge + Joliet | `456.4 MiB/s` | `2,782.7 MiB/s` | `101.0%` | `20.4 ms` |
+| **`.udf (ECMA-167)`** | optical/disk UDF | `1,038.5 MiB/s` | `2,751.7 MiB/s` | `107.2%` | `10.6 ms` |
+| **`.ext4 (Linux)`** | extents + CRC32c | `1,178.7 MiB/s` | `3,021.2 MiB/s` | `101.4%` | `9.4 ms` |
+| **`.fat (FAT32)`** | DOS/EFI FAT32 | `368.6 MiB/s` | `2,524.0 MiB/s` | `101.0%` | `24.9 ms` |
+| **`.exfat (Flash)`** | 64-bit Upcase exFAT | `960.5 MiB/s` | `2,542.5 MiB/s` | `101.1%` | `11.5 ms` |
+| **`.hfs (HFS+)`** | Apple B-tree catalog | `1,160.7 MiB/s` | `2,244.0 MiB/s` | `100.8%` | `10.5 ms` |
+| **`.ntfs (Windows)`** | MFT $DATA residents | `400.9 MiB/s` | `3,133.6 MiB/s` | `103.1%` | `22.5 ms` |
+
+### 3.4 Security, Crypto & Recovery (`security`)
+
+| Workload | Detail | Pack / Throughput | Extract / Verify | Elapsed |
+| :--- | :--- | :---: | :---: | :---: |
+| **`Recovery Record (.pvrec 10%)`** | RS-GF(2^8) SIMD create + verify | `323.6 MiB/s` | `2,050.9 MiB/s` | `8.7 ms` |
+| **`AES-256-CTR Stream Cipher`** | 256-bit hardware AES-NI / ARMv8 | `3,432.9 MiB/s` | `4,145.9 MiB/s` | `4.3 ms` |
+| **`SHA-256 Content Digest`** | SHA-NI / ARMv8 crypto hash | `1,032.0 MiB/s` | — | `7.8 ms` |
+| **`CRC-32 Integrity Checksum`** | hardware PCLMUL / slicing-by-8 | `18,699.3 MiB/s` | — | `0.4 ms` |
+| **`YAML Security Audit (4096 entries)`** | path traversal + bomb + builtin rules | `8,418.2 MiB/s` | — | `3.8 ms` |
+| **`Incremental ZIP Append (Raw Copy)`** | zero-recompress central directory rewrite | `4,365.3 MiB/s` | — | `1.8 ms` |
+
+### 3.5 SIMD Kernels (`simd`)
+
+| Kernel | Detail | Throughput | Elapsed |
+| :--- | :--- | :---: | :---: |
+| **`SIMD MulAddGF256 (RS Parity)`** | 64 KiB x 1024 | `30,848.6 MiB/s` | `2.1 ms` |
+| **`SIMD XorBytes`** | 64 KiB x 1024 | `27,910.3 MiB/s` | `2.3 ms` |
+| **`SIMD ContainsFoldASCII`** | case-insensitive scan | `44,066.9 MiB/s` | `1.5 ms` |
+| **`SIMD ToLowerASCII`** | branchless lowercase | `32,418.7 MiB/s` | `2.0 ms` |
+| **`SIMD ByteHistogram256`** | 256-bin entropy stats | `3,634.7 MiB/s` | `17.6 ms` |
+| **`SIMD ShannonEntropy`** | histogram + log2 | `3,470.0 MiB/s` | `18.4 ms` |
+| **`SIMD CountByte`** | newline/sentinel count | `84,909.0 MiB/s` | `0.8 ms` |
+| **`SIMD IsAllZero`** | sparse hole detect | `15,406,836.8 MiB/s` | `0.0 ms` |
+| **`SIMD IsValidASCII`** | charset prefilter | `15,058,823.5 MiB/s` | `0.0 ms` |
+| **`SIMD IndexNewlines`** | text preview indexer | `9,237.6 MiB/s` | `6.9 ms` |
 ---
 
 ## 4. SIMD Acceleration Kernels (`pkg/simd`, 64 KiB Buffer)
@@ -89,7 +167,7 @@ Standalone CLI `packvector simd -bench` (`64 MiB L2-hot`): `XOR Bytes = 37,149.5
 
 ## 5. Stream Codecs (`pkg/codec/*`, 4 MiB Mixed Corpus)
 
-Measured via `BenchmarkStreamCodecs` in [benchmark_test.go](file:///home/antigravity/scriptk1d/packvector/internal/engine/benchmark_test.go) across all 11 registered codecs (total suite `alloc_space` dropped `9.73 GB -> 785 MB`, **-91.9%**):
+Measured via `BenchmarkStreamCodecs` in [benchmark_test.go](../internal/engine/benchmark_test.go) across all 11 registered codecs (total suite `alloc_space` dropped `9.73 GB -> 785 MB`, **-91.9%**):
 
 | Codec | Level | Ratio | Compress Speed | Decompress Speed | Decompress Allocs / Op |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -111,7 +189,7 @@ Measured via `BenchmarkStreamCodecs` in [benchmark_test.go](file:///home/antigra
 
 ## 6. End-to-End Archive & Filesystem Containers (8 MiB Tree, Full Disk I/O + Security Sandbox)
 
-Measured via `BenchmarkContainersPackAndExtract` in [benchmark_test.go](file:///home/antigravity/scriptk1d/packvector/internal/engine/benchmark_test.go) (`18` files across nested folders, `70%` code + `30%` incompressible binary, writing to real temp files and extracting through `security.RootWriter` / `os.OpenRoot`).
+Measured via `BenchmarkContainersPackAndExtract` in [benchmark_test.go](../internal/engine/benchmark_test.go) (`18` files across nested folders, `70%` code + `30%` incompressible binary, writing to real temp files and extracting through `security.RootWriter` / `os.OpenRoot`).
 
 ### 6.1 Compressed & Standard Archive Containers
 
@@ -175,7 +253,7 @@ Adding a `4 KiB` file into an existing `16 MiB` archive (`BenchmarkInPlaceIncrem
 | **`.zip` In-Place Add (`RawEntryCopier` Pass-Through)** | **`18.86 ms`** | **`889.5 MB/s`** | **`0.57 MiB`** | **`983`** |
 | **`.tar.zst` In-Place Add (Pooled Stream Rewrite)** | **`64.87 ms`** | **`258.6 MB/s`** | `19.9 MiB` | `2,470` |
 
-Driver-level `BenchmarkSevenZipNonSolidRawCopy` confirms **`1,538.6 MB/s`** (`4.09 ms`, passthrough) vs **`49.2 MB/s`** (`127.9 ms`, full LZMA2 recompression) = **`31.3x` faster** (`5.1x` on `zstd`: `1,551.8 MB/s` vs `303.9 MB/s`), while [pkg/vfs](file:///home/antigravity/scriptk1d/packvector/pkg/vfs) `RawEntryCopier` keeps unmodified `.zip` and non-solid `.7z` folders untouched with sub-`0.6 MiB` heap overhead.
+Driver-level `BenchmarkSevenZipNonSolidRawCopy` confirms **`1,538.6 MB/s`** (`4.09 ms`, passthrough) vs **`49.2 MB/s`** (`127.9 ms`, full LZMA2 recompression) = **`31.3x` faster** (`5.1x` on `zstd`: `1,551.8 MB/s` vs `303.9 MB/s`), while [pkg/vfs](../pkg/vfs) `RawEntryCopier` keeps unmodified `.zip` and non-solid `.7z` folders untouched with sub-`0.6 MiB` heap overhead.
 
 ---
 
@@ -198,8 +276,9 @@ Measured via `go test -run=^$ -bench=. ./pkg/recovery ./pkg/format/zip`:
 Run the built-in CLI benchmark (recommended quick check):
 
 ```bash
-packvector bench -mb 32
-packvector bench -mb 32 -json
+packvector bench -full
+packvector bench -full -json
+packvector bench -mb 8 -category all -json
 packvector simd -bench
 ```
 

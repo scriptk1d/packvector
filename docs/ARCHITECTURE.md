@@ -34,7 +34,7 @@ flowchart TD
         Formats["pkg/format/* (24 Isolated Container & FS Drivers)"]
         Codecs["pkg/codec/* (pkg/codec Registry + 12 Stream Codecs)"]
         Recovery["pkg/recovery (.pvrec / .par2 Parity & Repair)"]
-        SIMD["pkg/simd (Go simd/archsimd + Scalar Fallback)"]
+        SIMD["pkg/simd (AVX-512/AVX2 Goasm + simd/archsimd + Scalar)"]
         Updater["pkg/updater (Reuses nothing/updater + SHA-256 + Elevation)"]
     end
 
@@ -110,7 +110,7 @@ flowchart TD
 ### 3.1 Stream Codecs (`pkg/codec` & `pkg/codec/*`)
 - Every compression algorithm implements `codec.StreamCodec` (`ID`, `Extensions`, `MatchMagic`, `NewReader`, `NewWriter`).
 - Seekable multi-block decoders such as XZ also implement `codec.RandomAccessStreamCodec` (`NewReaderAt`) to fan out block decompression across CPU cores.
-- **11 Registered Codec Packages (12 Codecs, all Read/Write)**: `brotli`, `bzip2`, `deflate`, `gzip` (parallel), `lz4`, `lzip` (parallel multi-member GNU `.lz`), `lzw` (Unix `.Z` LZC), `pbzx`, `s2`, `xz` (`xz` / `lzma`), and `zstd`.
+- **11 Registered Codec Packages (12 Codecs, all Read/Write)**: `brotli`, `bzip2`, `deflate`, `gzip` (parallel), `lz4`, `lzip` (parallel multi-member GNU `.lz` backed by `pkg/lzmafast`), `lzw` (Unix `.Z` LZC), `pbzx`, `s2`, `xz` (`xz` / `lzma`), and `zstd`.
 
 ### 3.2 Virtual Filesystem & Storage Layering (`pkg/vfs` & `pkg/format/*`)
 All 24 container and filesystem drivers compile independently under `pkg/format/*` and connect strictly through `pkg/vfs`:
@@ -122,7 +122,7 @@ All 24 container and filesystem drivers compile independently under `pkg/format/
 - **Transparent Container & Image Unwrapping (`pkg/vfs`)**: Before invoking a filesystem or archive `FormatDriver`, `pkg/vfs` transparently unwraps:
   1. Multi-volume sets (`volume.go`: `.001/.002/...`, `.z01/.zip`, `.part1.rar`, SFX stubs).
   2. Virtual disk containers (`qcow2.go`, `vhd.go`, `vhdx.go`, `vmdk.go`, `dmg.go`, `simg.go`).
-  3. Partition tables (`partition.go`: GPT / MBR / APM partition offsets exposed cleanly as seekable regions to `fat`, `exfat`, `ntfs`, `ext4`, `hfsplus`, `iso`, `udf`, `squashfs`, `erofs`, or `wim`).
+  3. Partition tables (`partition.go`, `partition_reader.go`: discovers all GPT / MBR+EBR / APM partitions—including unformatted/swap entries and UTF-16LE GPT names—and exposes them as top-level virtual directory nodes via `multiPartitionReader` backed by seekable regions for `fat`, `exfat`, `ntfs`, `ext4`, `hfsplus`, `iso`, `udf`, `squashfs`, `erofs`, or `wim`).
 
 ### 3.3 Core Engine (`internal/engine`)
 - **`engine.Session` (`session.go`, `session_query.go`, `session_ops.go`, `unwrap.go`)**: Manages a stack of mounted archive layers (`layerIndex`) cleanly separated by concern:
@@ -133,7 +133,7 @@ All 24 container and filesystem drivers compile independently under `pkg/format/
   - `TopologyRandomAccess` (e.g., ZIP, ISO, FAT/EXT4/NTFS): Groups small files (`<= 4 MiB`) and large files (`> 4 MiB`) sorted by physical offset and fans them across parallel worker goroutines.
   - `TopologySolidStream` (e.g., 7z, RAR): Partitions work by independent solid stream ID so solid blocks decompress sequentially without lock contention while separate blocks decode in parallel.
   - `TopologySequential` (e.g., `.tar.*`, `.cpio.*`): Uses a single-pass pipelined stream demuxer (`dispatcher_direct.go`) with asynchronous bounded disk write queues (`32 MiB` cap) and pooled `64 KiB` buffers.
-- **Analytics, Mutation & Packing (`packer.go`, `packer_batch.go`, `mutator.go`, `mutator_batch_rename.go`, `mutator_convert.go`, `password_book.go`, `search.go`, `diff.go`, `dedup.go`, `sfx.go`)**: Handles folder/file packing with glob include/exclude filtering, flattened path packing, loop-safe symlink dereferencing, post-pack integrity verification and guarded source cleanup (`TestAfterPack`, `DeleteSources`), separate archive generation (`ExecutePackEach`), smart incremental editing (`replace`, `update`, `freshen`, `sync` via `AddPathsWithOptions` and `SolidFolderCopier`/`RawEntryCopier` block passthrough), atomic pattern/regex/case/counter batch multi-rename (`PreviewBatchRename` / `BatchRenamePathsInActive`), encryption (`AES-256` WinZip AE-2 / ZipCrypto / 7z encrypted headers), format conversion with optional `.pvrec` generation, integrity verification, MRU password book management, multi-core content grep, in-memory archive diffing, duplicate SHA-256 grouping, and self-extracting `.zip` / `.7z` stubs.
+- **Analytics, Mutation, Packing & Benchmarks (`packer.go`, `packer_collect.go`, `packer_batch.go`, `mutator.go`, `mutator_batch_rename.go`, `mutator_convert.go`, `password_book.go`, `search.go`, `diff.go`, `dedup.go`, `sfx.go`, `benchmark_suite.go`)**: Handles folder/file packing with glob include/exclude filtering, flattened path packing, loop-safe symlink dereferencing, post-pack integrity verification and guarded source cleanup (`TestAfterPack`, `DeleteSources`), separate archive generation (`ExecutePackEach`), smart incremental editing (`replace`, `update`, `freshen`, `sync` via `AddPathsWithOptions` and `SolidFolderCopier`/`RawEntryCopier` block passthrough), atomic pattern/regex/case/counter batch multi-rename (`PreviewBatchRename` / `BatchRenamePathsInActive`), encryption (`AES-256` WinZip AE-2 / ZipCrypto / 7z encrypted headers), format conversion with optional `.pvrec` generation, integrity verification, MRU password book management, multi-core content grep, in-memory archive diffing, duplicate SHA-256 grouping, self-extracting `.zip` / `.7z` stubs, and the unified 5-category benchmark suite (`benchmark_suite.go`: `codec`, `container`, `filesystem`, `security`, `simd`) shared by the engine, CLI (`packvector bench`), and GUI Benchmark modal.
 
 ### 3.4 Data Flow: Opening, Screening, and Safely Extracting an Archive
 
@@ -167,14 +167,15 @@ flowchart LR
 ```
 
 ### 3.5 Security Sandbox & Rule Engine (`internal/security`)
-- **`scanner.go`, `yaml_rules.go`, `yaml_rules_matcher.go` & `yaml_rules_compiler.go`**: Pre-flight static analysis + streaming inspection using `builtin_rules.yaml` and user-imported YAML rules (compatible with **PackVector YAML**, **Sigma**, and **Nuclei `file:`** signatures). Separates rule registry CRUD (`yaml_rules.go`), YAML/Sigma/Nuclei parsing & regex compilation (`yaml_rules_compiler.go`), and SIMD payload/entropy scanning (`yaml_rules_matcher.go`).
+- **`scanner.go`, `scanner_stream.go`, `yaml_rules.go`, `yaml_rules_matcher.go` & `yaml_rules_compiler.go`**: Separates pre-flight static entry analysis (`scanner.go`), parallel streaming hash/payload auditing and extension-spoofing detection (`scanner_stream.go`), rule registry CRUD (`yaml_rules.go`), YAML/Sigma/Nuclei parsing & regex compilation (`yaml_rules_compiler.go`), and SIMD payload/entropy scanning (`yaml_rules_matcher.go`) over `builtin_rules.yaml` and user-imported rules.
 - **`rootwriter.go`, `rootwriter_finalize.go` & `smartroot.go`**:
   - Enforces kernel-confined filesystem access via Go's `os.OpenRoot`, stopping pre-existing symlink escape targets, chained symlink traversal (`CVE-2025-4517` / `CVE-2025-11001` patterns), relative `..` escapes, NTFS Alternate Data Streams, DOS reserved device names, trailing-dot/space spoofing, and BiDi override filenames.
   - Detects spoofed executable headers (PE / ELF / Mach-O / script shebangs disguised with benign extensions) and decompression bombs exceeding configured ratio/total caps.
   - Isolates conflict prompt/auto-rename resolution, post-write deferred hardlink/symlink/permission finalization, and SIMD `IsAllZero` sparse hole writing into `rootwriter_finalize.go`, while propagating Mark-of-the-Web (`motw_*.go`) and safe `user.*` extended attributes (`xattr_*.go`).
 
-### 3.6 SIMD Acceleration & Fault-Tolerant Recovery (`pkg/simd`, `pkg/recovery`)
-- **`pkg/simd`**: Uses Go 1.27's official `simd/archsimd` under `GOEXPERIMENT=simd` (AMD64 AVX-512 / AVX2 / SSE and ARM64 NEON, without hand-written assembly or `unsafe`) and builds cleanly with bit-exact scalar fallback when `GOEXPERIMENT` is omitted. Accelerates `MulAddGF256`, `XorBytes`, `ContainsFoldASCII`, `CountByte`, `HasZeroByte`, `IsAllZero`, and `ToLowerASCII`.
+### 3.6 SIMD Acceleration, Fast LZMA & Fault-Tolerant Recovery (`pkg/simd`, `pkg/lzmafast`, `pkg/recovery`)
+- **`pkg/simd`**: Dispatches 512-bit AVX-512F+BW (`simd_avx512_amd64.s`) and 256-bit AVX2 (`simd_avx2_amd64.s`) Goasm kernels on AMD64 across all `!purego` builds, complemented by Go 1.27 `simd/archsimd` under `GOEXPERIMENT=simd` (AMD64 and ARM64 NEON) and bit-exact pure-Go scalar fallbacks under `-tags purego` or CPUs without vector extensions. Accelerates `MulAddGF256`, `XorBytes`, `ContainsFoldASCII`, `CountByte`, `HasZeroByte`, `IsAllZero`, `IsValidASCII`, `HasControlOrNonASCII`, `EqualPrefixLen`, `ToLowerASCII`, `ByteHistogram256`, `ShannonEntropy`, and `IndexNewlines`.
+- **`pkg/lzmafast`**: Parallel LZMA / LZMA2 / XZ / PBZX / LZIP engine using pooled flat range coders, progressive literal strides, and AVX2 match-length scanning (`matchlen_amd64.s`) with scalar `CTZ64` fallback.
 - **`pkg/recovery`**: Encodes and repairs sidecar `.pvrec` files (`PVREC001` header + `K` data shards + `M` parity shards using Cauchy GF(2^8) erasure coding over `64 KiB` cache-friendly stripes with full-file SHA-256 verification) as well as `.par2` verification/repair. Damaged ZIP containers missing an End-of-Central-Directory record fall back to `PK\x03\x04` local header salvage inside `pkg/format/zip`.
 
 ### 3.7 Cross-Platform Self-Updater (`pkg/updater`)
@@ -211,9 +212,9 @@ sequenceDiagram
 ```
 
 ### 3.8 Desktop Workbench, CLI, i18n & OS Integration (`internal/ui`, `internal/cli`, `internal/i18n`, `internal/platform`)
-- **Desktop Workbench State Decomposition (`internal/ui/state*.go`)**: `ui.Workbench` (`state.go`) composes dedicated embedded state controllers (`BrowserState` in `state_browser.go`, `PreviewControllerState` in `state_preview.go`, `TransferModalState` in `state_transfer.go` + `state_transfer_extract.go` + `state_mutate.go` + `state_batch_rename.go`, `AuditRuleState` in `state_audit.go`, `ToolsState` in `state_tools.go`, `PreferencesState`, and `NativeDialogHooks`), preserving promoted signal access while keeping each controller domain focused.
-- **Modular Single-Concern Views (`internal/ui`)**: Built with `github.com/egoist/mygo` and `github.com/scriptk1d/nothing` (`layout` split tree, `table`, `tree`, `code`, `hexview`, `markdown`, `input`, `feedback`, `palette`). View rendering is isolated by surface (`view_workbench_shell.go`, `view_browser_toolbar.go`, `view_command_palette.go`, `view_browser_menus.go`, `view_dir_tree.go`, `view_browser_table.go`, `view_structure.go`, `view_audit.go`, `preview_pane.go`, `preview_code.go`, `preview_binary.go`, `dialogs_pack.go`, `dialogs_extract_prompts.go`, `modals_winrar.go`, `modals_batch_rename.go`, `hud_capsule.go`, `modal_search.go`, `modal_diff.go`, `tabs_state.go`, `tabs_view.go`, `updater_ctrl.go`, `about_modal.go`). Heavy indexing, search, audit, benchmarking, and update downloads run asynchronously and post reactive snapshots onto the UI thread (`ctx.Post`).
-- **Headless CLI Domain Split (`internal/cli`)**: `app.go` handles top-level command dispatch and stdin spooling, delegating cleanly to `cmd_browse.go` (`ls`, `cat`, `grep`, `info`, `diff`, `search`), `cmd_archive.go` (`extract -recursive`, `pack -filter -sfx`, `add -mode`, `rm`, `rn` single and `-find/-replace/-regex/-case/-prefix/-suffix/-dry-run/-json`, `comment`, `convert -format -filter -sfx -recovery`), `cmd_security.go` (`audit`, `hash`, `test`, `protect`, `repair`), and `cmd_system.go` (`integrate`, `simd`, `update`, `completion`).
+- **Desktop Workbench State Decomposition (`internal/ui/state*.go`)**: `ui.Workbench` (`state.go`) composes dedicated embedded state controllers (`BrowserState` in `state_browser.go` + `state_selection.go` for multi-select and marquee box selection, `PreviewControllerState` in `state_preview.go` + `state_preview_edit.go`, `TransferModalState` in `state_transfer.go` + `state_transfer_open.go` + `state_transfer_extract.go` + `state_mutate.go` + `state_batch_rename.go`, `AuditRuleState` in `state_audit.go`, `ToolsState` in `state_tools.go`, `PreferencesState` in `settings.go`, and `NativeDialogHooks`), preserving promoted signal access while keeping each controller domain focused.
+- **Modular Single-Concern Views (`internal/ui`)**: Built with `github.com/egoist/mygo` and `github.com/scriptk1d/nothing` (`layout` split tree, `table`, `tree`, `code`, `hexview`, `markdown`, `input`, `feedback`, `palette`). View rendering is isolated by surface (`view_workbench_shell.go`, `view_browser_toolbar.go`, `view_command_palette.go`, `view_browser_menus.go`, `view_dir_tree.go`, `view_browser_table.go`, `view_structure.go`, `view_audit.go`, `view_audit_rules.go`, `view_settings.go`, `preview_pane.go`, `preview_code.go`, `preview_binary.go`, `dialogs_pack.go`, `dialogs_extract_prompts.go`, `modals_winrar.go`, `modals_info_rules.go`, `modals_batch_rename.go`, `modals_drop_choice.go`, `hud_capsule.go`, `modal_search.go`, `modal_diff.go`, `tabs_state.go`, `tabs_view.go`, `updater_ctrl.go`, `about_modal.go`). Heavy indexing, search, audit, benchmarking, and update downloads run asynchronously and post reactive snapshots onto the UI thread (`ctx.Post`).
+- **Headless CLI Domain Split (`internal/cli`)**: `app.go` handles top-level command dispatch and stdin spooling, delegating cleanly to `cmd_browse.go` (`ls`, `cat`, `grep`, `info`, `diff`, `search`), `cmd_archive.go` (`extract -recursive`, `pack -filter -sfx`, `add -mode`, `rm`, `rn` single and `-find/-replace/-regex/-case/-prefix/-suffix/-dry-run/-json`, `comment`, `convert -format -filter -sfx -recovery`), `cmd_security.go` (`audit`, `hash`, `test`, `protect`, `repair`), `bench_json.go` (`bench -mb -category -full -json`), and `cmd_system.go` (`integrate`, `simd`, `update`, `completion`).
 - **Localization (`internal/i18n`)**: Embeds JSON translation catalogs (`en`, `zh-CN`, `zh-TW`, `ja`), tested strictly by `internal/i18n/i18n_test.go` for complete key parity and identical `fmt` verb signatures.
 - **OS Integration (`internal/platform`, `internal/appicon`)**: Registers right-click context menus (`integrate`), exports Windows 11 Sparse Package / macOS Finder extension bundles, and embeds PNG/SVG/ICO/ICNS branding assets for Linux XDG/GTK4, Windows taskbar/EXE, and macOS Dock.
 
@@ -231,8 +232,11 @@ GOEXPERIMENT=simd CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvecto
 GOEXPERIMENT=simd CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
   go build -trimpath -ldflags="-s -w -H=windowsgui" -o packvector.exe ./cmd/packvector
 
-# Standard scalar fallback build (omits GOEXPERIMENT=simd)
+# Default Goasm build without GOEXPERIMENT=simd
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
+
+# Pure-Go scalar fallback build (disables Goasm SIMD kernels)
+CGO_ENABLED=0 go build -tags purego -trimpath -ldflags="-s -w" -o packvector ./cmd/packvector
 ```
 
 ### Verification & Architecture Hygiene Gates
