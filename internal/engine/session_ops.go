@@ -39,7 +39,7 @@ func (s *Session) SetCharset(encName string) (resolved string, changed int) {
 		return charset.EncodingUTF8, 0
 	}
 	cur := s.layers[len(s.layers)-1]
-	resolved, changed = charset.ApplyEntries(cur.Entries, encName)
+	resolved, changed = applyLayerCharset(cur.Entries, encName)
 	cur.Charset = resolved
 	var rules *security.RuleEngine
 	if s.autoScanRules {

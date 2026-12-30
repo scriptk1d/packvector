@@ -129,12 +129,12 @@ type lzmaState struct {
 	lc          uint32
 	lpMask      uint32
 	pbMask      uint32
-	isMatch     [numStates << 4]uint16
-	isRep       [numStates]uint16
-	isRepG0     [numStates]uint16
-	isRepG1     [numStates]uint16
-	isRepG2     [numStates]uint16
-	isRepG0Long [numStates << 4]uint16
+	isMatch     [16 << 4]uint16
+	isRep       [16]uint16
+	isRepG0     [16]uint16
+	isRepG1     [16]uint16
+	isRepG2     [16]uint16
+	isRepG0Long [16 << 4]uint16
 	lenProb     lenProbs
 	repLenProb  lenProbs
 	posSlot     [4][64]uint16
@@ -145,10 +145,18 @@ type lzmaState struct {
 }
 
 var (
-	litUpdateState      = [12]uint32{0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5}
-	matchUpdateState    = [12]uint32{7, 7, 7, 7, 7, 7, 7, 10, 10, 10, 10, 10}
-	repUpdateState      = [12]uint32{8, 8, 8, 8, 8, 8, 8, 11, 11, 11, 11, 11}
-	shortRepUpdateState = [12]uint32{9, 9, 9, 9, 9, 9, 9, 11, 11, 11, 11, 11}
+	litUpdateState      = [16]uint32{0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5}
+	matchUpdateState    = [16]uint32{7, 7, 7, 7, 7, 7, 7, 10, 10, 10, 10, 10}
+	repUpdateState      = [16]uint32{8, 8, 8, 8, 8, 8, 8, 11, 11, 11, 11, 11}
+	shortRepUpdateState = [16]uint32{9, 9, 9, 9, 9, 9, 9, 11, 11, 11, 11, 11}
+
+	probUpdateTable = func() (t [4096]uint16) {
+		for pr := range 2048 {
+			t[pr<<1] = uint16(pr + ((2048 - pr) >> moveBits))
+			t[(pr<<1)|1] = uint16(pr - (pr >> moveBits))
+		}
+		return t
+	}()
 
 	initStateTemplate = buildInitStateTemplate()
 )
@@ -228,6 +236,15 @@ func (s *lzmaState) litSlice(litState uint32) []uint16 {
 		return s.litExtra[off : off+litProbsPerState]
 	}
 	return s.litFast[off : off+litProbsPerState]
+}
+
+func (s *lzmaState) litArray(litState uint32) *[litProbsPerState]uint16 {
+	if s.litExtra == nil {
+		off := int(litState&0xf) * litProbsPerState
+		return (*[litProbsPerState]uint16)(s.litFast[off : off+litProbsPerState])
+	}
+	off := int(litState) * litProbsPerState
+	return (*[litProbsPerState]uint16)(s.litExtra[off : off+litProbsPerState])
 }
 
 // Fast-path pools to eliminate per-block/per-stream heap allocations.

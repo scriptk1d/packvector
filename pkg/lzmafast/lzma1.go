@@ -21,17 +21,19 @@ type LZMA1WriteOptions struct {
 	PropsOut    *[5]byte
 }
 
+const lzma1MaxBatchStep = 4 << 20
+
 var (
-	lzma1WinPool1M = sync.Pool{New: func() any { b := make([]byte, (1<<20)+(256<<10)+maxMatchLen); return &b }}
-	lzma1WinPool4M = sync.Pool{New: func() any { b := make([]byte, (4<<20)+(256<<10)+maxMatchLen); return &b }}
+	lzma1WinPool1M = sync.Pool{New: func() any { b := make([]byte, (1<<20)+lzma1MaxBatchStep+maxMatchLen); return &b }}
+	lzma1WinPool4M = sync.Pool{New: func() any { b := make([]byte, (4<<20)+lzma1MaxBatchStep+maxMatchLen); return &b }}
 )
 
 func getLZMA1Win(need int) ([]byte, *[]byte, int) {
 	switch {
-	case need <= (1<<20)+(256<<10)+maxMatchLen:
+	case need <= (1<<20)+lzma1MaxBatchStep+maxMatchLen:
 		p := lzma1WinPool1M.Get().(*[]byte)
 		return (*p)[:need], p, 1
-	case need <= (4<<20)+(256<<10)+maxMatchLen:
+	case need <= (4<<20)+lzma1MaxBatchStep+maxMatchLen:
 		p := lzma1WinPool4M.Get().(*[]byte)
 		return (*p)[:need], p, 2
 	default:
@@ -55,6 +57,7 @@ func putLZMA1Win(p *[]byte, tier int) {
 type LZMA1Writer struct {
 	dst        io.Writer
 	dictCap    int
+	step       int
 	isFast     bool
 	eosMarker  bool
 	win        []byte
@@ -107,7 +110,7 @@ func NewLZMA1Writer(w io.Writer, opts LZMA1WriteOptions) (*LZMA1Writer, error) {
 		}
 	}
 
-	step := 256 << 10
+	step := min(max(dictCap*4, 256<<10), lzma1MaxBatchStep)
 	winCap := dictCap + step + maxMatchLen
 	win, winPtr, winTier := getLZMA1Win(winCap)
 
@@ -119,6 +122,7 @@ func NewLZMA1Writer(w io.Writer, opts LZMA1WriteOptions) (*LZMA1Writer, error) {
 	lw := &LZMA1Writer{
 		dst:       w,
 		dictCap:   dictCap,
+		step:      step,
 		isFast:    opts.Level > 0 && opts.Level <= 3,
 		eosMarker: opts.EOSMarker || opts.WriteHeader,
 		win:       win,
@@ -153,14 +157,20 @@ func (w *LZMA1Writer) encodeWindow(flushAll bool) error {
 	if limit <= w.encPos {
 		return nil
 	}
-	w.encPos = encodeFastRange(
-		&w.re, w.s, w.ht, w.win,
-		0, w.encPos, limit, w.streamBias, w.dictCap,
-		1<<30, false, w.isFast,
-	)
-	if len(w.re.buf) >= 32<<10 {
-		if err := w.flushOut(); err != nil {
-			return err
+	for w.encPos < limit {
+		rangeLim := 48 << 10
+		if len(w.re.buf) == 0 && w.re.upperBoundBytes() >= rangeLim {
+			rangeLim = w.re.upperBoundBytes() + (16 << 10)
+		}
+		w.encPos = encodeFastRange(
+			&w.re, w.s, w.ht, w.win,
+			0, w.encPos, limit, w.streamBias, w.dictCap,
+			rangeLim, false, w.isFast,
+		)
+		if len(w.re.buf) >= 32<<10 {
+			if err := w.flushOut(); err != nil {
+				return err
+			}
 		}
 	}
 	if !flushAll && w.encPos > w.dictCap {
@@ -201,7 +211,7 @@ func (w *LZMA1Writer) Write(p []byte) (int, error) {
 		w.fillPos += take
 		p = p[take:]
 		written += take
-		if w.fillPos-w.encPos >= (256<<10)+maxMatchLen {
+		if w.fillPos-w.encPos >= w.step+maxMatchLen {
 			if err := w.encodeWindow(false); err != nil {
 				return written, err
 			}
@@ -370,7 +380,7 @@ func (r *LZMA1Reader) decodeStep() error {
 
 	pos := int(d.total)
 	posState := uint32(pos) & s.pbMask
-	state := s.state
+	state := s.state & 0xf
 	b, err := rd.decodeBit(&s.isMatch[(state<<4)|posState])
 	if err != nil {
 		return err
@@ -378,7 +388,7 @@ func (r *LZMA1Reader) decodeStep() error {
 	if b == 0 {
 		prev := d.prevByte()
 		var matchByte byte
-		if s.state >= 7 {
+		if state >= 7 {
 			matchByte = d.byteAt(int(s.rep[0]) + 1)
 		}
 		lit, err := decodeLiteral(rd, s, prev, matchByte, pos)
@@ -484,7 +494,8 @@ func (r *LZMA1Reader) fill() error {
 	if r.eos {
 		return io.EOF
 	}
-	for r.dict.freeSpace() >= maxMatchLen {
+	d := r.dict
+	for d.freeSpace() >= maxMatchLen {
 		if r.remSize == 0 {
 			r.eos = true
 			if !r.rd.possiblyAtEnd() {
@@ -501,6 +512,48 @@ func (r *LZMA1Reader) fill() error {
 				return err
 			}
 			return io.EOF
+		}
+
+		if r.rd.ensureFast(64) {
+			avail := min(d.freeSpace(), d.cap-d.wpos) - maxMatchLen
+			if r.remSize >= 0 {
+				remCap := int(min(r.remSize, 1<<30)) - maxMatchLen
+				if remCap < avail {
+					avail = remCap
+				}
+			}
+			if avail > 0 {
+				startWPos := d.wpos
+				posBias := d.total - int64(startWPos)
+				newOut, eos, err := decodeLZMA1FastLoop(&r.rd, r.s, d.buf, startWPos, startWPos+avail, posBias, d.cap)
+				written := newOut - startWPos
+				if written > 0 {
+					d.wpos += written
+					if d.wpos >= d.cap {
+						d.wpos -= d.cap
+					}
+					d.avail += written
+					d.total += int64(written)
+					if r.remSize > 0 {
+						r.remSize -= int64(written)
+					}
+				}
+				if err != nil {
+					return err
+				}
+				if eos {
+					r.eosMarker = true
+					r.eos = true
+					if !r.rd.possiblyAtEnd() {
+						return ErrCorruptStream
+					}
+					if r.remSize > 0 {
+						return ErrSizeMismatch
+					}
+					return io.EOF
+				}
+				continue
+			}
 		}
 
 		err := r.decodeStep()

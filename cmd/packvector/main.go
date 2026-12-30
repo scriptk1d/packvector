@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -113,19 +114,31 @@ func main() {
 		}
 	}
 
+	if pvui.SharpWindowGTKCSS != "" {
+		_ = mygo.Theme.SetGTKCSS(pvui.SharpWindowGTKCSS)
+	}
+	if runtime.GOOS != "darwin" {
+		mygo.App.SetMenu(nil)
+	}
+
 	mygo.App.OnReady(func() {
 		appicon.BootstrapAppIcon()
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:        "PackVector Archiver",
-			Width:        1360,
-			Height:       840,
-			MinWidth:     960,
-			MinHeight:    580,
-			Frameless:    true,
-			CornerRadius: 0,
-			Page:         zoom.BuildPageOptions(false),
-			Content:      ui.View(wb.RenderRootView),
+			Title:             "PackVector Archiver",
+			Width:             1360,
+			Height:            840,
+			MinWidth:          960,
+			MinHeight:         580,
+			TitleBarStyle:     mygo.TitleBarHiddenInset,
+			HideWindowButtons: runtime.GOOS != "darwin",
+			CornerRadius:      0,
+			Page:              zoom.BuildPageOptions(false),
+			Content:           ui.View(wb.RenderRootView),
 		})
+		if runtime.GOOS != "darwin" {
+			win.SetMenu(mygo.NewMenu(nil))
+		}
+		pvui.EnforceNativeSquareCorners(win)
 		wb.MainWin = win
 		appicon.ApplyWindowIcon(win)
 		win.OnMaximize(func() { wb.WinMaximized.Set(true) })

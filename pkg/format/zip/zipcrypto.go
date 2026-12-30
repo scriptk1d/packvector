@@ -82,7 +82,7 @@ func encryptZipCryptoPayload(compPayload []byte, rawCRC uint32, password []byte)
 }
 
 // CreateLegacyZipCrypto creates an encrypted ZIP entry using classic PKWARE ZipCrypto for compatibility.
-func CreateLegacyZipCrypto(zw *kpzip.Writer, fh *kpzip.FileHeader, password []byte, level int) (io.WriteCloser, error) {
+func CreateLegacyZipCrypto(zw rawEntryCreator, fh *kpzip.FileHeader, password []byte, level int) (io.WriteCloser, error) {
 	if len(password) == 0 {
 		return nil, vfs.ErrPasswordRequired
 	}

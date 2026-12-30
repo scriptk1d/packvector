@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"testing"
+	"time"
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
@@ -174,5 +177,241 @@ func TestCPIOConcatenatedInitramfsAndCompoundExtensions(t *testing.T) {
 		if sc := (Driver{}).Probe(ctx, vfs.ProbeContext{Name: name}); sc < 90 {
 			t.Fatalf("expected high probe score for %s, got %d", name, sc)
 		}
+	}
+}
+
+type cpioBufferedCaptureSink struct {
+	got map[string][]byte
+}
+
+func (s *cpioBufferedCaptureSink) ThreadSafe() bool { return true }
+func (s *cpioBufferedCaptureSink) ConsumeEntry(_ context.Context, e *vfs.Entry, r io.Reader) error {
+	if r == nil {
+		s.got[e.Path] = nil
+		return nil
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	s.got[e.Path] = b
+	return nil
+}
+func (s *cpioBufferedCaptureSink) ConsumeBufferedEntry(_ context.Context, e *vfs.Entry, payload []byte) error {
+	s.got[e.Path] = append([]byte(nil), payload...)
+	return nil
+}
+
+func TestCPIOWriteBatchDeterministicParityAndErrorCancel(t *testing.T) {
+	ctx := context.Background()
+	drv := Driver{}
+	mtime := time.Unix(1700000123, 0)
+
+	specs := []struct {
+		hdr  vfs.EntryHeader
+		body []byte
+	}{
+		{vfs.EntryHeader{Path: "dir", Mode: fs.ModeDir | 0o755, UID: 1, GID: 2, ModTime: mtime}, nil},
+		{vfs.EntryHeader{Path: "dir/empty.txt", Mode: 0o644, UID: 10, GID: 20, ModTime: mtime}, nil},
+		{vfs.EntryHeader{Path: "dir/hello.txt", Mode: 0o644, UID: 100, GID: 200, ModTime: mtime}, []byte("hello cpio world!")},
+		{vfs.EntryHeader{Path: "dir/odd_len_bin", Mode: 0o755, ModTime: mtime}, []byte("12345")},
+		{vfs.EntryHeader{Path: "dir/symlink", Mode: fs.ModeSymlink | 0o777, LinkTarget: "hello.txt", ModTime: mtime}, nil},
+	}
+
+	var wantBuf bytes.Buffer
+	seqW, err := drv.Create(ctx, &wantBuf, vfs.WriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantRaw int64
+	for _, sp := range specs {
+		ew, err := seqW.CreateEntry(ctx, sp.hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sp.body) > 0 {
+			if _, err := ew.Write(sp.body); err != nil {
+				t.Fatal(err)
+			}
+			wantRaw += int64(len(sp.body))
+		}
+		if err := ew.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seqW.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, conc := range []int{1, 4} {
+		var gotBuf bytes.Buffer
+		aw, err := drv.Create(ctx, &gotBuf, vfs.WriteOptions{Concurrency: conc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bw, ok := aw.(vfs.BatchArchiveWriter)
+		if !ok {
+			t.Fatalf("expected cpio writer to implement vfs.BatchArchiveWriter")
+		}
+		ch := make(chan vfs.BatchItem, len(specs))
+		for _, sp := range specs {
+			body := sp.body
+			hdr := sp.hdr
+			ch <- vfs.BatchItem{
+				Header: hdr,
+				Open: func(_ context.Context) (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(body)), nil
+				},
+			}
+		}
+		close(ch)
+		var gotRaw int64
+		if err := bw.WriteBatch(ctx, ch, func(rawDelta, _ int64) { gotRaw += rawDelta }); err != nil {
+			t.Fatalf("WriteBatch(conc=%d): %v", conc, err)
+		}
+		if err := aw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if gotRaw != wantRaw {
+			t.Fatalf("conc=%d rawDelta mismatch: got %d want %d", conc, gotRaw, wantRaw)
+		}
+		if !bytes.Equal(gotBuf.Bytes(), wantBuf.Bytes()) {
+			t.Fatalf("conc=%d WriteBatch mismatch vs CreateEntry", conc)
+		}
+	}
+
+	// Verify ExtractBatch buffered fast path on raw and zstd-compressed CPIO.
+	for _, tc := range []struct {
+		name    string
+		codecID string
+	}{
+		{"test.cpio", ""},
+		{"test.cpio.zst", "zstd"},
+	} {
+		var zBuf bytes.Buffer
+		zw, err := drv.Create(ctx, &zBuf, vfs.WriteOptions{CodecID: tc.codecID, Level: 1, Concurrency: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zbw := zw.(vfs.BatchArchiveWriter)
+		ch := make(chan vfs.BatchItem, len(specs))
+		for _, sp := range specs {
+			body := sp.body
+			ch <- vfs.BatchItem{
+				Header: sp.hdr,
+				Open:   func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil },
+			}
+		}
+		close(ch)
+		if err := zbw.WriteBatch(ctx, ch, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw := zBuf.Bytes()
+		rd, err := drv.Open(ctx, bytes.NewReader(raw), vfs.OpenOptions{Name: tc.name, Size: int64(len(raw))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sink := &cpioBufferedCaptureSink{got: make(map[string][]byte)}
+		if err := rd.ExtractBatch(ctx, nil, sink); err != nil {
+			t.Fatal(err)
+		}
+		_ = rd.Close()
+		if !bytes.Equal(sink.got["dir/hello.txt"], []byte("hello cpio world!")) || !bytes.Equal(sink.got["dir/odd_len_bin"], []byte("12345")) {
+			t.Fatalf("%s buffered extract mismatch: %+v", tc.name, sink.got)
+		}
+	}
+
+	// Open error propagation.
+	sentinelErr := errors.New("cpio open failure")
+	var errOut bytes.Buffer
+	awErr, _ := drv.Create(ctx, &errOut, vfs.WriteOptions{Concurrency: 4})
+	bwErr := awErr.(vfs.BatchArchiveWriter)
+	errCh := make(chan vfs.BatchItem, 1)
+	errCh <- vfs.BatchItem{
+		Header: vfs.EntryHeader{Path: "fail.bin", Mode: 0o644, ModTime: mtime},
+		Open:   func(context.Context) (io.ReadCloser, error) { return nil, sentinelErr },
+	}
+	close(errCh)
+	if err := bwErr.WriteBatch(ctx, errCh, nil); !errors.Is(err, sentinelErr) {
+		t.Fatalf("expected sentinel open error, got %v", err)
+	}
+	_ = awErr.Close()
+
+	// Context cancellation.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	var cancelOut bytes.Buffer
+	awCancel, _ := drv.Create(ctx, &cancelOut, vfs.WriteOptions{Concurrency: 4})
+	bwCancel := awCancel.(vfs.BatchArchiveWriter)
+	cCh := make(chan vfs.BatchItem, 1)
+	if err := bwCancel.WriteBatch(cCtx, cCh, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	_ = awCancel.Close()
+}
+
+func TestCPIOSpoolDiskSpillAndCleanup(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	t.Setenv("TMP", tempDir)
+	t.Setenv("TEMP", tempDir)
+
+	ctx := context.Background()
+	drv := Driver{}
+	const payloadSize = 17 << 20
+	payload := bytes.Repeat([]byte{0x12, 0x34, 0x56, 0x78}, payloadSize/4)
+	mtime := time.Unix(1700000456, 0)
+
+	var out bytes.Buffer
+	aw, err := drv.Create(ctx, &out, vfs.WriteOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw := aw.(vfs.BatchArchiveWriter)
+	ch := make(chan vfs.BatchItem, 2)
+	ch <- vfs.BatchItem{
+		Header: vfs.EntryHeader{Path: "big_spilled_cpio.bin", Mode: 0o644, ModTime: mtime},
+		Open:   func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(payload)), nil },
+	}
+	ch <- vfs.BatchItem{
+		Header: vfs.EntryHeader{Path: "small.txt", Mode: 0o644, ModTime: mtime},
+		Open:   func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("ok"))), nil },
+	}
+	close(ch)
+	if err := bw.WriteBatch(ctx, ch, nil); err != nil {
+		t.Fatalf("WriteBatch >16MiB spill: %v", err)
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	leftovers, err := os.ReadDir(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("expected all spilled temp files cleaned up, found %d", len(leftovers))
+	}
+
+	raw := out.Bytes()
+	r, err := drv.Open(ctx, bytes.NewReader(raw), vfs.OpenOptions{Name: "spill.cpio", Size: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if len(r.Entries()) != 2 || r.Entries()[0].UncompressedSize != payloadSize {
+		t.Fatalf("unexpected entries after >16MiB spill: %+v", r.Entries())
+	}
+	rc, err := r.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("spilled cpio payload mismatch: err=%v len=%d", err, len(got))
 	}
 }

@@ -51,58 +51,143 @@ func newUDFWriter(ctx context.Context, w io.Writer, _ vfs.WriteOptions) (vfs.Arc
 	}, nil
 }
 
+const udfSpoolSlabSize = 512 << 10
+
+var (
+	udfSlabPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, udfSpoolSlabSize)
+			return &b
+		},
+	}
+	udfFIDBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 8<<10)
+			return &b
+		},
+	}
+	udfZeroSector [udfSectorSize]byte
+	udfZeroChunk  [32 * udfSectorSize]byte
+	udfCRCTable   = buildUDFCRCTable()
+)
+
+func buildUDFCRCTable() [256]uint16 {
+	var tbl [256]uint16
+	for i := range 256 {
+		crc := uint16(i) << 8
+		for range 8 {
+			if crc&0x8000 != 0 {
+				crc = (crc << 1) ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+		tbl[i] = crc
+	}
+	return tbl
+}
+
 type udfSpool struct {
-	mem     bytes.Buffer
-	tmp     *os.File
-	spilled bool
-	size    int64
+	slabs    [udfHybridSpoolLimit / udfSpoolSlabSize]*[]byte
+	numSlabs int
+	tmp      *os.File
+	spilled  bool
+	size     int64
+}
+
+func (s *udfSpool) spillToFile() error {
+	f, err := os.CreateTemp("", "packvector-udf-*.spool")
+	if err != nil {
+		return err
+	}
+	rem := s.size
+	for i := 0; i < s.numSlabs && rem > 0; i++ {
+		n := int(min(int64(udfSpoolSlabSize), rem))
+		if _, wErr := f.Write((*s.slabs[i])[:n]); wErr != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return wErr
+		}
+		rem -= int64(n)
+	}
+	for i := 0; i < s.numSlabs; i++ {
+		udfSlabPool.Put(s.slabs[i])
+		s.slabs[i] = nil
+	}
+	s.numSlabs = 0
+	s.tmp = f
+	s.spilled = true
+	return nil
 }
 
 func (s *udfSpool) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if !s.spilled && s.mem.Len()+len(p) > udfHybridSpoolLimit {
-		f, err := os.CreateTemp("", "packvector-udf-*.spool")
-		if err != nil {
+	if !s.spilled && s.size+int64(len(p)) > udfHybridSpoolLimit {
+		if err := s.spillToFile(); err != nil {
 			return 0, err
 		}
-		if s.mem.Len() > 0 {
-			if _, err := io.Copy(f, &s.mem); err != nil {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-				return 0, err
-			}
-			s.mem.Reset()
-		}
-		s.tmp = f
-		s.spilled = true
 	}
-	var (
-		n   int
-		err error
-	)
 	if s.spilled {
-		n, err = s.tmp.Write(p)
-	} else {
-		n, err = s.mem.Write(p)
+		n, err := s.tmp.Write(p)
+		s.size += int64(n)
+		return n, err
 	}
-	s.size += int64(n)
-	return n, err
+	written := 0
+	for written < len(p) {
+		slabIdx := int(s.size / udfSpoolSlabSize)
+		slabOff := int(s.size % udfSpoolSlabSize)
+		if slabIdx >= len(s.slabs) {
+			if err := s.spillToFile(); err != nil {
+				return written, err
+			}
+			n, err := s.tmp.Write(p[written:])
+			s.size += int64(n)
+			return written + n, err
+		}
+		ptr := s.slabs[slabIdx]
+		if ptr == nil {
+			ptr = udfSlabPool.Get().(*[]byte)
+			s.slabs[slabIdx] = ptr
+			s.numSlabs = slabIdx + 1
+		}
+		copied := copy((*ptr)[slabOff:], p[written:])
+		written += copied
+		s.size += int64(copied)
+	}
+	return written, nil
 }
 
-func (s *udfSpool) reader() (io.Reader, error) {
-	if !s.spilled {
-		return bytes.NewReader(s.mem.Bytes()), nil
+func (s *udfSpool) copyRangeDirect(dst io.Writer, off, length int64) error {
+	if length <= 0 {
+		return nil
 	}
-	if _, err := s.tmp.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	cur := off
+	rem := length
+	for rem > 0 {
+		slabIdx := int(cur / udfSpoolSlabSize)
+		slabOff := int(cur % udfSpoolSlabSize)
+		take := int(min(rem, int64(udfSpoolSlabSize-slabOff)))
+		if _, err := dst.Write((*s.slabs[slabIdx])[slabOff : slabOff+take]); err != nil {
+			return err
+		}
+		cur += int64(take)
+		rem -= int64(take)
 	}
-	return s.tmp, nil
+	return nil
 }
 
 func (s *udfSpool) cleanup() {
-	s.mem.Reset()
+	for i := 0; i < s.numSlabs; i++ {
+		if s.slabs[i] != nil {
+			udfSlabPool.Put(s.slabs[i])
+			s.slabs[i] = nil
+		}
+	}
+	s.numSlabs = 0
+	s.spilled = false
+	s.size = 0
 	if s.tmp != nil {
 		name := s.tmp.Name()
 		_ = s.tmp.Close()
@@ -131,7 +216,7 @@ type udfNode struct {
 	feLBA      uint32 // partition-relative LBA of File Entry (Tag 261)
 	dataLBA    uint32 // partition-relative LBA of external data/FID blocks (when not inline)
 	dataBlocks uint32
-	fidBytes   []byte
+	fidLen     int
 	extAlloc   []byte // Tag 258 continuation extent blocks if >116 long_ads
 	extLBA     uint32
 }
@@ -379,10 +464,10 @@ func (uw *udfWriter) Close() error {
 		curPartLBA++
 	}
 	for _, d := range allDirs {
-		fidLen := estimateUDFFIDStreamLen(d)
-		if fidLen > udfInlineMaxBytes {
+		d.fidLen = estimateUDFFIDStreamLen(d)
+		if d.fidLen > udfInlineMaxBytes {
 			d.dataLBA = curPartLBA
-			d.dataBlocks = uint32((fidLen + int(udfSectorSize) - 1) / int(udfSectorSize))
+			d.dataBlocks = uint32((d.fidLen + int(udfSectorSize) - 1) / int(udfSectorSize))
 			curPartLBA += d.dataBlocks
 		}
 	}
@@ -415,34 +500,17 @@ func (uw *udfWriter) Close() error {
 	partLen := curPartLBA
 	totalSectors := udfPartStartLBA + partLen + 1 // +1 for trailing AVDP at last LBA
 
-	// Build FID streams now that all FE LBAs and Directory data LBAs are finalized.
-	for _, d := range allDirs {
-		d.fidBytes = buildUDFFIDStream(d)
-	}
-
 	volLabel := uw.comment
 	if volLabel == "" {
 		volLabel = "PACKVECTOR_UDF"
 	}
 
-	// Build VDS Descriptors (PVD, IUVD, PD, LVD, USD, TD) for Main VDS (32..47) and Reserve VDS (48..63).
-	mainVDS := buildUDFVDS(udfMVDSLBA, volLabel, partLen, uw.now)
-	resVDS := buildUDFVDS(udfRVDSLBA, volLabel, partLen, uw.now)
-
-	// Build LVID (LBA 64) + TD (LBA 65).
-	lvidSec := buildUDFLVID(udfLVIDLBA, partLen, uint32(len(allFiles)), uint32(len(allDirs)), nextUID, uw.now)
-	lvidTD := make([]byte, udfSectorSize)
-	stampUDFDescriptor(lvidTD, tagTerminatingDesc, udfLVIDLBA+1, 512)
-
-	// Build AVDP at LBA 256 and trailing AVDP at totalSectors-1.
-	avdp1 := buildUDFAVDP(udfAVDP1LBA, udfMVDSLBA, udfRVDSLBA)
-	avdp2 := buildUDFAVDP(totalSectors-1, udfMVDSLBA, udfRVDSLBA)
-
 	// 1. Write System Area (0..15), VRS (16..18), zero pad (19..31).
 	if err := writeUDFZeroSectors(uw.out, 16); err != nil {
 		return err
 	}
-	if err := writeUDFVRS(uw.out); err != nil {
+	var secBuf [udfSectorSize]byte
+	if err := writeUDFVRS(uw.out, secBuf[:]); err != nil {
 		return err
 	}
 	if err := writeUDFZeroSectors(uw.out, 32-19); err != nil {
@@ -450,53 +518,72 @@ func (uw *udfWriter) Close() error {
 	}
 
 	// 2. Write Main VDS (32..47), Reserve VDS (48..63), LVID+TD (64..65), pad (66..255), AVDP1 (256).
-	if _, err := uw.out.Write(mainVDS); err != nil {
+	vdsBuf := vfs.GetSmallBuf() // 32 KiB == udfVDSSectors * udfSectorSize
+	buildUDFVDSInto(vdsBuf, udfMVDSLBA, volLabel, partLen, uw.now)
+	if _, err := uw.out.Write(vdsBuf); err != nil {
+		vfs.PutSmallBuf(vdsBuf)
 		return err
 	}
-	if _, err := uw.out.Write(resVDS); err != nil {
+	buildUDFVDSInto(vdsBuf, udfRVDSLBA, volLabel, partLen, uw.now)
+	if _, err := uw.out.Write(vdsBuf); err != nil {
+		vfs.PutSmallBuf(vdsBuf)
 		return err
 	}
-	if _, err := uw.out.Write(lvidSec); err != nil {
+	vfs.PutSmallBuf(vdsBuf)
+
+	buildUDFLVIDInto(secBuf[:], udfLVIDLBA, partLen, uint32(len(allFiles)), uint32(len(allDirs)), nextUID, uw.now)
+	if _, err := uw.out.Write(secBuf[:]); err != nil {
 		return err
 	}
-	if _, err := uw.out.Write(lvidTD); err != nil {
+	clear(secBuf[:])
+	stampUDFDescriptor(secBuf[:], tagTerminatingDesc, udfLVIDLBA+1, 512)
+	if _, err := uw.out.Write(secBuf[:]); err != nil {
 		return err
 	}
 	if err := writeUDFZeroSectors(uw.out, udfAVDP1LBA-(udfLVIDLBA+2)); err != nil {
 		return err
 	}
-	if _, err := uw.out.Write(avdp1); err != nil {
+	buildUDFAVDPInto(secBuf[:], udfAVDP1LBA, udfMVDSLBA, udfRVDSLBA)
+	if _, err := uw.out.Write(secBuf[:]); err != nil {
 		return err
 	}
 
 	// 3. Write Partition 0: FSD (LBA 0).
-	fsd := buildUDFFSD(volLabel, uw.root.feLBA, uw.now)
-	if _, err := uw.out.Write(fsd); err != nil {
+	buildUDFFSDInto(secBuf[:], volLabel, uw.root.feLBA, uw.now)
+	if _, err := uw.out.Write(secBuf[:]); err != nil {
 		return err
 	}
 
 	// 4. Write Directory FEs.
 	for _, d := range allDirs {
-		fe := uw.buildUDFFileEntry(d)
-		if _, err := uw.out.Write(fe); err != nil {
+		uw.buildUDFFileEntryInto(secBuf[:], d)
+		if _, err := uw.out.Write(secBuf[:]); err != nil {
 			return err
 		}
 	}
 
-	// 5. Write out-of-line Directory FID blocks.
+	// 5. Write out-of-line Directory FID blocks using a pooled temporary buffer.
+	fidBufPtr := udfFIDBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*fidBufPtr) <= udfHybridSpoolLimit {
+			*fidBufPtr = (*fidBufPtr)[:0]
+			udfFIDBufPool.Put(fidBufPtr)
+		}
+	}()
 	for _, d := range allDirs {
 		if d.dataBlocks == 0 {
 			continue
 		}
-		if err := writeUDFPaddedBlock(uw.out, d.fidBytes, int(d.dataBlocks)*int(udfSectorSize)); err != nil {
+		*fidBufPtr = appendUDFFIDStream((*fidBufPtr)[:0], d)
+		if err := writeUDFPaddedBlock(uw.out, *fidBufPtr, int(d.dataBlocks)*int(udfSectorSize)); err != nil {
 			return err
 		}
 	}
 
 	// 6. Write File & Symlink FEs.
 	for _, f := range allFiles {
-		fe := uw.buildUDFFileEntry(f)
-		if _, err := uw.out.Write(fe); err != nil {
+		uw.buildUDFFileEntryInto(secBuf[:], f)
+		if _, err := uw.out.Write(secBuf[:]); err != nil {
 			return err
 		}
 	}
@@ -511,42 +598,81 @@ func (uw *udfWriter) Close() error {
 	}
 
 	// 8. Stream external file/symlink payloads from spool, padding each to 2048B sector boundary.
-	sr, err := uw.spool.reader()
-	if err != nil {
-		return err
-	}
-	copyBuf := make([]byte, 64<<10)
-	zeroBuf := make([]byte, udfSectorSize)
-	for _, fn := range uw.fileOrder {
-		if fn.superseded {
-			if fn.size > 0 {
-				if _, err := io.CopyBuffer(io.Discard, io.LimitReader(sr, fn.size), copyBuf); err != nil {
+	if !uw.spool.spilled {
+		var curOff int64
+		for _, fn := range uw.fileOrder {
+			if fn.superseded {
+				curOff += fn.size
+				continue
+			}
+			if fn.size <= 0 {
+				continue
+			}
+			if err := uw.spool.copyRangeDirect(uw.out, curOff, fn.size); err != nil {
+				return err
+			}
+			curOff += fn.size
+			if rem := int(fn.size % udfSectorSize); rem != 0 {
+				if _, err := uw.out.Write(udfZeroSector[:int(udfSectorSize)-rem]); err != nil {
 					return err
 				}
 			}
-			continue
 		}
-		if fn.size <= 0 {
-			continue
-		}
-		if _, err := io.CopyBuffer(uw.out, io.LimitReader(sr, fn.size), copyBuf); err != nil {
+	} else {
+		if _, err := uw.spool.tmp.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		if rem := int(fn.size % udfSectorSize); rem != 0 {
-			if _, err := uw.out.Write(zeroBuf[:int(udfSectorSize)-rem]); err != nil {
-				return err
+		copyBuf := vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(copyBuf)
+		for _, fn := range uw.fileOrder {
+			if fn.superseded {
+				if fn.size > 0 {
+					if _, err := uw.spool.tmp.Seek(fn.size, io.SeekCurrent); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if fn.size <= 0 {
+				continue
+			}
+			rem := fn.size
+			for rem > 0 {
+				want := int(min(rem, int64(len(copyBuf))))
+				n, rErr := uw.spool.tmp.Read(copyBuf[:want])
+				if n > 0 {
+					if _, wErr := uw.out.Write(copyBuf[:n]); wErr != nil {
+						return wErr
+					}
+					rem -= int64(n)
+				}
+				if rErr != nil {
+					if rErr == io.EOF && rem == 0 {
+						break
+					}
+					if rErr == io.EOF {
+						return io.ErrUnexpectedEOF
+					}
+					return rErr
+				}
+			}
+			if remPad := int(fn.size % udfSectorSize); remPad != 0 {
+				if _, err := uw.out.Write(udfZeroSector[:int(udfSectorSize)-remPad]); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
 	// 9. Write trailing AVDP at totalSectors - 1.
-	_, err = uw.out.Write(avdp2)
+	buildUDFAVDPInto(secBuf[:], totalSectors-1, udfMVDSLBA, udfRVDSLBA)
+	_, err := uw.out.Write(secBuf[:])
 	return err
 }
 
-func writeUDFVRS(w io.Writer) error {
+func writeUDFVRS(w io.Writer, sec []byte) error {
 	for _, id := range []string{"BEA01", "NSR02", "TEA01"} {
-		sec := make([]byte, udfSectorSize)
+		clear(sec)
 		sec[0] = 0
 		copy(sec[1:6], id)
 		sec[6] = 1
@@ -557,9 +683,10 @@ func writeUDFVRS(w io.Writer) error {
 	return nil
 }
 
-func buildUDFVDS(baseLBA uint32, volLabel string, partLen uint32, now time.Time) []byte {
-	vds := make([]byte, udfVDSSectors*int(udfSectorSize))
-	ts := encodeUDFTimestamp(now)
+func buildUDFVDSInto(vds []byte, baseLBA uint32, volLabel string, partLen uint32, now time.Time) {
+	clear(vds)
+	var ts [12]byte
+	encodeUDFTimestampInto(ts[:], now)
 
 	// Sector +0: Primary Volume Descriptor (Tag 1)
 	pvd := vds[0*udfSectorSize : 1*udfSectorSize]
@@ -576,7 +703,7 @@ func buildUDFVDS(baseLBA uint32, volLabel string, partLen uint32, now time.Time)
 	putUDFCharspecCS0(pvd[200:264])
 	putUDFCharspecCS0(pvd[264:328])
 	putUDFRegID(pvd[344:376], "*PackVector UDF", [8]byte{0x02, 0x05})
-	copy(pvd[376:388], ts)
+	copy(pvd[376:388], ts[:])
 	putUDFRegID(pvd[388:420], "*PackVector UDF", [8]byte{0x02, 0x05})
 	binary.LittleEndian.PutUint16(pvd[488:490], 1)
 	stampUDFDescriptor(pvd, tagPrimaryVolDesc, baseLBA+0, 512)
@@ -633,13 +760,11 @@ func buildUDFVDS(baseLBA uint32, volLabel string, partLen uint32, now time.Time)
 	// Sector +5: Terminating Descriptor (Tag 8)
 	td := vds[5*udfSectorSize : 6*udfSectorSize]
 	stampUDFDescriptor(td, tagTerminatingDesc, baseLBA+5, 512)
-
-	return vds
 }
 
-func buildUDFLVID(lba, partLen, numFiles, numDirs uint32, nextUID uint64, now time.Time) []byte {
-	sec := make([]byte, udfSectorSize)
-	copy(sec[16:28], encodeUDFTimestamp(now))
+func buildUDFLVIDInto(sec []byte, lba, partLen, numFiles, numDirs uint32, nextUID uint64, now time.Time) {
+	clear(sec)
+	encodeUDFTimestampInto(sec[16:28], now)
 	binary.LittleEndian.PutUint32(sec[28:32], 1) // Close Integrity
 	binary.LittleEndian.PutUint64(sec[40:48], nextUID)
 	binary.LittleEndian.PutUint32(sec[72:76], 1)  // NumberOfPartitions
@@ -653,22 +778,20 @@ func buildUDFLVID(lba, partLen, numFiles, numDirs uint32, nextUID uint64, now ti
 	binary.LittleEndian.PutUint16(sec[130:132], 0x0102)
 	binary.LittleEndian.PutUint16(sec[132:134], 0x0102)
 	stampUDFDescriptor(sec, tagLogicalVolInteg, lba, 134)
-	return sec
 }
 
-func buildUDFAVDP(lba, mvdsLBA, rvdsLBA uint32) []byte {
-	sec := make([]byte, udfSectorSize)
+func buildUDFAVDPInto(sec []byte, lba, mvdsLBA, rvdsLBA uint32) {
+	clear(sec)
 	binary.LittleEndian.PutUint32(sec[16:20], udfVDSSectors*uint32(udfSectorSize))
 	binary.LittleEndian.PutUint32(sec[20:24], mvdsLBA)
 	binary.LittleEndian.PutUint32(sec[24:28], udfVDSSectors*uint32(udfSectorSize))
 	binary.LittleEndian.PutUint32(sec[28:32], rvdsLBA)
 	stampUDFDescriptor(sec, tagAnchorVolDescPtr, lba, 512)
-	return sec
 }
 
-func buildUDFFSD(volLabel string, rootFELBA uint32, now time.Time) []byte {
-	sec := make([]byte, udfSectorSize)
-	copy(sec[16:28], encodeUDFTimestamp(now))
+func buildUDFFSDInto(sec []byte, volLabel string, rootFELBA uint32, now time.Time) {
+	clear(sec)
+	encodeUDFTimestampInto(sec[16:28], now)
 	binary.LittleEndian.PutUint16(sec[28:30], 3)
 	binary.LittleEndian.PutUint16(sec[30:32], 3)
 	binary.LittleEndian.PutUint32(sec[32:36], 1)
@@ -682,32 +805,73 @@ func buildUDFFSD(volLabel string, rootFELBA uint32, now time.Time) []byte {
 	binary.LittleEndian.PutUint16(sec[408:410], 0)
 	putUDFRegID(sec[416:448], "*OSTA UDF Compliant", [8]byte{0x02, 0x01, 0x00})
 	stampUDFDescriptor(sec, tagFileSetDesc, 0, 512)
-	return sec
+}
+
+func ostaCS0Len(s string, maxBytes int) int {
+	if s == "" || maxBytes <= 0 {
+		return 0
+	}
+	allLatin1 := true
+	runeCount := 0
+	for _, r := range s {
+		runeCount++
+		if r > 0xff {
+			allLatin1 = false
+			break
+		}
+	}
+	if allLatin1 {
+		return min(1+runeCount, maxBytes)
+	}
+	u16Len := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			u16Len += 2
+		} else {
+			u16Len++
+		}
+	}
+	maxUnits := (maxBytes - 1) / 2
+	if u16Len > maxUnits {
+		u16Len = maxUnits
+	}
+	return 1 + u16Len*2
 }
 
 func estimateUDFFIDStreamLen(d *udfNode) int {
 	total := 40 // parent ".." FID (38 + 0 + 0, padded to 4-byte boundary = 40)
 	for _, name := range d.order {
-		enc := encodeOSTACS0(name, 255)
-		total += (38 + len(enc) + 3) &^ 3
+		encLen := ostaCS0Len(name, 255)
+		total += (38 + encLen + 3) &^ 3
 	}
 	return total
 }
 
-func buildUDFFIDStream(d *udfNode) []byte {
-	var out bytes.Buffer
+func appendUDFFIDStream(dst []byte, d *udfNode) []byte {
+	need := d.fidLen
+	if need <= 0 {
+		need = estimateUDFFIDStreamLen(d)
+	}
+	start := len(dst)
+	if cap(dst) < start+need {
+		grown := make([]byte, start, start+need)
+		copy(grown, dst)
+		dst = grown
+	}
+
 	baseLBA := d.feLBA
 	if d.dataBlocks > 0 {
 		baseLBA = d.dataLBA
 	}
 
+	var nameBuf [256]byte
 	// Parent ".." FID (chars = 0x0A: Directory | Parent, L_FI = 0).
 	parent := d.parent
 	if parent == nil {
 		parent = d
 	}
-	parentTagLBA := baseLBA + uint32(out.Len()/int(udfSectorSize))
-	out.Write(buildUDFFID(0x0a, nil, parent.feLBA, uint32(udfSectorSize), parent.uniqueID, parentTagLBA))
+	parentTagLBA := baseLBA + uint32((len(dst)-start)/int(udfSectorSize))
+	dst = appendUDFFID(dst, 0x0a, nil, parent.feLBA, uint32(udfSectorSize), parent.uniqueID, parentTagLBA)
 
 	for _, name := range d.order {
 		ch := d.children[name]
@@ -715,16 +879,24 @@ func buildUDFFIDStream(d *udfNode) []byte {
 		if ch.isDir {
 			chars = 0x02
 		}
-		enc := encodeOSTACS0(name, 255)
-		tagLBA := baseLBA + uint32(out.Len()/int(udfSectorSize))
-		out.Write(buildUDFFID(chars, enc, ch.feLBA, uint32(udfSectorSize), ch.uniqueID, tagLBA))
+		enc := encodeOSTACS0Into(nameBuf[:0], name, 255)
+		tagLBA := baseLBA + uint32((len(dst)-start)/int(udfSectorSize))
+		dst = appendUDFFID(dst, chars, enc, ch.feLBA, uint32(udfSectorSize), ch.uniqueID, tagLBA)
 	}
-	return out.Bytes()
+	return dst
 }
 
-func buildUDFFID(chars byte, nameEnc []byte, icbLBA, icbLen uint32, childUID uint64, tagLBA uint32) []byte {
+func appendUDFFID(dst []byte, chars byte, nameEnc []byte, icbLBA, icbLen uint32, childUID uint64, tagLBA uint32) []byte {
 	recLen := (38 + len(nameEnc) + 3) &^ 3
-	b := make([]byte, recLen)
+	off := len(dst)
+	if cap(dst) < off+recLen {
+		grown := make([]byte, off, max(off+recLen, cap(dst)*2))
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:off+recLen]
+	b := dst[off : off+recLen]
+	clear(b)
 	binary.LittleEndian.PutUint16(b[16:18], 1) // FileVersionNumber = 1
 	b[18] = chars
 	b[19] = byte(len(nameEnc))
@@ -734,11 +906,11 @@ func buildUDFFID(chars byte, nameEnc []byte, icbLBA, icbLen uint32, childUID uin
 	binary.LittleEndian.PutUint32(b[32:36], uint32(childUID))
 	copy(b[38:], nameEnc)
 	stampUDFDescriptor(b, tagFileIdentifier, tagLBA, recLen)
-	return b
+	return dst
 }
 
-func (uw *udfWriter) buildUDFFileEntry(n *udfNode) []byte {
-	sec := make([]byte, udfSectorSize)
+func (uw *udfWriter) buildUDFFileEntryInto(sec []byte, n *udfNode) {
+	clear(sec)
 	binary.LittleEndian.PutUint16(sec[20:22], 4) // StrategyType = 4
 	binary.LittleEndian.PutUint16(sec[24:26], 1) // MaximumNumberOfEntries = 1
 
@@ -771,10 +943,9 @@ func (uw *udfWriter) buildUDFFileEntry(n *udfNode) []byte {
 	if mt.IsZero() {
 		mt = uw.now
 	}
-	ts := encodeUDFTimestamp(mt)
-	copy(sec[72:84], ts)
-	copy(sec[84:96], ts)
-	copy(sec[96:108], ts)
+	encodeUDFTimestampInto(sec[72:84], mt)
+	copy(sec[84:96], sec[72:84])
+	copy(sec[96:108], sec[72:84])
 	binary.LittleEndian.PutUint32(sec[108:112], 1) // Checkpoint
 	putUDFRegID(sec[128:160], "*PackVector UDF", [8]byte{0x02, 0x05})
 	binary.LittleEndian.PutUint64(sec[160:168], n.uniqueID)
@@ -785,17 +956,15 @@ func (uw *udfWriter) buildUDFFileEntry(n *udfNode) []byte {
 	var blocksRec uint64
 
 	if n.isDir {
-		infoLen = uint64(len(n.fidBytes))
-		if len(n.fidBytes) <= udfInlineMaxBytes {
+		infoLen = uint64(n.fidLen)
+		if n.fidLen <= udfInlineMaxBytes {
 			allocMode = 3
-			lAD = uint32(len(n.fidBytes))
-			copy(sec[176:], n.fidBytes)
+			lAD = uint32(n.fidLen)
+			_ = appendUDFFIDStream(sec[176:176], n)
 		} else {
 			allocMode = 1
 			blocksRec = uint64(n.dataBlocks)
-			ad := buildLongADs(n.dataLBA, infoLen)
-			lAD = uint32(len(ad))
-			copy(sec[176:], ad)
+			lAD = uint32(writeLongADsInto(sec[176:], n.dataLBA, infoLen))
 		}
 	} else if n.size == 0 {
 		allocMode = 3
@@ -810,10 +979,14 @@ func (uw *udfWriter) buildUDFFileEntry(n *udfNode) []byte {
 		allocMode = 1
 		infoLen = uint64(n.size)
 		blocksRec = uint64(n.dataBlocks)
-		inlineAD, contBlocks := buildLongADsWithContinuation(n.dataLBA, infoLen, n.extLBA)
-		n.extAlloc = contBlocks
-		lAD = uint32(len(inlineAD))
-		copy(sec[176:], inlineAD)
+		if countLongADs(n.size) <= 117 {
+			lAD = uint32(writeLongADsInto(sec[176:], n.dataLBA, infoLen))
+		} else {
+			inlineAD, contBlocks := buildLongADsWithContinuation(n.dataLBA, infoLen, n.extLBA)
+			n.extAlloc = contBlocks
+			lAD = uint32(len(inlineAD))
+			copy(sec[176:], inlineAD)
+		}
 	}
 
 	icbFlags := allocMode
@@ -831,7 +1004,6 @@ func (uw *udfWriter) buildUDFFileEntry(n *udfNode) []byte {
 	binary.LittleEndian.PutUint64(sec[64:72], blocksRec)
 	binary.LittleEndian.PutUint32(sec[172:176], lAD)
 	stampUDFDescriptor(sec, tagFileEntry, n.feLBA, 176+int(lAD))
-	return sec
 }
 
 func countLongADs(totalLen int64) int {
@@ -841,9 +1013,21 @@ func countLongADs(totalLen int64) int {
 	return int((totalLen + udfMaxLongADLen - 1) / udfMaxLongADLen)
 }
 
-func buildLongADs(startLBA uint32, totalLen uint64) []byte {
-	inline, _ := buildLongADsWithContinuation(startLBA, totalLen, 0)
-	return inline
+func writeLongADsInto(dst []byte, startLBA uint32, totalLen uint64) int {
+	rem := totalLen
+	curLBA := startLBA
+	off := 0
+	for rem > 0 {
+		chunk := min(rem, uint64(udfMaxLongADLen))
+		binary.LittleEndian.PutUint32(dst[off:off+4], uint32(chunk))
+		binary.LittleEndian.PutUint32(dst[off+4:off+8], curLBA)
+		binary.LittleEndian.PutUint16(dst[off+8:off+10], 0)
+		clear(dst[off+10 : off+16])
+		curLBA += uint32((chunk + uint64(udfSectorSize) - 1) / uint64(udfSectorSize))
+		rem -= chunk
+		off += 16
+	}
+	return off
 }
 
 func buildLongADsWithContinuation(startLBA uint32, totalLen uint64, contStartLBA uint32) (inlineAD []byte, contBlocks []byte) {
@@ -950,6 +1134,7 @@ func encodeUDFSymlinkPath(target string) []byte {
 		return out.Bytes()
 	}
 	parts := strings.Split(target, "/")
+	var encBuf [256]byte
 	for i, seg := range parts {
 		switch {
 		case i == 0 && seg == "":
@@ -961,7 +1146,7 @@ func encodeUDFSymlinkPath(target string) []byte {
 		case seg == "..":
 			out.Write([]byte{3, 0, 0, 0})
 		default:
-			enc := encodeOSTACS0(seg, 255)
+			enc := encodeOSTACS0Into(encBuf[:0], seg, 255)
 			out.Write([]byte{5, byte(len(enc)), 0, 0})
 			out.Write(enc)
 		}
@@ -969,9 +1154,9 @@ func encodeUDFSymlinkPath(target string) []byte {
 	return out.Bytes()
 }
 
-func encodeOSTACS0(s string, maxBytes int) []byte {
-	if s == "" {
-		return nil
+func encodeOSTACS0Into(dst []byte, s string, maxBytes int) []byte {
+	if s == "" || maxBytes <= 0 {
+		return dst[:0]
 	}
 	allLatin1 := true
 	for _, r := range s {
@@ -981,7 +1166,7 @@ func encodeOSTACS0(s string, maxBytes int) []byte {
 		}
 	}
 	if allLatin1 {
-		out := make([]byte, 0, 1+len(s))
+		out := dst[:0]
 		out = append(out, 8)
 		for _, r := range s {
 			if len(out) >= maxBytes {
@@ -991,24 +1176,34 @@ func encodeOSTACS0(s string, maxBytes int) []byte {
 		}
 		return out
 	}
-	u16 := utf16.Encode([]rune(s))
+	var u16Buf [128]uint16
+	u16 := u16Buf[:0]
+	for _, r := range s {
+		u16 = utf16.AppendRune(u16, r)
+	}
 	maxUnits := (maxBytes - 1) / 2
 	if len(u16) > maxUnits {
 		u16 = u16[:maxUnits]
 	}
-	out := make([]byte, 1+len(u16)*2)
-	out[0] = 16
-	for i, v := range u16 {
-		binary.BigEndian.PutUint16(out[1+i*2:3+i*2], v)
+	need := 1 + len(u16)*2
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
 	}
-	return out
+	dst[0] = 16
+	for i, v := range u16 {
+		binary.BigEndian.PutUint16(dst[1+i*2:3+i*2], v)
+	}
+	return dst
 }
 
 func putUDFDString(dst []byte, s string) {
 	if len(dst) == 0 || s == "" {
 		return
 	}
-	enc := encodeOSTACS0(s, len(dst)-1)
+	var encBuf [256]byte
+	enc := encodeOSTACS0Into(encBuf[:0], s, len(dst)-1)
 	if len(enc) == 0 {
 		return
 	}
@@ -1027,13 +1222,13 @@ func putUDFRegID(dst []byte, id string, suffix [8]byte) {
 	copy(dst[24:32], suffix[:])
 }
 
-func encodeUDFTimestamp(t time.Time) []byte {
+func encodeUDFTimestampInto(b []byte, t time.Time) {
 	if t.IsZero() {
 		t = time.Unix(0, 0).UTC()
 	} else {
 		t = t.UTC()
 	}
-	b := make([]byte, 12)
+	clear(b[:12])
 	binary.LittleEndian.PutUint16(b[0:2], 0x1000) // Type 1 (local/UTC), offset 0 min
 	binary.LittleEndian.PutUint16(b[2:4], uint16(int16(t.Year())))
 	b[4] = byte(t.Month())
@@ -1041,7 +1236,6 @@ func encodeUDFTimestamp(t time.Time) []byte {
 	b[6] = byte(t.Hour())
 	b[7] = byte(t.Minute())
 	b[8] = byte(t.Second())
-	return b
 }
 
 func stampUDFDescriptor(desc []byte, tagID uint16, tagLoc uint32, totalDescLen int) {
@@ -1073,14 +1267,7 @@ func stampUDFDescriptor(desc []byte, tagID uint16, tagLoc uint32, totalDescLen i
 func udfCRCITU(data []byte) uint16 {
 	var crc uint16
 	for _, b := range data {
-		crc ^= uint16(b) << 8
-		for range 8 {
-			if crc&0x8000 != 0 {
-				crc = (crc << 1) ^ 0x1021
-			} else {
-				crc <<= 1
-			}
-		}
+		crc = udfCRCTable[byte(crc>>8)^b] ^ (crc << 8)
 	}
 	return crc
 }
@@ -1089,10 +1276,9 @@ func writeUDFZeroSectors(w io.Writer, count int) error {
 	if count <= 0 {
 		return nil
 	}
-	chunk := make([]byte, min(count, 32)*int(udfSectorSize))
 	for rem := count; rem > 0; {
 		take := min(rem, 32)
-		if _, err := w.Write(chunk[:take*int(udfSectorSize)]); err != nil {
+		if _, err := w.Write(udfZeroChunk[:take*int(udfSectorSize)]); err != nil {
 			return err
 		}
 		rem -= take
@@ -1108,13 +1294,9 @@ func writeUDFPaddedBlock(w io.Writer, b []byte, total int) error {
 		return err
 	}
 	rem := total - len(b)
-	if rem <= 0 {
-		return nil
-	}
-	zero := make([]byte, min(rem, 32*int(udfSectorSize)))
 	for rem > 0 {
-		take := min(rem, len(zero))
-		if _, err := w.Write(zero[:take]); err != nil {
+		take := min(rem, len(udfZeroChunk))
+		if _, err := w.Write(udfZeroChunk[:take]); err != nil {
 			return err
 		}
 		rem -= take

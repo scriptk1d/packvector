@@ -290,7 +290,8 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		}
 	}
 
-	entries := buildSevenZipEntries(szReader, headerCrypted, volCount > 1)
+	rawMeta, _ := parseSevenZipRawMeta(src, totalSize, activePwd)
+	entries, hasSolid := buildSevenZipEntries(szReader, rawMeta, headerCrypted, volCount > 1)
 	if opts.OnEntryIndexed != nil && len(entries) > 0 {
 		opts.OnEntryIndexed(len(entries))
 	}
@@ -298,7 +299,9 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		src:           src,
 		size:          totalSize,
 		sz:            szReader,
+		rawMeta:       rawMeta,
 		entries:       entries,
+		hasSolid:      hasSolid,
 		headerCrypted: headerCrypted,
 		isSFX:         isSFX,
 		volCount:      volCount,
@@ -309,7 +312,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	}, nil
 }
 
-func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) []vfs.Entry {
+func buildSevenZipEntries(sz *sevenzip.Reader, rawMeta *szRawArchiveMeta, headerCrypted, isMultiVol bool) ([]vfs.Entry, bool) {
 	streamCounts := make(map[int]int, len(sz.File))
 	for _, f := range sz.File {
 		if !f.Mode().IsDir() && f.UncompressedSize > 0 {
@@ -317,29 +320,48 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 		}
 	}
 
+	hasSolid := false
+	if rawMeta != nil {
+		for i := range rawMeta.folders {
+			if rawMeta.folders[i].numSubStreams > 1 {
+				hasSolid = true
+				break
+			}
+		}
+	}
+
 	entries := make([]vfs.Entry, len(sz.File))
 	for i, f := range sz.File {
 		var flags vfs.EntryFlags = vfs.EntryFlagRawUTF8
-		isSolid := !f.Mode().IsDir() && f.UncompressedSize > 0 && streamCounts[f.Stream] > 1
+		isDir := f.Mode().IsDir()
+		hasStream := !isDir && f.UncompressedSize > 0
+		var sf *szParsedFolder
+		if hasStream && rawMeta != nil {
+			sf = rawMeta.folderAt(f.Stream)
+		}
+		isSolid := hasStream && (streamCounts[f.Stream] > 1 || (sf != nil && sf.numSubStreams > 1))
 		if isSolid {
 			flags |= vfs.EntryFlagSolid
+			hasSolid = true
 		}
-		if f.CRC32 != 0 {
+		if f.CRC32 != 0 || (hasStream && sf != nil && sf.numSubStreams == 1 && sf.hasCRC) {
 			flags |= vfs.EntryFlagHasCRC32
 		}
 		if headerCrypted {
 			flags |= vfs.EntryFlagHeaderCrypt | vfs.EntryFlagEncrypted
+		} else if hasStream && sf != nil && sf.hasAES {
+			flags |= vfs.EntryFlagEncrypted
 		}
 		if isMultiVol {
 			flags |= vfs.EntryFlagMultiVolume
 		}
 		cleanName := strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/")
 		mode := f.Mode()
-		if !mode.IsDir() && vfs.LooksLikeNestedArchive(cleanName) {
+		if !isDir && vfs.LooksLikeNestedArchive(cleanName) {
 			flags |= vfs.EntryFlagNestedHint
 		}
 		var linkTarget string
-		if mode&fs.ModeSymlink != 0 && !headerCrypted && f.UncompressedSize <= 4096 {
+		if mode&fs.ModeSymlink != 0 && !headerCrypted && (sf == nil || !sf.hasAES) && f.UncompressedSize <= 4096 {
 			if rc, lErr := f.Open(); lErr == nil {
 				if tb, rErr := io.ReadAll(io.LimitReader(rc, 4096)); rErr == nil {
 					linkTarget = string(tb)
@@ -348,8 +370,22 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 			}
 		}
 		method := "7z"
-		if isSolid {
-			method = "7z/Solid"
+		if hasStream {
+			if sf != nil {
+				method = format7zMethodLabel(sf, isSolid)
+			} else if isSolid {
+				method = "7z/Solid"
+			}
+		}
+		compSize := int64(-1)
+		if !hasStream {
+			compSize = 0
+		} else if sf != nil && sf.numSubStreams == 1 {
+			compSize = int64(sf.totalPackSize)
+		}
+		crcVal := f.CRC32
+		if hasStream && crcVal == 0 && sf != nil && sf.numSubStreams == 1 && sf.hasCRC {
+			crcVal = sf.unpackCRC
 		}
 		entries[i] = vfs.Entry{
 			ID:               vfs.EntryID(i),
@@ -357,27 +393,32 @@ func buildSevenZipEntries(sz *sevenzip.Reader, headerCrypted, isMultiVol bool) [
 			RawName:          []byte(f.Name),
 			Path:             cleanName,
 			UncompressedSize: int64(f.UncompressedSize),
-			CompressedSize:   -1,
+			CompressedSize:   compSize,
 			PhysicalOffset:   int64(i),
 			ModTime:          f.Modified,
 			Mode:             mode,
 			UID:              -1,
 			GID:              -1,
 			LinkTarget:       linkTarget,
-			CRC32:            f.CRC32,
+			CRC32:            crcVal,
 			Method:           method,
 			Flags:            flags,
 		}
 	}
-	return entries
+	return entries, hasSolid
 }
 
 type archiveReader struct {
 	src           io.ReaderAt
 	size          int64
 	mu            sync.Mutex
+	pwdMu         sync.Mutex
+	rawPwdMu      sync.Mutex
+	rawPwdCache   map[string]bool
 	sz            *sevenzip.Reader
+	rawMeta       *szRawArchiveMeta
 	entries       []vfs.Entry
+	hasSolid      bool
 	headerCrypted bool
 	isSFX         bool
 	volCount      int
@@ -388,9 +429,13 @@ type archiveReader struct {
 }
 
 func (r *archiveReader) Caps() vfs.ReaderCaps {
+	topo := vfs.TopologyRandomAccess
+	if r.hasSolid {
+		topo = vfs.TopologySolidStream
+	}
 	return vfs.ReaderCaps{
 		FormatID:        "7z",
-		Topology:        vfs.TopologySolidStream,
+		Topology:        topo,
 		HeaderEncrypted: r.headerCrypted,
 		IsMultiVolume:   r.volCount > 1,
 		IsSFX:           r.isSFX,
@@ -423,43 +468,63 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 		return nil, vfs.ErrEntryNotFound
 	}
 	f := sz.File[id]
-	isEncEntry := hasPwd || (r.entries[id].Flags&vfs.EntryFlagEncrypted != 0)
-	rc, err := f.Open()
-	if err == nil {
-		// Probe first byte to catch payload-only encrypted folders (unencrypted header, AES stream)
-		// without buffering whole entries via io.ReadAll on the heap.
-		wrapped := newSevenZipCRCCloser(rc, f.CRC32, isEncEntry)
-		if !isEncEntry && f.UncompressedSize > 0 {
-			var probe [1]byte
-			n := 0
-			var readErr error
-			for n == 0 && readErr == nil {
-				n, readErr = wrapped.Read(probe[:])
-			}
-			if readErr == nil || (n == 1 && errors.Is(readErr, io.EOF)) {
-				wrapped.setFirstByte(probe[0], errors.Is(readErr, io.EOF))
-				return wrapped, nil
-			}
-			_ = wrapped.Close()
-			if errors.Is(readErr, io.EOF) {
-				readErr = io.ErrUnexpectedEOF
-			}
-			err = readErr
-		} else {
+	entryEncrypted := r.entries[id].Flags&vfs.EntryFlagEncrypted != 0
+	isEncEntry := hasPwd || entryEncrypted
+
+	var err error
+	if !(entryEncrypted && !hasPwd && f.UncompressedSize > 0) {
+		var rc io.ReadCloser
+		rc, err = f.Open()
+		if err == nil {
+			wrapped := newSevenZipCRCCloser(rc, f.CRC32, isEncEntry)
 			if f.UncompressedSize == 0 {
 				return rc, nil
 			}
-			return wrapped, nil
+			if !hasPwd {
+				var probe [1]byte
+				n := 0
+				var readErr error
+				for n == 0 && readErr == nil {
+					n, readErr = wrapped.Read(probe[:])
+				}
+				if readErr == nil || (n == 1 && errors.Is(readErr, io.EOF)) {
+					wrapped.setFirstByte(probe[0], errors.Is(readErr, io.EOF))
+					return wrapped, nil
+				}
+				_ = wrapped.Close()
+				if errors.Is(readErr, io.EOF) {
+					readErr = io.ErrUnexpectedEOF
+				}
+				err = readErr
+			} else {
+				return wrapped, nil
+			}
 		}
 	}
 
 	var rErr *sevenzip.ReadError
-	isEncErr := (errors.As(err, &rErr) && rErr.Encrypted) ||
+	isEncErr := (entryEncrypted && !hasPwd) ||
+		(errors.As(err, &rErr) && rErr.Encrypted) ||
 		errors.Is(err, vfs.ErrCorruptArchive) ||
-		strings.Contains(strings.ToLower(err.Error()), "password") ||
-		strings.Contains(strings.ToLower(err.Error()), "lzma") ||
-		strings.Contains(strings.ToLower(err.Error()), "aes7z")
+		strings.Contains(strings.ToLower(fmt.Sprint(err)), "password") ||
+		strings.Contains(strings.ToLower(fmt.Sprint(err)), "lzma") ||
+		strings.Contains(strings.ToLower(fmt.Sprint(err)), "aes7z")
 	if isEncErr && !hasPwd {
+		r.pwdMu.Lock()
+		defer r.pwdMu.Unlock()
+
+		r.mu.Lock()
+		if r.activePwd != "" {
+			sz2 := r.sz
+			r.mu.Unlock()
+			rc2, oErr := sz2.File[id].Open()
+			if oErr != nil {
+				return nil, oErr
+			}
+			return wrapSevenZipCRC(rc2, f.CRC32, f.UncompressedSize, true), nil
+		}
+		r.mu.Unlock()
+
 		if r.pwdProv == nil {
 			return nil, vfs.ErrPasswordRequired
 		}
@@ -495,6 +560,25 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 				r.activePwd = pwdStr
 				r.mu.Unlock()
 				return io.NopCloser(bytes.NewReader(probeData)), nil
+			}
+			if f.UncompressedSize > (4 << 20) {
+				wrappedLarge := newSevenZipCRCCloser(rc2, f.CRC32, true)
+				var probe [1]byte
+				n := 0
+				var pReadErr error
+				for n == 0 && pReadErr == nil {
+					n, pReadErr = wrappedLarge.Read(probe[:])
+				}
+				if pReadErr != nil && !(n == 1 && errors.Is(pReadErr, io.EOF)) {
+					_ = wrappedLarge.Close()
+					continue
+				}
+				wrappedLarge.setFirstByte(probe[0], errors.Is(pReadErr, io.EOF))
+				r.mu.Lock()
+				r.sz = szWithPwd
+				r.activePwd = pwdStr
+				r.mu.Unlock()
+				return wrappedLarge, nil
 			}
 			r.mu.Lock()
 			r.sz = szWithPwd

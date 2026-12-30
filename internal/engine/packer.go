@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/codec"
@@ -170,7 +171,11 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 			if fErr != nil {
 				return PackResult{}, fErr
 			}
-			rawOut = newBufferedFileWriteCloser(f, 1<<20)
+			if formatTarget == "zip" && !job.CreateSFX {
+				rawOut = f
+			} else {
+				rawOut = newBufferedFileWriteCloser(f, 1<<20)
+			}
 			outputList = []string{job.OutputPath}
 		}
 	}
@@ -194,7 +199,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		_ = aw.SetComment(job.Comment)
 	}
 
-	var writtenRaw int64
+	var writtenRaw atomic.Int64
 
 	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && len(items) >= 1 {
 		batchCh := make(chan vfs.BatchItem, min(len(items), 128))
@@ -228,7 +233,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		}()
 
 		bErr := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
-			writtenRaw += rawDelta
+			writtenRaw.Add(rawDelta)
 			if job.Telemetry != nil {
 				job.Telemetry.Add(rawDelta, 1)
 			}
@@ -241,7 +246,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		}
 	} else {
 		nWritten, sErr := writeSequentialPrefetched(ctx, aw, items, job.Telemetry, wOpts.Concurrency)
-		writtenRaw += nWritten
+		writtenRaw.Add(nWritten)
 		if sErr != nil {
 			_ = aw.Close()
 			_ = rawOut.Close()
@@ -282,7 +287,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	return PackResult{
 		OutputFiles:    outputList,
 		EntriesCount:   len(items),
-		RawBytes:       writtenRaw,
+		RawBytes:       writtenRaw.Load(),
 		Verified:       verified,
 		SourcesDeleted: sourcesDeleted,
 	}, nil
@@ -679,6 +684,8 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".hfsplus", "hfsplus", ""},
 		{".hfsx", "hfsplus", ""},
 		{".hfs", "hfsplus", ""},
+		{".rpm", "rpm", out.CodecID},
+		{".ntfs", "ntfs", ""},
 	}
 	if explicitFormat != "" {
 		norm := strings.ToLower(strings.TrimSpace(explicitFormat))

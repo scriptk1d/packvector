@@ -83,7 +83,8 @@ func (wb *Workbench) configureFloatingManager() {
 		inner()
 	}
 
-	// Custom OnDetach ensures popped-out OS windows are strictly square-cornered (Frameless: true, CornerRadius: 0).
+	// Custom OnDetach preserves crisp square outer corners across platforms while using
+	// TitleBarHiddenInset so macOS displays native traffic light buttons and Windows keeps Snap Layouts.
 	wb.FloatMgr.OnDetach = func(sw *window.SubWindow) bool {
 		if runtime.GOOS == "" {
 			return false
@@ -99,16 +100,19 @@ func (wb *Workbench) configureFloatingManager() {
 
 		var osWin *mygo.Window
 		osWin = mygo.NewWindow(mygo.WindowOptions{
-			Title:        "PackVector - " + sw.Title.Peek(),
-			Width:        winW,
-			Height:       winH,
-			MinWidth:     max(int(sw.MinWidth), 300),
-			MinHeight:    max(int(sw.MinHeight)+32, 220),
-			Frameless:    true,
-			CornerRadius: 0,
+			Title:             "PackVector - " + sw.Title.Peek(),
+			Width:             winW,
+			Height:            winH,
+			MinWidth:          max(int(sw.MinWidth), 300),
+			MinHeight:         max(int(sw.MinHeight)+32, 220),
+			TitleBarStyle:     mygo.TitleBarHiddenInset,
+			HideWindowButtons: runtime.GOOS != "darwin",
+			CornerRadius:      0,
 			Content: ui.View(func() {
+				var dBar ui.Reader[ui.TitleBar]
 				if c := ui.Current(); c != nil {
 					c.SetMenuPresentation(ui.PopoverMenus)
+					dBar = c.TitleBar()
 				}
 				nothing.BindThemeAndZoom(wb.ThemeMgr, wb.ZoomCtrl)
 				ui.Column().Style(
@@ -123,14 +127,22 @@ func (wb *Workbench) configureFloatingManager() {
 						DragWindow().
 						Style(
 							s.Width(s.Fill),
-							s.Height(30),
 							s.Shrink(0),
-							s.Padding(0, 0, 0, 10),
 							s.Gap(8),
 							s.Align(s.Center),
 							s.Background(s.Palette.Background),
 							s.BorderWidth(0, 0, 1, 0),
 							s.BorderColor(s.Palette.Border),
+							s.Dynamic(func() s.Attr {
+								var db ui.TitleBar
+								if dBar != nil {
+									db = dBar.Get()
+								}
+								dh := max(db.Height, float32(30))
+								dLeft := max(db.Left+10, float32(10))
+								dRight := db.Right
+								return s.Of(s.Height(dh), s.Padding(0, dRight, 0, dLeft))
+							}),
 						).Children(func() {
 						if sw.Icon != nil {
 							ui.Icon(sw.Icon).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent))
@@ -146,10 +158,12 @@ func (wb *Workbench) configureFloatingManager() {
 							wb.FloatMgr.Close(sw.ID)
 							wb.DockPanel(sw.ID, layout.SplitRight)
 						})
-						window.RenderWindowControls(window.WindowControlsConfig{
-							Window:    osWin,
-							Maximized: maxSig,
-						}, 30)
+						if runtime.GOOS != "darwin" {
+							window.RenderWindowControls(window.WindowControlsConfig{
+								Window:    osWin,
+								Maximized: maxSig,
+							}, 30)
+						}
 					})
 
 					ui.Box().Style(
@@ -165,6 +179,10 @@ func (wb *Workbench) configureFloatingManager() {
 			}),
 		})
 		if osWin != nil {
+			if runtime.GOOS != "darwin" {
+				osWin.SetMenu(mygo.NewMenu(nil))
+			}
+			EnforceNativeSquareCorners(osWin)
 			osWin.OnMaximize(func() { maxSig.Set(true) })
 			osWin.OnUnmaximize(func() { maxSig.Set(false) })
 			osWin.OnFileDrop(func(ev *mygo.FileDropEvent) {

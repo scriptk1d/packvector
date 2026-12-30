@@ -42,7 +42,9 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
 	_ "github.com/scriptk1d/packvector/pkg/format/iso"
 	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
+	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/rawstream"
+	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
@@ -205,6 +207,7 @@ func BenchmarkContainersPackAndExtract(b *testing.B) {
 		{"7z_lzma2", "bench_lzma2.7z", vfs.WriteOptions{CodecID: "lzma2", Level: 5, Solid: true}},
 		{"7z_zstd", "bench_zst.7z", vfs.WriteOptions{CodecID: "zstd", Level: 5, Solid: true}},
 		{"deb_zstd", "bench.deb", vfs.WriteOptions{CodecID: "zstd", Level: 3}},
+		{"rpm_zstd", "bench.rpm", vfs.WriteOptions{CodecID: "zstd", Level: 3}},
 		{"xar_zlib", "bench.xar", vfs.WriteOptions{CodecID: "zlib", Level: 5}},
 		{"lzh_lh5", "bench.lzh", vfs.WriteOptions{Level: 5}},
 		{"arj_m1", "bench.arj", vfs.WriteOptions{Level: 5}},
@@ -222,6 +225,7 @@ func BenchmarkContainersPackAndExtract(b *testing.B) {
 		{"fat", "bench.fat", vfs.WriteOptions{}},
 		{"exfat", "bench.exfat", vfs.WriteOptions{}},
 		{"hfsplus", "bench.hfs", vfs.WriteOptions{}},
+		{"ntfs", "bench.ntfs", vfs.WriteOptions{}},
 	}
 
 	pwdProv := vfs.StaticPassword("BenchSecret!23")
@@ -336,6 +340,9 @@ func BenchmarkInPlaceIncrementalAdd(b *testing.B) {
 
 	b.Run("ZIP_RawCopy_16MiB", func(b *testing.B) {
 		runCase(b, "zip", ".zip", vfs.WriteOptions{CodecID: "deflate", Level: 5})
+	})
+	b.Run("SevenZip_NonSolid_RawCopy_16MiB", func(b *testing.B) {
+		runCase(b, "7z", ".7z", vfs.WriteOptions{CodecID: "lzma2", Level: 5, Solid: false})
 	})
 	b.Run("TarZst_FullRewrite_16MiB", func(b *testing.B) {
 		runCase(b, "tzst", ".tar.zst", vfs.WriteOptions{CodecID: "zstd", Level: 3})

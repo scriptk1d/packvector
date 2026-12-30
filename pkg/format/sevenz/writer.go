@@ -91,18 +91,29 @@ var (
 	coder7zAES   = []byte{0x06, 0xf1, 0x07, 0x01}
 )
 
+type szBindPair struct {
+	in  uint64
+	out uint64
+}
+
 type szCoderMeta struct {
-	id         []byte
-	properties []byte
-	unpackSize uint64
+	id          []byte
+	properties  []byte
+	unpackSize  uint64
+	inStreams   uint64
+	outStreams  uint64
+	unpackSizes []uint64
 }
 
 type szFolderMeta struct {
-	coders     []szCoderMeta
-	packSize   uint64
-	unpackCRC  uint32
-	hasCRC     bool
-	subStreams []szSubStreamMeta
+	coders        []szCoderMeta
+	packSize      uint64
+	packSizes     []uint64
+	bindPairs     []szBindPair
+	packedIndices []uint64
+	unpackCRC     uint32
+	hasCRC        bool
+	subStreams    []szSubStreamMeta
 }
 
 type szSubStreamMeta struct {
@@ -597,6 +608,7 @@ func (aw *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchI
 	jobsCh := make(chan indexedBatch, min(len(all), 128))
 	results := make([]packedFolderResult, len(all))
 	var wg sync.WaitGroup
+	var onBytesMu sync.Mutex
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -621,7 +633,9 @@ func (aw *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchI
 					if res.folder != nil {
 						compDelta = int64(res.folder.packSize)
 					}
+					onBytesMu.Lock()
 					onBytes(int64(res.rec.size), compDelta)
+					onBytesMu.Unlock()
 				}
 			}
 		}()
@@ -1757,12 +1771,26 @@ func encodeMainHeader(folders []szFolderMeta, files []szFileRecord) []byte {
 
 func writeStreamsInfo(b *bytes.Buffer, folders []szFolderMeta, packPos uint64, emitSubStreams bool) {
 	// kPackInfo
+	var totalPackStreams uint64
+	for _, f := range folders {
+		if len(f.packSizes) > 0 {
+			totalPackStreams += uint64(len(f.packSizes))
+		} else {
+			totalPackStreams++
+		}
+	}
 	b.WriteByte(szIDPackInfo)
 	write7zUint64(b, packPos)
-	write7zUint64(b, uint64(len(folders)))
+	write7zUint64(b, totalPackStreams)
 	b.WriteByte(szIDSize)
 	for _, f := range folders {
-		write7zUint64(b, f.packSize)
+		if len(f.packSizes) > 0 {
+			for _, sz := range f.packSizes {
+				write7zUint64(b, sz)
+			}
+		} else {
+			write7zUint64(b, f.packSize)
+		}
 	}
 	b.WriteByte(szIDEnd)
 
@@ -1773,22 +1801,56 @@ func writeStreamsInfo(b *bytes.Buffer, folders []szFolderMeta, packPos uint64, e
 	b.WriteByte(0) // external = 0
 	for _, f := range folders {
 		write7zUint64(b, uint64(len(f.coders)))
+		var totalIn, totalOut uint64
 		for _, c := range f.coders {
+			inS := c.inStreams
+			if inS == 0 {
+				inS = 1
+			}
+			outS := c.outStreams
+			if outS == 0 {
+				outS = 1
+			}
+			totalIn += inS
+			totalOut += outS
 			flags := byte(len(c.id) & 0x0f)
+			if inS != 1 || outS != 1 {
+				flags |= 0x10
+			}
 			if len(c.properties) > 0 {
 				flags |= 0x20
 			}
 			b.WriteByte(flags)
 			b.Write(c.id)
+			if flags&0x10 != 0 {
+				write7zUint64(b, inS)
+				write7zUint64(b, outS)
+			}
 			if len(c.properties) > 0 {
 				write7zUint64(b, uint64(len(c.properties)))
 				b.Write(c.properties)
 			}
 		}
-		if len(f.coders) > 1 {
-			for i := 0; i < len(f.coders)-1; i++ {
-				write7zUint64(b, uint64(i+1))
-				write7zUint64(b, uint64(i))
+		var numBindPairs uint64
+		if totalOut > 1 {
+			numBindPairs = totalOut - 1
+		}
+		if numBindPairs > 0 {
+			if uint64(len(f.bindPairs)) == numBindPairs {
+				for _, bp := range f.bindPairs {
+					write7zUint64(b, bp.in)
+					write7zUint64(b, bp.out)
+				}
+			} else if len(f.coders) > 1 {
+				for i := 0; i < len(f.coders)-1; i++ {
+					write7zUint64(b, uint64(i+1))
+					write7zUint64(b, uint64(i))
+				}
+			}
+		}
+		if totalIn > numBindPairs+1 && len(f.packedIndices) > 0 {
+			for _, pi := range f.packedIndices {
+				write7zUint64(b, pi)
 			}
 		}
 	}
@@ -1796,24 +1858,40 @@ func writeStreamsInfo(b *bytes.Buffer, folders []szFolderMeta, packPos uint64, e
 	b.WriteByte(szIDCodersUnpackSize)
 	for _, f := range folders {
 		for _, c := range f.coders {
-			write7zUint64(b, c.unpackSize)
+			if len(c.unpackSizes) > 0 {
+				for _, us := range c.unpackSizes {
+					write7zUint64(b, us)
+				}
+			} else {
+				write7zUint64(b, c.unpackSize)
+			}
 		}
 	}
 
-	allCRC := true
+	crcCount := 0
 	for _, f := range folders {
-		if !f.hasCRC {
-			allCRC = false
-			break
+		if f.hasCRC {
+			crcCount++
 		}
 	}
-	if allCRC && len(folders) > 0 {
+	if crcCount > 0 && len(folders) > 0 {
 		b.WriteByte(szIDCRC)
-		b.WriteByte(1) // allDefined = 1
+		if crcCount == len(folders) {
+			b.WriteByte(1) // allDefined = 1
+		} else {
+			b.WriteByte(0)
+			crcBools := make([]bool, len(folders))
+			for i, f := range folders {
+				crcBools[i] = f.hasCRC
+			}
+			b.Write(packBools(crcBools))
+		}
 		var crcBuf [4]byte
 		for _, f := range folders {
-			binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
-			b.Write(crcBuf[:])
+			if f.hasCRC {
+				binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
+				b.Write(crcBuf[:])
+			}
 		}
 	}
 	b.WriteByte(szIDEnd)
@@ -1845,18 +1923,40 @@ func writeStreamsInfo(b *bytes.Buffer, folders []szFolderMeta, packPos uint64, e
 					}
 				}
 			}
-			b.WriteByte(szIDCRC)
-			b.WriteByte(1) // allDefined = 1
-			var crcBuf [4]byte
+			var subBools []bool
+			subDefCount := 0
 			for _, f := range folders {
 				if len(f.subStreams) > 0 {
-					for _, sub := range f.subStreams {
-						binary.LittleEndian.PutUint32(crcBuf[:], sub.crc)
-						b.Write(crcBuf[:])
+					for range f.subStreams {
+						subBools = append(subBools, true)
+						subDefCount++
 					}
 				} else {
-					binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
-					b.Write(crcBuf[:])
+					subBools = append(subBools, f.hasCRC)
+					if f.hasCRC {
+						subDefCount++
+					}
+				}
+			}
+			if subDefCount > 0 {
+				b.WriteByte(szIDCRC)
+				if subDefCount == len(subBools) {
+					b.WriteByte(1) // allDefined = 1
+				} else {
+					b.WriteByte(0)
+					b.Write(packBools(subBools))
+				}
+				var crcBuf [4]byte
+				for _, f := range folders {
+					if len(f.subStreams) > 0 {
+						for _, sub := range f.subStreams {
+							binary.LittleEndian.PutUint32(crcBuf[:], sub.crc)
+							b.Write(crcBuf[:])
+						}
+					} else if f.hasCRC {
+						binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
+						b.Write(crcBuf[:])
+					}
 				}
 			}
 			b.WriteByte(szIDEnd)

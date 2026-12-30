@@ -67,6 +67,27 @@ type ArchivePhysicalInfo struct {
 	ContainerSHA256   string
 }
 
+func sniffRewriteCodec(entries []vfs.Entry, maxSamples int, defaultCodec string, match func(lowerMethod string, e *vfs.Entry) string) string {
+	sampled := 0
+	for i := range len(entries) {
+		e := &entries[i]
+		if e.IsDir() || e.UncompressedSize == 0 {
+			continue
+		}
+		if e.Method == "RPM/Header" {
+			continue
+		}
+		if c := match(strings.ToLower(e.Method), e); c != "" && c != defaultCodec {
+			return c
+		}
+		sampled++
+		if sampled >= maxSamples {
+			break
+		}
+	}
+	return defaultCodec
+}
+
 func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entry) (formatID string, opts vfs.WriteOptions) {
 	fid := strings.ToLower(caps.FormatID)
 	lowerDisk := strings.ToLower(diskPath)
@@ -76,50 +97,42 @@ func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 	case strings.HasSuffix(lowerDisk, ".tar.lzma") || strings.HasSuffix(lowerDisk, ".tlz"):
 		return "tar", vfs.WriteOptions{CodecID: "lzma", Level: 5}
 	case fid == "zip":
-		codec := "deflate"
-		for i := range min(len(entries), 64) {
-			m := strings.ToLower(entries[i].Method)
+		codec := sniffRewriteCodec(entries, 64, "deflate", func(m string, _ *vfs.Entry) string {
 			switch {
 			case strings.Contains(m, "zstd"):
-				codec = "zstd"
+				return "zstd"
 			case strings.Contains(m, "bzip2"):
-				codec = "bzip2"
+				return "bzip2"
 			case strings.Contains(m, "lzma"):
-				codec = "lzma"
+				return "lzma"
 			case strings.Contains(m, "xz"):
-				codec = "xz"
+				return "xz"
 			}
-			if codec != "deflate" {
-				break
-			}
-		}
+			return ""
+		})
 		return "zip", vfs.WriteOptions{CodecID: codec, Level: 6}
 	case fid == "7z":
-		codec := "lzma2"
-		for i := range min(len(entries), 64) {
-			m := strings.ToLower(entries[i].Method)
+		codec := sniffRewriteCodec(entries, 64, "lzma2", func(m string, _ *vfs.Entry) string {
 			switch {
 			case strings.Contains(m, "lzma2"):
-				codec = "lzma2"
+				return "lzma2"
 			case strings.Contains(m, "lzma"):
-				codec = "lzma"
+				return "lzma"
 			case strings.Contains(m, "zstd"):
-				codec = "zstd"
+				return "zstd"
 			case strings.Contains(m, "brotli"):
-				codec = "brotli"
+				return "brotli"
 			case strings.Contains(m, "bzip2"):
-				codec = "bzip2"
+				return "bzip2"
 			case strings.Contains(m, "deflate"):
-				codec = "deflate"
+				return "deflate"
 			case strings.Contains(m, "lz4"):
-				codec = "lz4"
+				return "lz4"
 			case strings.Contains(m, "copy") || strings.Contains(m, "store"):
-				codec = "store"
+				return "store"
 			}
-			if codec != "lzma2" {
-				break
-			}
-		}
+			return ""
+		})
 		wOpts := vfs.WriteOptions{
 			CodecID:        codec,
 			Level:          5,
@@ -131,114 +144,136 @@ func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 		}
 		return "7z", wOpts
 	case fid == "wim":
-		codec := "xpress"
-		lvl := 5
-		for i := range min(len(entries), 32) {
-			if strings.Contains(strings.ToLower(entries[i].Method), "store") || strings.Contains(strings.ToLower(entries[i].Method), "none") {
-				codec, lvl = "store", 0
-				break
+		codec := sniffRewriteCodec(entries, 32, "xpress", func(m string, _ *vfs.Entry) string {
+			if strings.Contains(m, "store") || strings.Contains(m, "none") {
+				return "store"
 			}
+			return ""
+		})
+		lvl := 5
+		if codec == "store" {
+			lvl = 0
 		}
 		return "wim", vfs.WriteOptions{CodecID: codec, Level: lvl}
 	case fid == "cab":
-		codec := "mszip"
-		lvl := 6
-		for i := range min(len(entries), 32) {
-			if strings.Contains(strings.ToLower(entries[i].Method), "none") || strings.Contains(strings.ToLower(entries[i].Method), "store") {
-				codec, lvl = "store", 0
-				break
+		codec := sniffRewriteCodec(entries, 32, "mszip", func(m string, _ *vfs.Entry) string {
+			if strings.Contains(m, "none") || strings.Contains(m, "store") {
+				return "store"
 			}
+			return ""
+		})
+		lvl := 6
+		if codec == "store" {
+			lvl = 0
 		}
 		return "cab", vfs.WriteOptions{CodecID: codec, Level: lvl}
-	case fid == "iso":
-		return "iso", vfs.WriteOptions{}
-	case fid == "udf":
-		return "udf", vfs.WriteOptions{}
+	case fid == "iso", fid == "udf":
+		return fid, vfs.WriteOptions{}
 	case fid == "xar":
-		codec, lvl := "zlib", 6
-		for i := range min(len(entries), 32) {
-			m := strings.ToLower(entries[i].Method)
+		codec := sniffRewriteCodec(entries, 32, "zlib", func(m string, _ *vfs.Entry) string {
 			switch {
 			case strings.Contains(m, "xz"):
-				codec, lvl = "xz", 5
+				return "xz"
 			case strings.Contains(m, "bzip2"):
-				codec, lvl = "bzip2", 5
+				return "bzip2"
 			case strings.Contains(m, "store") || strings.Contains(m, "none"):
-				codec, lvl = "store", 0
+				return "store"
 			}
-			if codec != "zlib" {
-				break
-			}
+			return ""
+		})
+		lvl := 6
+		if codec == "store" {
+			lvl = 0
+		} else if codec != "zlib" {
+			lvl = 5
 		}
 		return "xar", vfs.WriteOptions{CodecID: codec, Level: lvl}
 	case fid == "deb":
-		codec, lvl := "zstd", 3
-		for i := range min(len(entries), 32) {
-			m := strings.ToLower(entries[i].Method)
+		codec := sniffRewriteCodec(entries, 32, "zstd", func(m string, _ *vfs.Entry) string {
 			switch {
 			case strings.Contains(m, "gzip"):
-				codec, lvl = "gzip", 5
+				return "gzip"
 			case strings.Contains(m, "xz"):
-				codec, lvl = "xz", 5
+				return "xz"
 			case strings.Contains(m, "store") || strings.Contains(m, "none"):
-				codec, lvl = "store", 0
+				return "store"
 			}
-			if codec != "zstd" {
-				break
-			}
+			return ""
+		})
+		lvl := 3
+		if codec == "store" {
+			lvl = 0
+		} else if codec != "zstd" {
+			lvl = 5
 		}
 		return "deb", vfs.WriteOptions{CodecID: codec, Level: lvl}
-	case fid == "lzh":
-		codec, lvl := "", 5
-		for i := range min(len(entries), 32) {
-			m := strings.ToLower(entries[i].Method)
-			if strings.Contains(m, "lh0") || strings.Contains(m, "store") {
-				codec, lvl = "store", 0
-				break
+	case fid == "rpm":
+		codec := sniffRewriteCodec(entries, 32, "zstd", func(m string, _ *vfs.Entry) string {
+			switch {
+			case strings.Contains(m, "gzip"):
+				return "gzip"
+			case strings.Contains(m, "xz"):
+				return "xz"
+			case strings.Contains(m, "bzip2"):
+				return "bzip2"
+			case strings.Contains(m, "lzma"):
+				return "lzma"
+			case strings.Contains(m, "store") || strings.Contains(m, "none"):
+				return "store"
 			}
+			return ""
+		})
+		lvl := 5
+		if codec == "store" {
+			lvl = 0
 		}
-		return "lzh", vfs.WriteOptions{CodecID: codec, Level: lvl}
-	case fid == "arj":
-		codec, lvl := "", 5
-		for i := range min(len(entries), 32) {
-			m := strings.ToLower(entries[i].Method)
-			if strings.Contains(m, "m0") || strings.Contains(m, "store") {
-				codec, lvl = "store", 0
-				break
+		return "rpm", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "lzh", fid == "arj":
+		codec := sniffRewriteCodec(entries, 32, "", func(m string, _ *vfs.Entry) string {
+			if strings.Contains(m, "lh0") || strings.Contains(m, "m0") || strings.Contains(m, "store") {
+				return "store"
 			}
+			return ""
+		})
+		lvl := 5
+		if codec == "store" {
+			lvl = 0
 		}
-		return "arj", vfs.WriteOptions{CodecID: codec, Level: lvl}
+		return fid, vfs.WriteOptions{CodecID: codec, Level: lvl}
 	case fid == "squashfs":
-		codec, lvl := "gzip", 5
-		for i := range min(len(entries), 32) {
-			m := strings.ToLower(entries[i].Method)
+		codec := sniffRewriteCodec(entries, 32, "gzip", func(m string, _ *vfs.Entry) string {
 			switch {
 			case strings.Contains(m, "zstd"):
-				codec, lvl = "zstd", 5
+				return "zstd"
 			case strings.Contains(m, "xz"):
-				codec, lvl = "xz", 5
+				return "xz"
 			case strings.Contains(m, "lz4"):
-				codec, lvl = "lz4", 5
+				return "lz4"
 			case strings.Contains(m, "store") || strings.Contains(m, "none"):
-				codec, lvl = "store", 0
+				return "store"
 			}
-			if codec != "gzip" {
-				break
-			}
+			return ""
+		})
+		lvl := 5
+		if codec == "store" {
+			lvl = 0
 		}
 		return "squashfs", vfs.WriteOptions{CodecID: codec, Level: lvl}
-	case fid == "cfb", fid == "erofs", fid == "ext4", fid == "fat", fid == "exfat", fid == "hfsplus":
+	case fid == "cfb", fid == "erofs", fid == "ext4", fid == "fat", fid == "exfat", fid == "hfsplus", fid == "ntfs", fid == "ar":
 		return fid, vfs.WriteOptions{}
-	case fid == "tar":
-		return "tar", vfs.WriteOptions{}
+	case fid == "tar", fid == "cpio":
+		return fid, vfs.WriteOptions{}
 	case strings.HasPrefix(fid, "tar."):
 		return "tar", vfs.WriteOptions{CodecID: strings.TrimPrefix(fid, "tar."), Level: 5}
-	case fid == "cpio":
-		return "cpio", vfs.WriteOptions{}
 	case strings.HasPrefix(fid, "cpio."):
 		return "cpio", vfs.WriteOptions{CodecID: strings.TrimPrefix(fid, "cpio."), Level: 5}
-	case fid == "ar":
-		return "ar", vfs.WriteOptions{}
+	}
+	if fid != "" && fid != "rawstream" {
+		if drv, ok := vfs.DefaultRegistry.Driver(fid); ok {
+			if wc, writable := drv.WriterCaps(); writable && wc.FormatID != "" {
+				return fid, vfs.WriteOptions{Level: wc.DefaultLevel}
+			}
+		}
 	}
 	inferredFmt, wOpts := normalizePackFormatAndCodec(diskPath, "", vfs.WriteOptions{Level: 5})
 	return inferredFmt, wOpts
@@ -474,7 +509,11 @@ func (s *Session) ConvertOrEncryptActive(
 		if err != nil {
 			return PackResult{}, err
 		}
-		rawOut = newBufferedFileWriteCloser(f, 1<<20)
+		if formatTarget == "zip" {
+			rawOut = f
+		} else {
+			rawOut = newBufferedFileWriteCloser(f, 1<<20)
+		}
 		outputList = []string{job.OutputPath}
 	}
 
@@ -737,7 +776,11 @@ func (s *streamRewriteSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 	if err := ew.Close(); err != nil {
 		return err
 	}
-	s.addProgress(copied, 1, "Repacking "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+	if s.onProg != nil {
+		s.addProgress(copied, 1, "Repacking "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+	} else {
+		s.addProgress(copied, 1, "")
+	}
 	return nil
 }
 

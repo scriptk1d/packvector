@@ -296,193 +296,234 @@ func (wb *Workbench) RenderRootView() {
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
+			var barSig ui.Reader[ui.TitleBar]
+			if cur := ui.Current(); cur != nil {
+				barSig = cur.TitleBar()
+			}
 			ui.Dynamic(func() {
 				_ = wb.Language.Get()
-				window.RenderTitleBar(window.TitleBarConfig{
-					BrandIcon:     svgPackVectorTitleGlyph,
-					BrandTitle:    "packvector",
-					VersionBadge:  "v" + updater.AppVersion,
-					EnableOSDrag:  true,
-					ShowWinChrome: runtime.GOOS != "darwin",
-					Menus: []window.MenuSpec{
-						{Label: wb.tPeek("menu.archive"), Populate: func(m *ui.Menu) {
-							hasArc := wb.Session.HasActive()
-							writable, _, _ := wb.Session.CanMutateInPlace()
-							m.Item(wb.tPeek("menu.open_archive")).OnClick(func() { wb.TriggerNativeOpenArchive() })
-							m.Submenu(wb.tPeek("recent.title"), func(sub *ui.Menu) {
-								recents := wb.RecentArchives.Peek()
-								if len(recents) == 0 {
-									sub.Item(wb.tPeek("recent.empty")).Disabled(true)
-								} else {
-									for _, rec := range recents {
-										rCopy := rec
-										lbl := rCopy.Name
-										if rCopy.Pinned {
-											lbl = "[Pinned] " + lbl
+				var b ui.TitleBar
+				if barSig != nil {
+					b = barSig.Get()
+				}
+				barH := max(b.Height, float32(30))
+				ui.Row().Style(s.Width(s.Fill), s.Height(barH), s.Shrink(0), s.Radius(0)).Children(func() {
+					if b.Left > 0 {
+						ui.Box().
+							Label("Window Controls Inset").
+							DragWindow().
+							Style(
+								s.Width(b.Left),
+								s.Height(barH),
+								s.Shrink(0),
+								s.Radius(0),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(0, 0, 1, 0),
+								s.BorderColor(s.Palette.Border),
+							)
+					}
+					ui.Box().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(barH), s.Radius(0)).Children(func() {
+						window.RenderTitleBar(window.TitleBarConfig{
+							BrandIcon:     svgPackVectorTitleGlyph,
+							BrandTitle:    "packvector",
+							VersionBadge:  "v" + updater.AppVersion,
+							Height:        barH,
+							EnableOSDrag:  true,
+							ShowWinChrome: runtime.GOOS != "darwin",
+							Menus: []window.MenuSpec{
+								{Label: wb.tPeek("menu.archive"), Populate: func(m *ui.Menu) {
+									hasArc := wb.Session.HasActive()
+									writable, _, _ := wb.Session.CanMutateInPlace()
+									m.Item(wb.tPeek("menu.open_archive")).OnClick(func() { wb.TriggerNativeOpenArchive() })
+									m.Submenu(wb.tPeek("recent.title"), func(sub *ui.Menu) {
+										recents := wb.RecentArchives.Peek()
+										if len(recents) == 0 {
+											sub.Item(wb.tPeek("recent.empty")).Disabled(true)
+										} else {
+											for _, rec := range recents {
+												rCopy := rec
+												lbl := rCopy.Name
+												if rCopy.Pinned {
+													lbl = "[Pinned] " + lbl
+												}
+												sub.Item(lbl).OnClick(func() {
+													wb.OpenArchivePathAsync(rCopy.Path)
+												})
+											}
+											sub.Separator()
+											sub.Item(wb.tPeek("recent.remove") + " All").OnClick(func() {
+												wb.ClearRecentArchives()
+											})
 										}
-										sub.Item(lbl).OnClick(func() {
-											wb.OpenArchivePathAsync(rCopy.Path)
+									})
+									m.Item(wb.tPeek("menu.create_archive")).OnClick(func() { wb.PackModal.Set(true) })
+									m.Item(wb.tPeek("menu.close_archive")).Disabled(!hasArc).OnClick(func() { wb.CloseActiveArchive() })
+									m.Separator()
+									m.Item(wb.tPeek("menu.extract_here")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractHere() })
+									m.Item(wb.tPeek("menu.extract_to")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractToFolder() })
+									m.Item(wb.tPeek("extract.title") + "...").Disabled(!hasArc).OnClick(func() { wb.OpenExtractOptionsModal(nil) })
+									m.Separator()
+									m.Item(wb.tPeek("menu.add_files")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) })
+									m.Item(wb.tPeek("menu.add_folder")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFolderToArchive(wb.CurrentDir.Peek()) })
+									m.Item(wb.tPeek("menu.new_folder")).Disabled(!writable).OnClick(func() { wb.OpenNewFolderModal(wb.CurrentDir.Peek()) })
+									m.Item(wb.tPeek("menu.rename")).Disabled(!writable || wb.primarySelectedArchivePath() == "").OnClick(func() {
+										wb.OpenRenameModal(wb.primarySelectedArchivePath())
+									})
+									m.Item(wb.tPeek("menu.delete")).Danger().Disabled(!writable || len(wb.activeSelectedArchivePaths()) == 0).OnClick(func() {
+										wb.RequestDeletePaths(wb.activeSelectedArchivePaths())
+									})
+									m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
+										wb.CleanOSJunkInActive()
+									})
+									m.Separator()
+									m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenEncryptConvertModal(true)
+									})
+									m.Item(wb.tPeek("menu.test_integrity")).Disabled(!hasArc).OnClick(func() {
+										wb.TriggerTestIntegrity(nil)
+									})
+									m.Item(wb.tPeek("menu.find_archive")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenGlobalSearchModal()
+									})
+									m.Item(wb.tPeek("menu.compare_archive")).Disabled(!hasArc).OnClick(func() {
+										wb.TriggerCompareWithArchive()
+									})
+									m.Item(wb.tPeek("menu.recovery_record")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenRecoveryModal()
+									})
+									m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenArchiveInfoModal()
+									})
+									m.Separator()
+									m.Item(wb.tPeek("menu.settings")).OnClick(func() {
+										wb.ApplyWorkspacePreset(ViewSettings)
+									})
+								}},
+								{Label: wb.tPeek("menu.tools"), Populate: func(m *ui.Menu) {
+									hasArc := wb.Session.HasActive()
+									writable, _, _ := wb.Session.CanMutateInPlace()
+									m.Item(wb.tPeek("menu.tools.security")).OnClick(func() {
+										wb.ApplyWorkspacePreset(ViewAudit)
+									})
+									m.Item(wb.tPeek("menu.tools.storage")).OnClick(func() {
+										wb.ApplyWorkspacePreset(ViewStructure)
+									})
+									m.Item(wb.tPeek("menu.tools.benchmark")).OnClick(func() {
+										wb.OpenBenchModal()
+									})
+									m.Item(wb.tPeek("pwdbook.title") + "...").OnClick(func() {
+										wb.OpenPasswordBookModal()
+									})
+									m.Separator()
+									m.Item(wb.tPeek("menu.test_integrity")).Disabled(!hasArc).OnClick(func() {
+										wb.TriggerTestIntegrity(nil)
+									})
+									m.Item(wb.tPeek("menu.find_archive")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenGlobalSearchModal()
+									})
+									m.Item(wb.tPeek("menu.compare_archive")).Disabled(!hasArc).OnClick(func() {
+										wb.TriggerCompareWithArchive()
+									})
+									m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenEncryptConvertModal(true)
+									})
+									m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
+										wb.CleanOSJunkInActive()
+									})
+									m.Separator()
+									m.Item(wb.tPeek("entryprop.title") + "...").Disabled(!hasArc || wb.SelectedRow.Peek() == "" || wb.SelectedRow.Peek() == ParentNavRowKey).OnClick(func() {
+										wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek())
+									})
+									m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
+										wb.OpenArchiveInfoModal()
+									})
+									m.Item(wb.tPeek("menu.settings")).OnClick(func() {
+										wb.ApplyWorkspacePreset(ViewSettings)
+									})
+								}},
+								{Label: wb.tPeek("menu.panels"), Populate: func(m *ui.Menu) {
+									m.Item(wb.tPeek("menu.panels.preview_right")).OnClick(func() { wb.DockPanel(PanePreview, layout.SplitRight) })
+									m.Item(wb.tPeek("menu.panels.preview_bottom")).OnClick(func() { wb.DockPanel(PanePreview, layout.SplitDown) })
+									m.Item(wb.tPeek("menu.panels.preview_float")).OnClick(func() { wb.FloatPanel(PanePreview) })
+									m.Item(wb.tPeek("menu.panels.preview_hide")).OnClick(func() { wb.CollapsePanel(PanePreview) })
+									m.Separator()
+									m.Item(wb.tPeek("menu.panels.tree_left")).OnClick(func() { wb.DockPanel(PaneDirTree, layout.SplitLeft) })
+									m.Item(wb.tPeek("menu.panels.tree_float")).OnClick(func() { wb.FloatPanel(PaneDirTree) })
+									m.Item(wb.tPeek("menu.panels.tree_hide")).OnClick(func() { wb.CollapsePanel(PaneDirTree) })
+									m.Separator()
+									m.Item(wb.tPeek("menu.panels.structure_split")).OnClick(func() { wb.DockPanel(PaneStructure, layout.SplitRight) })
+									m.Item(wb.tPeek("menu.panels.structure_float")).OnClick(func() { wb.FloatPanel(PaneStructure) })
+									m.Item(wb.tPeek("menu.panels.audit_split")).OnClick(func() { wb.DockPanel(PaneAudit, layout.SplitRight) })
+									m.Item(wb.tPeek("menu.panels.audit_float")).OnClick(func() { wb.FloatPanel(PaneAudit) })
+									m.Item(wb.tPeek("menu.panels.settings_split")).OnClick(func() { wb.DockPanel(PaneSettings, layout.SplitRight) })
+									m.Item(wb.tPeek("menu.panels.settings_float")).OnClick(func() { wb.FloatPanel(PaneSettings) })
+									m.Separator()
+									m.Item(wb.tPeek("menu.panels.tile")).OnClick(func() { wb.FloatMgr.TileGrid() })
+									m.Item(wb.tPeek("menu.panels.equalize")).OnClick(func() { wb.SplitTree.Equalize() })
+									m.Item(wb.tPeek("menu.panels.reset")).OnClick(func() {
+										wb.FloatMgr.CloseAll()
+										wb.ApplyWorkspacePreset(ViewBrowser)
+									})
+								}},
+								{Label: wb.tPeek("menu.view"), Populate: func(m *ui.Menu) {
+									m.Item(wb.tPeek("menu.view.zoom_in")).OnClick(func() {
+										wb.ZoomCtrl.Step(1)
+										wb.ApplyAndSaveSettings()
+									})
+									m.Item(wb.tPeek("menu.view.zoom_out")).OnClick(func() {
+										wb.ZoomCtrl.Step(-1)
+										wb.ApplyAndSaveSettings()
+									})
+									m.Separator()
+									m.Item(wb.tPeek("menu.view.zoom_reset")).OnClick(func() {
+										wb.ZoomCtrl.Reset()
+										wb.ApplyAndSaveSettings()
+									})
+								}},
+								{Label: wb.tPeek("menu.language"), Populate: func(m *ui.Menu) {
+									m.Item(wb.tPeek("menu.lang.auto")).OnClick(func() {
+										wb.SetLanguage(i18n.LangAuto)
+									})
+									m.Separator()
+									for _, lang := range i18n.SupportedLanguages() {
+										lCopy := lang
+										m.Item(lCopy.NativeName).OnClick(func() {
+											wb.SetLanguage(lCopy.Code)
 										})
 									}
-									sub.Separator()
-									sub.Item(wb.tPeek("recent.remove") + " All").OnClick(func() {
-										wb.ClearRecentArchives()
+								}},
+								{Label: wb.tPeek("menu.help"), Populate: func(m *ui.Menu) {
+									m.Item(wb.tPeek("menu.help.check_updates")).OnClick(func() {
+										wb.CheckForUpdatesAsync(true)
 									})
-								}
-							})
-							m.Item(wb.tPeek("menu.create_archive")).OnClick(func() { wb.PackModal.Set(true) })
-							m.Item(wb.tPeek("menu.close_archive")).Disabled(!hasArc).OnClick(func() { wb.CloseActiveArchive() })
-							m.Separator()
-							m.Item(wb.tPeek("menu.extract_here")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractHere() })
-							m.Item(wb.tPeek("menu.extract_to")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractToFolder() })
-							m.Item(wb.tPeek("extract.title") + "...").Disabled(!hasArc).OnClick(func() { wb.OpenExtractOptionsModal(nil) })
-							m.Separator()
-							m.Item(wb.tPeek("menu.add_files")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) })
-							m.Item(wb.tPeek("menu.add_folder")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFolderToArchive(wb.CurrentDir.Peek()) })
-							m.Item(wb.tPeek("menu.new_folder")).Disabled(!writable).OnClick(func() { wb.OpenNewFolderModal(wb.CurrentDir.Peek()) })
-							m.Item(wb.tPeek("menu.rename")).Disabled(!writable || wb.primarySelectedArchivePath() == "").OnClick(func() {
-								wb.OpenRenameModal(wb.primarySelectedArchivePath())
-							})
-							m.Item(wb.tPeek("menu.delete")).Danger().Disabled(!writable || len(wb.activeSelectedArchivePaths()) == 0).OnClick(func() {
-								wb.RequestDeletePaths(wb.activeSelectedArchivePaths())
-							})
-							m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
-								wb.CleanOSJunkInActive()
-							})
-							m.Separator()
-							m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenEncryptConvertModal(true)
-							})
-							m.Item(wb.tPeek("menu.test_integrity")).Disabled(!hasArc).OnClick(func() {
-								wb.TriggerTestIntegrity(nil)
-							})
-							m.Item(wb.tPeek("menu.find_archive")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenGlobalSearchModal()
-							})
-							m.Item(wb.tPeek("menu.compare_archive")).Disabled(!hasArc).OnClick(func() {
-								wb.TriggerCompareWithArchive()
-							})
-							m.Item(wb.tPeek("menu.recovery_record")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenRecoveryModal()
-							})
-							m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenArchiveInfoModal()
-							})
-							m.Separator()
-							m.Item(wb.tPeek("menu.settings")).OnClick(func() {
-								wb.ApplyWorkspacePreset(ViewSettings)
-							})
-						}},
-						{Label: wb.tPeek("menu.tools"), Populate: func(m *ui.Menu) {
-							hasArc := wb.Session.HasActive()
-							writable, _, _ := wb.Session.CanMutateInPlace()
-							m.Item(wb.tPeek("menu.tools.security")).OnClick(func() {
-								wb.ApplyWorkspacePreset(ViewAudit)
-							})
-							m.Item(wb.tPeek("menu.tools.storage")).OnClick(func() {
-								wb.ApplyWorkspacePreset(ViewStructure)
-							})
-							m.Item(wb.tPeek("menu.tools.benchmark")).OnClick(func() {
-								wb.OpenBenchModal()
-							})
-							m.Item(wb.tPeek("pwdbook.title") + "...").OnClick(func() {
-								wb.OpenPasswordBookModal()
-							})
-							m.Separator()
-							m.Item(wb.tPeek("menu.test_integrity")).Disabled(!hasArc).OnClick(func() {
-								wb.TriggerTestIntegrity(nil)
-							})
-							m.Item(wb.tPeek("menu.find_archive")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenGlobalSearchModal()
-							})
-							m.Item(wb.tPeek("menu.compare_archive")).Disabled(!hasArc).OnClick(func() {
-								wb.TriggerCompareWithArchive()
-							})
-							m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenEncryptConvertModal(true)
-							})
-							m.Item(wb.tPeek("menu.clean_junk")).Disabled(!writable).OnClick(func() {
-								wb.CleanOSJunkInActive()
-							})
-							m.Separator()
-							m.Item(wb.tPeek("entryprop.title") + "...").Disabled(!hasArc || wb.SelectedRow.Peek() == "" || wb.SelectedRow.Peek() == ParentNavRowKey).OnClick(func() {
-								wb.OpenEntryPropertiesModal(wb.SelectedRow.Peek())
-							})
-							m.Item(wb.tPeek("menu.properties")).Disabled(!hasArc).OnClick(func() {
-								wb.OpenArchiveInfoModal()
-							})
-							m.Item(wb.tPeek("menu.settings")).OnClick(func() {
-								wb.ApplyWorkspacePreset(ViewSettings)
-							})
-						}},
-						{Label: wb.tPeek("menu.panels"), Populate: func(m *ui.Menu) {
-							m.Item(wb.tPeek("menu.panels.preview_right")).OnClick(func() { wb.DockPanel(PanePreview, layout.SplitRight) })
-							m.Item(wb.tPeek("menu.panels.preview_bottom")).OnClick(func() { wb.DockPanel(PanePreview, layout.SplitDown) })
-							m.Item(wb.tPeek("menu.panels.preview_float")).OnClick(func() { wb.FloatPanel(PanePreview) })
-							m.Item(wb.tPeek("menu.panels.preview_hide")).OnClick(func() { wb.CollapsePanel(PanePreview) })
-							m.Separator()
-							m.Item(wb.tPeek("menu.panels.tree_left")).OnClick(func() { wb.DockPanel(PaneDirTree, layout.SplitLeft) })
-							m.Item(wb.tPeek("menu.panels.tree_float")).OnClick(func() { wb.FloatPanel(PaneDirTree) })
-							m.Item(wb.tPeek("menu.panels.tree_hide")).OnClick(func() { wb.CollapsePanel(PaneDirTree) })
-							m.Separator()
-							m.Item(wb.tPeek("menu.panels.structure_split")).OnClick(func() { wb.DockPanel(PaneStructure, layout.SplitRight) })
-							m.Item(wb.tPeek("menu.panels.structure_float")).OnClick(func() { wb.FloatPanel(PaneStructure) })
-							m.Item(wb.tPeek("menu.panels.audit_split")).OnClick(func() { wb.DockPanel(PaneAudit, layout.SplitRight) })
-							m.Item(wb.tPeek("menu.panels.audit_float")).OnClick(func() { wb.FloatPanel(PaneAudit) })
-							m.Item(wb.tPeek("menu.panels.settings_split")).OnClick(func() { wb.DockPanel(PaneSettings, layout.SplitRight) })
-							m.Item(wb.tPeek("menu.panels.settings_float")).OnClick(func() { wb.FloatPanel(PaneSettings) })
-							m.Separator()
-							m.Item(wb.tPeek("menu.panels.tile")).OnClick(func() { wb.FloatMgr.TileGrid() })
-							m.Item(wb.tPeek("menu.panels.equalize")).OnClick(func() { wb.SplitTree.Equalize() })
-							m.Item(wb.tPeek("menu.panels.reset")).OnClick(func() {
-								wb.FloatMgr.CloseAll()
-								wb.ApplyWorkspacePreset(ViewBrowser)
-							})
-						}},
-						{Label: wb.tPeek("menu.view"), Populate: func(m *ui.Menu) {
-							m.Item(wb.tPeek("menu.view.zoom_in")).OnClick(func() {
-								wb.ZoomCtrl.Step(1)
-								wb.ApplyAndSaveSettings()
-							})
-							m.Item(wb.tPeek("menu.view.zoom_out")).OnClick(func() {
-								wb.ZoomCtrl.Step(-1)
-								wb.ApplyAndSaveSettings()
-							})
-							m.Separator()
-							m.Item(wb.tPeek("menu.view.zoom_reset")).OnClick(func() {
-								wb.ZoomCtrl.Reset()
-								wb.ApplyAndSaveSettings()
-							})
-						}},
-						{Label: wb.tPeek("menu.language"), Populate: func(m *ui.Menu) {
-							m.Item(wb.tPeek("menu.lang.auto")).OnClick(func() {
-								wb.SetLanguage(i18n.LangAuto)
-							})
-							m.Separator()
-							for _, lang := range i18n.SupportedLanguages() {
-								lCopy := lang
-								m.Item(lCopy.NativeName).OnClick(func() {
-									wb.SetLanguage(lCopy.Code)
-								})
-							}
-						}},
-						{Label: wb.tPeek("menu.help"), Populate: func(m *ui.Menu) {
-							m.Item(wb.tPeek("menu.help.check_updates")).OnClick(func() {
-								wb.CheckForUpdatesAsync(true)
-							})
-							m.Item(wb.tPeek("menu.help.about")).OnClick(func() {
-								wb.OpenAboutModal(false)
-							})
-							m.Separator()
-							m.Item(wb.tPeek("menu.help.github")).OnClick(func() {
-								wb.OpenExternalURL(updater.AppGitHubRepoURL)
-							})
-						}},
-					},
-					Controls: window.WindowControlsConfig{
-						Window:    wb.MainWin,
-						Maximized: wb.WinMaximized,
-					},
+									m.Item(wb.tPeek("menu.help.about")).OnClick(func() {
+										wb.OpenAboutModal(false)
+									})
+									m.Separator()
+									m.Item(wb.tPeek("menu.help.github")).OnClick(func() {
+										wb.OpenExternalURL(updater.AppGitHubRepoURL)
+									})
+								}},
+							},
+							Controls: window.WindowControlsConfig{
+								Window:    wb.MainWin,
+								Maximized: wb.WinMaximized,
+							},
+						})
+					})
+					if b.Right > 0 {
+						ui.Box().
+							DragWindow().
+							Style(
+								s.Width(b.Right),
+								s.Height(barH),
+								s.Shrink(0),
+								s.Radius(0),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(0, 0, 1, 0),
+								s.BorderColor(s.Palette.Border),
+							)
+					}
 				})
 			})
 

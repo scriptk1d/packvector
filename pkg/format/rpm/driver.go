@@ -112,9 +112,13 @@ func buildRPMMetadataJSON(pkg *crpm.Package) []byte {
 		"release":             pkg.Release(),
 		"architecture":        pkg.Architecture(),
 		"summary":             pkg.Summary(),
+		"description":         pkg.Description(),
 		"license":             pkg.License(),
 		"vendor":              pkg.Vendor(),
 		"url":                 pkg.URL(),
+		"group":               strings.Join(pkg.Groups(), "\n"),
+		"os":                  pkg.OperatingSystem(),
+		"packager":            pkg.Packager(),
 		"payload_format":      pkg.PayloadFormat(),
 		"payload_compression": pkg.PayloadCompression(),
 		"build_time":          pkg.BuildTime().UTC().Format(time.RFC3339),
@@ -125,7 +129,7 @@ func buildRPMMetadataJSON(pkg *crpm.Package) []byte {
 
 func normalizeRPMPayloadExt(comp string) string {
 	switch strings.ToLower(strings.TrimSpace(comp)) {
-	case "", "none":
+	case "", "none", "store":
 		return ""
 	case "zstd", "zst":
 		return "zst"
@@ -223,8 +227,16 @@ func (s *rpmOffsetSink) ConsumeEntry(ctx context.Context, subEntry *vfs.Entry, r
 	return s.inner.ConsumeEntry(ctx, &pe, r)
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "rpm",
+		MinLevel:       0,
+		MaxLevel:       9,
+		DefaultLevel:   3,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newRPMWriter(ctx, w, opts)
 }

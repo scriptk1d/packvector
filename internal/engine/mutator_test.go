@@ -28,6 +28,8 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/cab"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/iso"
+	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
+	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
 	_ "github.com/scriptk1d/packvector/pkg/format/wim"
@@ -867,5 +869,245 @@ func TestSmartAddUpdateFreshenAndSyncModes(t *testing.T) {
 	}
 	if _, ok := sess.FindEntryByPath("docs/freshen_ignore_new.txt"); !ok {
 		t.Fatal("expected freshen_ignore_new.txt to be added by AddModeSync")
+	}
+}
+
+func TestInPlaceMutateNonSolid7zRawCopy(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	alphaPayload := bytes.Repeat([]byte("PackVector-7z-RawCopy-Alpha-Deterministic-Block-0123456789\n"), 2200)
+	betaPayload := []byte("beta-to-be-renamed")
+	gammaPayload := []byte("gamma-to-be-deleted")
+	deltaPayload := []byte("delta-freshly-added-entry")
+
+	if err := os.WriteFile(filepath.Join(srcDir, "alpha.bin"), alphaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "beta.txt"), betaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "gamma.txt"), gammaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	arc7z := filepath.Join(tmp, "nonsolid.7z")
+	// Use Level 1 explicitly on initial pack so any unwanted recompression during Level 5 rewrite would visibly alter compressed bytes/size.
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: arc7z,
+		Inputs:     []string{filepath.Join(srcDir, "alpha.bin"), filepath.Join(srcDir, "beta.txt"), filepath.Join(srcDir, "gamma.txt")},
+		FormatID:   "7z",
+		WriteOpts: vfs.WriteOptions{
+			CodecID: "lzma2",
+			Level:   1,
+			Solid:   false,
+		},
+	}); err != nil {
+		t.Fatalf("ExecutePack .7z: %v", err)
+	}
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, arc7z, nil); err != nil {
+		t.Fatalf("OpenRootFile .7z: %v", err)
+	}
+	_, caps, _, ok := sess.ActiveLayerMeta()
+	if !ok || caps.Topology != vfs.TopologyRandomAccess {
+		t.Fatalf("expected non-solid 7z TopologyRandomAccess, got ok=%v caps=%+v", ok, caps)
+	}
+	writable, fmtID, reason := sess.CanMutateInPlace()
+	if !writable || fmtID != "7z" {
+		t.Fatalf("expected writable 7z archive, got writable=%v fmt=%q reason=%q", writable, fmtID, reason)
+	}
+
+	alphaBefore, ok := sess.FindEntryByPath("alpha.bin")
+	if !ok || alphaBefore.CompressedSize <= 0 {
+		t.Fatalf("missing or invalid alpha.bin before mutation: ok=%v entry=%+v", ok, alphaBefore)
+	}
+	rawBefore, err := os.ReadFile(arc7z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPackedSlice := bytes.Clone(rawBefore[32 : 32+alphaBefore.CompressedSize])
+
+	removed, err := sess.DeletePathsFromActive(ctx, []string{"gamma.txt"}, nil, nil)
+	if err != nil || removed != 1 {
+		t.Fatalf("DeletePathsFromActive: removed=%d err=%v", removed, err)
+	}
+
+	renamed, err := sess.RenamePathInActive(ctx, "beta.txt", "beta_renamed.txt", nil, nil)
+	if err != nil || renamed != 1 {
+		t.Fatalf("RenamePathInActive: renamed=%d err=%v", renamed, err)
+	}
+
+	deltaDisk := filepath.Join(tmp, "delta.bin")
+	if err := os.WriteFile(deltaDisk, deltaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	added, err := sess.AddPathsToActive(ctx, "", []string{deltaDisk}, nil, nil)
+	if err != nil || added != 1 {
+		t.Fatalf("AddPathsToActive: added=%d err=%v", added, err)
+	}
+
+	alphaAfter, ok := sess.FindEntryByPath("alpha.bin")
+	if !ok {
+		t.Fatal("missing alpha.bin after mutation")
+	}
+	if alphaAfter.CompressedSize != alphaBefore.CompressedSize || alphaAfter.CRC32 != alphaBefore.CRC32 {
+		t.Fatalf("alpha.bin was recompressed instead of raw-copied: before=(comp=%d crc=%x) after=(comp=%d crc=%x)",
+			alphaBefore.CompressedSize, alphaBefore.CRC32, alphaAfter.CompressedSize, alphaAfter.CRC32)
+	}
+	rawAfter, err := os.ReadFile(arc7z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rawAfter[32:32+alphaAfter.CompressedSize], origPackedSlice) {
+		t.Fatal("alpha.bin compressed bytes on disk changed during non-solid .7z mutation")
+	}
+
+	if _, ok := sess.FindEntryByPath("gamma.txt"); ok {
+		t.Fatal("gamma.txt should be deleted")
+	}
+	if _, ok := sess.FindEntryByPath("beta.txt"); ok {
+		t.Fatal("old beta.txt should be renamed away")
+	}
+
+	ti, err := sess.TestActiveIntegrity(ctx, nil, nil)
+	if err != nil || len(ti.FailedEntries) > 0 || ti.TestedFiles < 3 {
+		t.Fatalf("TestActiveIntegrity mutated 7z failed: ti=%+v err=%v", ti, err)
+	}
+	read7z := func(p string) []byte {
+		e, found := sess.FindEntryByPath(p)
+		if !found {
+			t.Fatalf("missing entry %q", p)
+		}
+		b, _, _, rErr := sess.ReadEntryPreviewWithLimit(ctx, e.ID, 512<<10)
+		if rErr != nil {
+			t.Fatalf("ReadEntryPreview(%q): %v", p, rErr)
+		}
+		return b
+	}
+	if !bytes.Equal(read7z("alpha.bin"), alphaPayload) {
+		t.Fatal("alpha.bin extracted mismatch")
+	}
+	if !bytes.Equal(read7z("beta_renamed.txt"), betaPayload) {
+		t.Fatal("beta_renamed.txt mismatch")
+	}
+	if !bytes.Equal(read7z("delta.bin"), deltaPayload) {
+		t.Fatal("delta.bin mismatch")
+	}
+}
+
+func TestInPlaceMutateAndConvertRPMAndNTFS(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	inDir := filepath.Join(tmp, "inputs")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helloBody := []byte("hello-rpm-ntfs-world\n")
+	dropBody := []byte("temporary-drop-entry")
+	addedBody := []byte("fresh-mutated-entry-payload\n")
+	if err := os.WriteFile(filepath.Join(inDir, "hello.txt"), helloBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "drop.txt"), dropBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	addDisk := filepath.Join(tmp, "added.txt")
+	if err := os.WriteFile(addDisk, addedBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		ext       string
+		formatID  string
+		writeOpts vfs.WriteOptions
+	}{
+		{name: "rpm", ext: ".rpm", formatID: "rpm", writeOpts: vfs.WriteOptions{CodecID: "gzip", Level: 5}},
+		{name: "ntfs", ext: ".ntfs", formatID: "ntfs", writeOpts: vfs.WriteOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arcPath := filepath.Join(tmp, "pack"+tc.ext)
+			if _, err := engine.ExecutePack(ctx, engine.PackJob{
+				OutputPath: arcPath,
+				Inputs:     []string{filepath.Join(inDir, "hello.txt"), filepath.Join(inDir, "drop.txt")},
+				WriteOpts:  tc.writeOpts,
+			}); err != nil {
+				t.Fatalf("ExecutePack %s: %v", tc.name, err)
+			}
+
+			sess := engine.NewSession()
+			defer sess.Close()
+			if err := sess.OpenRootFile(ctx, arcPath, nil); err != nil {
+				t.Fatalf("OpenRootFile %s: %v", tc.name, err)
+			}
+			writable, gotFmt, reason := sess.CanMutateInPlace()
+			if !writable || gotFmt != tc.formatID {
+				t.Fatalf("expected %s writable via WriterCaps, got writable=%v fmt=%q reason=%q", tc.name, writable, gotFmt, reason)
+			}
+
+			removed, err := sess.DeletePathsFromActive(ctx, []string{"drop.txt"}, nil, nil)
+			if err != nil || removed != 1 {
+				t.Fatalf("%s DeletePathsFromActive: removed=%d err=%v", tc.name, removed, err)
+			}
+			renamed, err := sess.RenamePathInActive(ctx, "hello.txt", "renamed.txt", nil, nil)
+			if err != nil || renamed != 1 {
+				t.Fatalf("%s RenamePathInActive: renamed=%d err=%v", tc.name, renamed, err)
+			}
+			added, err := sess.AddPathsToActive(ctx, "", []string{addDisk}, nil, nil)
+			if err != nil || added != 1 {
+				t.Fatalf("%s AddPathsToActive: added=%d err=%v", tc.name, added, err)
+			}
+
+			if _, ok := sess.FindEntryByPath("drop.txt"); ok {
+				t.Fatalf("%s: drop.txt must be deleted", tc.name)
+			}
+			if renEnt, ok := sess.FindEntryByPath("renamed.txt"); !ok {
+				t.Fatalf("%s: missing renamed.txt", tc.name)
+			} else if b, _, _, rErr := sess.ReadEntryPreviewWithLimit(ctx, renEnt.ID, 4096); rErr != nil || !bytes.Equal(b, helloBody) {
+				t.Fatalf("%s renamed.txt content mismatch: err=%v got=%q", tc.name, rErr, string(b))
+			}
+			if addEnt, ok := sess.FindEntryByPath("added.txt"); !ok {
+				t.Fatalf("%s: missing added.txt", tc.name)
+			} else if b, _, _, rErr := sess.ReadEntryPreviewWithLimit(ctx, addEnt.ID, 4096); rErr != nil || !bytes.Equal(b, addedBody) {
+				t.Fatalf("%s added.txt content mismatch: err=%v got=%q", tc.name, rErr, string(b))
+			}
+
+			// Verify ConvertOrEncryptActive between .rpm and .ntfs containers.
+			convTarget := filepath.Join(tmp, "converted_from_"+tc.name+".ntfs")
+			convFmt := "ntfs"
+			if tc.formatID == "ntfs" {
+				convTarget = filepath.Join(tmp, "converted_from_ntfs.rpm")
+				convFmt = "rpm"
+			}
+			if _, err := sess.ConvertOrEncryptActive(ctx, engine.ConvertArchiveJob{
+				OutputPath: convTarget,
+				FormatID:   convFmt,
+			}, nil, nil); err != nil {
+				t.Fatalf("ConvertOrEncryptActive %s->%s: %v", tc.formatID, convFmt, err)
+			}
+
+			sessConv := engine.NewSession()
+			defer sessConv.Close()
+			if err := sessConv.OpenRootFile(ctx, convTarget, nil); err != nil {
+				t.Fatalf("OpenRootFile converted %s: %v", convFmt, err)
+			}
+			if renEnt, ok := sessConv.FindEntryByPath("renamed.txt"); !ok {
+				t.Fatalf("converted %s missing renamed.txt", convFmt)
+			} else if b, _, _, rErr := sessConv.ReadEntryPreviewWithLimit(ctx, renEnt.ID, 4096); rErr != nil || !bytes.Equal(b, helloBody) {
+				t.Fatalf("converted %s renamed.txt mismatch: err=%v got=%q", convFmt, rErr, string(b))
+			}
+			if addEnt, ok := sessConv.FindEntryByPath("added.txt"); !ok {
+				t.Fatalf("converted %s missing added.txt", convFmt)
+			} else if b, _, _, rErr := sessConv.ReadEntryPreviewWithLimit(ctx, addEnt.ID, 4096); rErr != nil || !bytes.Equal(b, addedBody) {
+				t.Fatalf("converted %s added.txt mismatch: err=%v got=%q", convFmt, rErr, string(b))
+			}
+		})
 	}
 }

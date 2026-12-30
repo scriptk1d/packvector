@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
 	_ "github.com/scriptk1d/packvector/pkg/format/iso"
 	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
+	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/rar"
 	_ "github.com/scriptk1d/packvector/pkg/format/rawstream"
 	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
@@ -1885,9 +1887,16 @@ func TestUIPackFilterExcludesConvertAndRecursiveExtract(t *testing.T) {
 	// 1b. Check More Formats strip & SquashFS/XAR codec selector in Pack modal
 	wb.PackPreset.Set("squashfs")
 	tester.Frame()
-	for _, want := range []string{"More Formats & Disk Images", ".squashfs", ".deb", ".ext4", ".udf", "Zstd", "LZ4"} {
+	for _, want := range []string{"More Formats & Disk Images", ".squashfs", ".deb", ".rpm", ".ext4", ".udf", ".ntfs", "Zstd", "LZ4"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Errorf("Pack modal missing extended format/codec control %q", want)
+		}
+	}
+	wb.PackPreset.Set("rpm")
+	tester.Frame()
+	for _, want := range []string{"Zstd", "XZ", "BZip2"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Pack modal missing rpm codec option %q", want)
 		}
 	}
 	wb.PackPreset.Set("zip")
@@ -1951,4 +1960,52 @@ func TestUIPackFilterExcludesConvertAndRecursiveExtract(t *testing.T) {
 	}
 	wb.ExecuteBatchAudit()
 	tester.Frame()
+}
+
+func TestTitleBarTrafficLightInsetAndOSControls(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wb.Close()
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	brandDefault, ok := tester.Find("packvector")
+	if !ok {
+		t.Fatal("expected packvector brand label in TitleBar")
+	}
+	if brandDefault.X >= 60 {
+		t.Fatalf("expected brand near left without traffic light inset, got X=%.1f", brandDefault.X)
+	}
+	for _, ctrl := range []string{"Minimize Window", "Maximize Window", "Close Window"} {
+		_, hasCtrl := tester.Find(ctrl)
+		if runtime.GOOS == "darwin" && hasCtrl {
+			t.Fatalf("macOS should use native traffic lights instead of custom %q button", ctrl)
+		}
+		if runtime.GOOS != "darwin" && !hasCtrl {
+			t.Fatalf("expected custom %q button on non-macOS titlebar", ctrl)
+		}
+	}
+
+	// Simulate macOS TitleBarHiddenInset native traffic-light metrics (Left=78, Height=38).
+	tester.SetTitleBar(ui.TitleBar{Height: 38, Left: 78, Bottom: 28})
+	tester.Frame()
+
+	insetRect, ok := tester.Find("Window Controls Inset")
+	if !ok {
+		t.Fatal("expected Window Controls Inset spacer when TitleBar.Left > 0")
+	}
+	if insetRect.W != 78 || insetRect.H != 38 {
+		t.Fatalf("expected Window Controls Inset 78x38, got %.1fx%.1f", insetRect.W, insetRect.H)
+	}
+	brandMac, ok := tester.Find("packvector")
+	if !ok {
+		t.Fatal("expected packvector brand label after setting macOS TitleBar inset")
+	}
+	if brandMac.X < 78 {
+		t.Fatalf("expected packvector brand shifted right of macOS traffic lights (>= 78), got X=%.1f", brandMac.X)
+	}
+	if !tester.DragRegionAt(ui.Point{X: 800, Y: 18}) {
+		t.Fatal("expected TitleBar OS drag region active under macOS traffic-light height")
+	}
 }

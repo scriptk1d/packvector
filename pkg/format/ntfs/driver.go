@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-// Package ntfs implements a pure-Go random-access read-only NTFS filesystem image
-// VFS container driver supporting USA fixups, resident & non-resident data runs,
-// sparse runs, fragmented $MFT tables, GPT/MBR partitions, VHD, QCOW2, and DMG images.
+// Package ntfs implements a pure-Go random-access read/write NTFS v3.1 filesystem image
+// VFS container driver supporting creation, USA fixups, resident & non-resident data runs,
+// sparse runs, fragmented $MFT tables, B-tree directory indexes, GPT/MBR partitions, VHD, QCOW2, and DMG images.
 package ntfs
 
 import (
@@ -41,7 +41,7 @@ func init() {
 	vfs.Register(Driver{})
 }
 
-// Driver implements read-only mounting, browsing, auditing, and extraction for NTFS disk images.
+// Driver implements mounting, browsing, auditing, extraction, and creation for NTFS disk images.
 type Driver struct{}
 
 func (Driver) ID() string { return "ntfs" }
@@ -72,10 +72,17 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:     "ntfs",
+		MinLevel:     0,
+		MaxLevel:     0,
+		DefaultLevel: 0,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newNTFSWriter(ctx, w, opts)
 }
 
 func isValidNTFSBootSector(b []byte) bool {

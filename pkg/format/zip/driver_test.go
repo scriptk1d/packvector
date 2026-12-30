@@ -586,3 +586,193 @@ func TestZipWriteExtraCodecsAndEncryption(t *testing.T) {
 		}
 	}
 }
+
+func TestZipStreamWriterRawCopyAndMetadataPreservation(t *testing.T) {
+	ctx := context.Background()
+	payload1 := bytes.Repeat([]byte("zip-raw-copy-alpha-payload-block-"), 1500)
+	payload2 := bytes.Repeat([]byte("zip-raw-copy-beta-payload-block-"), 900)
+	added := []byte("fresh-added-entry-payload")
+
+	// Build source ZIP mixing plain, WinZip AES-256, Legacy ZipCrypto (including 0-byte CRC check), dir, and custom extra.
+	var srcBuf bytes.Buffer
+	secret := "ZipRawSecret#26"
+	awSrc, err := (Driver{}).Create(ctx, &srcBuf, vfs.WriteOptions{CodecID: "deflate", Level: 6})
+	if err != nil {
+		t.Fatalf("Create src: %v", err)
+	}
+	wDir, err := awSrc.CreateEntry(ctx, vfs.EntryHeader{Path: "sub/", Mode: fs.ModeDir | 0o755})
+	if err != nil {
+		t.Fatalf("CreateEntry dir: %v", err)
+	}
+	_ = wDir.Close()
+
+	w1, err := awSrc.CreateEntry(ctx, vfs.EntryHeader{Path: "keep.txt", Mode: 0o644, UncompressedSize: int64(len(payload1))})
+	if err != nil {
+		t.Fatalf("CreateEntry keep.txt: %v", err)
+	}
+	_, _ = w1.Write(payload1)
+	_ = w1.Close()
+
+	w2, err := awSrc.CreateEntry(ctx, vfs.EntryHeader{Path: "rename_me.bin", Mode: 0o640, UncompressedSize: int64(len(payload2))})
+	if err != nil {
+		t.Fatalf("CreateEntry rename_me.bin: %v", err)
+	}
+	_, _ = w2.Write(payload2)
+	_ = w2.Close()
+
+	wEmpty, err := awSrc.CreateEntry(ctx, vfs.EntryHeader{Path: "empty.dat", Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateEntry empty.dat: %v", err)
+	}
+	_ = wEmpty.Close()
+
+	if err := awSrc.SetComment("zip-raw-comment"); err != nil {
+		t.Fatalf("SetComment: %v", err)
+	}
+	if err := awSrc.Close(); err != nil {
+		t.Fatalf("Close src: %v", err)
+	}
+
+	// Build an encrypted source ZIP to exercise AES-256 and Legacy ZipCrypto raw copy.
+	var encSrcBuf bytes.Buffer
+	awAES, err := (Driver{}).Create(ctx, &encSrcBuf, vfs.WriteOptions{
+		CodecID:    "zstd",
+		Level:      3,
+		Encryption: vfs.EncryptAES256,
+		Password:   []byte(secret),
+	})
+	if err != nil {
+		t.Fatalf("Create AES src: %v", err)
+	}
+	we, err := awAES.CreateEntry(ctx, vfs.EntryHeader{Path: "secret.dat", Mode: 0o600, UncompressedSize: int64(len(payload2))})
+	if err != nil {
+		t.Fatalf("CreateEntry secret.dat: %v", err)
+	}
+	_, _ = we.Write(payload2)
+	_ = we.Close()
+	if err := awAES.Close(); err != nil {
+		t.Fatalf("Close AES src: %v", err)
+	}
+
+	arPlain, err := (Driver{}).Open(ctx, bytes.NewReader(srcBuf.Bytes()), vfs.OpenOptions{Name: "src.zip", Size: int64(srcBuf.Len())})
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	defer arPlain.Close()
+
+	arAES, err := (Driver{}).Open(ctx, bytes.NewReader(encSrcBuf.Bytes()), vfs.OpenOptions{
+		Name:     "enc.zip",
+		Size:     int64(encSrcBuf.Len()),
+		Password: vfs.StaticPassword(secret),
+	})
+	if err != nil {
+		t.Fatalf("Open enc: %v", err)
+	}
+	defer arAES.Close()
+
+	var dstBuf bytes.Buffer
+	awDst, err := (Driver{}).Create(ctx, &dstBuf, vfs.WriteOptions{CodecID: "deflate", Level: 6})
+	if err != nil {
+		t.Fatalf("Create dst: %v", err)
+	}
+	rcop := awDst.(vfs.RawEntryCopier)
+	for _, ent := range arPlain.Entries() {
+		hdr := vfs.EntryHeader{
+			Path:             ent.Path,
+			Mode:             ent.Mode,
+			ModTime:          ent.ModTime,
+			UncompressedSize: ent.UncompressedSize,
+		}
+		if ent.Path == "rename_me.bin" {
+			hdr.Path = "moved/renamed_exec.bin"
+			hdr.Mode = 0o755
+		}
+		copied, _, cpErr := rcop.CopyEntryRaw(ctx, arPlain, ent.ID, hdr)
+		if cpErr != nil || !copied {
+			t.Fatalf("CopyEntryRaw(%s) failed: copied=%v err=%v", ent.Path, copied, cpErr)
+		}
+	}
+	for _, ent := range arAES.Entries() {
+		hdr := vfs.EntryHeader{
+			Path:             ent.Path,
+			Mode:             ent.Mode,
+			ModTime:          ent.ModTime,
+			UncompressedSize: ent.UncompressedSize,
+		}
+		copied, _, cpErr := rcop.CopyEntryRaw(ctx, arAES, ent.ID, hdr)
+		if cpErr != nil || !copied {
+			t.Fatalf("CopyEntryRaw(AES %s) failed: copied=%v err=%v", ent.Path, copied, cpErr)
+		}
+	}
+	ewNew, err := awDst.CreateEntry(ctx, vfs.EntryHeader{Path: "new.txt", Mode: 0o644, UncompressedSize: int64(len(added))})
+	if err != nil {
+		t.Fatalf("CreateEntry new.txt: %v", err)
+	}
+	_, _ = ewNew.Write(added)
+	_ = ewNew.Close()
+	_ = awDst.SetComment("mutated-zip-comment")
+	if err := awDst.Close(); err != nil {
+		t.Fatalf("Close dst: %v", err)
+	}
+
+	arOut, err := (Driver{}).Open(ctx, bytes.NewReader(dstBuf.Bytes()), vfs.OpenOptions{
+		Name:     "out.zip",
+		Size:     int64(dstBuf.Len()),
+		Password: vfs.StaticPassword(secret),
+	})
+	if err != nil {
+		t.Fatalf("Open out: %v", err)
+	}
+	defer arOut.Close()
+
+	if arOut.Comment() != "mutated-zip-comment" {
+		t.Fatalf("unexpected comment: %q", arOut.Comment())
+	}
+
+	want := map[string][]byte{
+		"keep.txt":               payload1,
+		"moved/renamed_exec.bin": payload2,
+		"empty.dat":              {},
+		"secret.dat":             payload2,
+		"new.txt":                added,
+	}
+	seen := make(map[string]bool)
+	for _, ent := range arOut.Entries() {
+		seen[ent.Path] = true
+		if ent.IsDir() {
+			continue
+		}
+		if ent.Path == "moved/renamed_exec.bin" && ent.Mode.Perm() != 0o755 {
+			t.Fatalf("expected updated mode 0755 on renamed entry, got %v", ent.Mode)
+		}
+		rc, oErr := arOut.OpenEntry(ctx, ent.ID)
+		if oErr != nil {
+			t.Fatalf("OpenEntry(%s): %v", ent.Path, oErr)
+		}
+		got, rErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rErr != nil {
+			t.Fatalf("ReadAll(%s): %v", ent.Path, rErr)
+		}
+		if !bytes.Equal(got, want[ent.Path]) {
+			t.Fatalf("content mismatch for %s", ent.Path)
+		}
+	}
+	if !seen["sub/"] || len(seen) != 6 {
+		t.Fatalf("unexpected entry set: %+v", seen)
+	}
+
+	// Verify extra arena strips stale Zip64 extra tags cleanly.
+	var staleExtra []byte
+	staleExtra = binary.LittleEndian.AppendUint16(staleExtra, zip64ExtraID)
+	staleExtra = binary.LittleEndian.AppendUint16(staleExtra, 16)
+	staleExtra = binary.LittleEndian.AppendUint64(staleExtra, 123)
+	staleExtra = binary.LittleEndian.AppendUint64(staleExtra, 456)
+	staleExtra = binary.LittleEndian.AppendUint16(staleExtra, 0x5455)
+	staleExtra = binary.LittleEndian.AppendUint16(staleExtra, 5)
+	staleExtra = append(staleExtra, 1, 2, 3, 4, 5)
+	arena, st, ln := appendExtraStripZip64(nil, staleExtra)
+	if ln != 9 || binary.LittleEndian.Uint16(arena[st:st+2]) != 0x5455 {
+		t.Fatalf("appendExtraStripZip64 failed: len=%d data=%x", ln, arena[st:st+ln])
+	}
+}

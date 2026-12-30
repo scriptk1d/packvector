@@ -662,7 +662,7 @@ var winzipScratch128KPool = sync.Pool{
 
 // CreateWinZipAES opens a streaming WinZip AE-2 (AES-256) writer over zw.CreateRaw(fh).
 func CreateWinZipAES(
-	zw *kpzip.Writer,
+	zw rawEntryCreator,
 	fh *kpzip.FileHeader,
 	password []byte,
 	strength AESStrength,

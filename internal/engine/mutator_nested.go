@@ -69,14 +69,14 @@ func checkLayerWritable(hintPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 			return false, caps.FormatID, fmt.Sprintf("%s uses read-only %s compression (use Convert / Encrypt to save as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID), strings.ToUpper(wOpts.CodecID))
 		}
 	}
-	switch baseFmt {
-	case "zip", "7z", "tar", "cpio", "ar", "wim", "iso", "cab",
-		"xar", "deb", "lzh", "arj", "cfb",
-		"squashfs", "erofs", "ext4", "fat", "exfat", "udf", "hfsplus":
-		return true, caps.FormatID, ""
-	default:
-		return false, caps.FormatID, fmt.Sprintf("%s container is read-only (use Convert / Encrypt to repack as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID))
+	if baseFmt != "" && baseFmt != "rawstream" {
+		if drv, ok := vfs.DefaultRegistry.Driver(baseFmt); ok {
+			if wc, writable := drv.WriterCaps(); writable && wc.FormatID != "" {
+				return true, caps.FormatID, ""
+			}
+		}
 	}
+	return false, caps.FormatID, fmt.Sprintf("%s container is read-only (use Convert / Encrypt to repack as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID))
 }
 
 func isPartitionedDiskImg(diskPath string) bool {
@@ -235,7 +235,7 @@ func rewriteLayerToFile(
 	wOpts vfs.WriteOptions,
 	comment string,
 	keepIDs []vfs.EntryID,
-	hdrByID map[vfs.EntryID]vfs.EntryHeader,
+	keepHdrs []vfs.EntryHeader,
 	appendItems []sourceFileItem,
 	allowRawCopy bool,
 	totalRaw int64,
@@ -253,7 +253,7 @@ func rewriteLayerToFile(
 	}
 	var outWriter io.Writer = dstFile
 	var bwCloser *bufferedFileWriteCloser
-	if formatID != "tar" {
+	if formatID != "tar" && formatID != "zip" {
 		bw := newPooledBufferedWriter(dstFile)
 		bwCloser = bw
 		defer bw.discard()
@@ -270,7 +270,6 @@ func rewriteLayerToFile(
 
 	sink := &streamRewriteSink{
 		aw:         aw,
-		hdrByID:    hdrByID,
 		archName:   archName,
 		totalBytes: max(totalRaw, 1),
 		totalItems: max(totalItems, 1),
@@ -279,28 +278,44 @@ func rewriteLayerToFile(
 	}
 	defer sink.close()
 
+	ensureHdrMap := func() {
+		if sink.hdrByID != nil {
+			return
+		}
+		m := make(map[vfs.EntryID]vfs.EntryHeader, len(keepIDs))
+		for i, id := range keepIDs {
+			m[id] = keepHdrs[i]
+		}
+		sink.hdrByID = m
+	}
+
 	if len(keepIDs) > 0 {
 		rawCopier, canRawCopy := aw.(vfs.RawEntryCopier)
 		if allowRawCopy && canRawCopy {
 			var fallbackIDs []vfs.EntryID
-			for _, id := range keepIDs {
+			for i, id := range keepIDs {
 				if err := ctx.Err(); err != nil {
 					_ = aw.Close()
 					return err
 				}
-				hdr := hdrByID[id]
+				hdr := keepHdrs[i]
 				copied, rawB, rErr := rawCopier.CopyEntryRaw(ctx, reader, id, hdr)
 				if rErr != nil {
 					_ = aw.Close()
 					return rErr
 				}
 				if copied {
-					sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+					if onProg != nil {
+						sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+					} else {
+						sink.addProgress(rawB, 1, "")
+					}
 				} else {
 					fallbackIDs = append(fallbackIDs, id)
 				}
 			}
 			if len(fallbackIDs) > 0 {
+				ensureHdrMap()
 				if err := reader.ExtractBatch(ctx, fallbackIDs, sink); err != nil {
 					_ = aw.Close()
 					return err
@@ -310,9 +325,9 @@ func rewriteLayerToFile(
 			batchCh := make(chan vfs.BatchItem, min(len(keepIDs), 128))
 			go func() {
 				defer close(batchCh)
-				for _, id := range keepIDs {
+				for i, id := range keepIDs {
 					entryID := id
-					hdr := hdrByID[entryID]
+					hdr := keepHdrs[i]
 					var openFn func(context.Context) (io.ReadCloser, error)
 					if hdr.Mode.IsRegular() {
 						openFn = func(c context.Context) (io.ReadCloser, error) {
@@ -327,12 +342,17 @@ func rewriteLayerToFile(
 				}
 			}()
 			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
-				sink.addProgress(rawDelta, 1, "Processing across CPU cores...")
+				if onProg != nil {
+					sink.addProgress(rawDelta, 1, "Processing across CPU cores...")
+				} else {
+					sink.addProgress(rawDelta, 1, "")
+				}
 			}); err != nil {
 				_ = aw.Close()
 				return err
 			}
 		} else {
+			ensureHdrMap()
 			if err := reader.ExtractBatch(ctx, keepIDs, sink); err != nil {
 				_ = aw.Close()
 				return err
@@ -341,7 +361,7 @@ func rewriteLayerToFile(
 	}
 
 	if len(appendItems) > 0 {
-		if bw, ok := aw.(vfs.BatchArchiveWriter); ok {
+		if bw, ok := aw.(vfs.BatchArchiveWriter); ok && len(appendItems) > 1 {
 			batchCh := make(chan vfs.BatchItem, min(len(appendItems), 128))
 			go func() {
 				defer close(batchCh)
@@ -366,22 +386,29 @@ func rewriteLayerToFile(
 				}
 			}()
 			if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
-				sink.addProgress(rawDelta, 1, "Appending across CPU cores...")
+				if onProg != nil {
+					sink.addProgress(rawDelta, 1, "Appending across CPU cores...")
+				} else {
+					sink.addProgress(rawDelta, 1, "")
+				}
 			}); err != nil {
 				_ = aw.Close()
 				return err
 			}
 		} else {
-			buf := vfs.GetLargeBuf()
+			var buf []byte
+			defer func() {
+				if buf != nil {
+					vfs.PutLargeBuf(buf)
+				}
+			}()
 			for _, item := range appendItems {
 				if err := ctx.Err(); err != nil {
-					vfs.PutLargeBuf(buf)
 					_ = aw.Close()
 					return err
 				}
 				ew, cErr := aw.CreateEntry(ctx, item.hdr)
 				if cErr != nil {
-					vfs.PutLargeBuf(buf)
 					_ = aw.Close()
 					return cErr
 				}
@@ -389,16 +416,21 @@ func rewriteLayerToFile(
 					n, wErr := ew.Write(item.memData)
 					if wErr != nil {
 						_ = ew.Close()
-						vfs.PutLargeBuf(buf)
 						_ = aw.Close()
 						return wErr
 					}
-					sink.addProgress(int64(n), 1, "Updating "+path.Base(item.hdr.Path)+"...")
+					if onProg != nil {
+						sink.addProgress(int64(n), 1, "Updating "+path.Base(item.hdr.Path)+"...")
+					} else {
+						sink.addProgress(int64(n), 1, "")
+					}
 				} else if item.diskPath != "" && item.hdr.Mode.IsRegular() {
+					if buf == nil {
+						buf = vfs.GetLargeBuf()
+					}
 					sf, oErr := os.Open(item.diskPath)
 					if oErr != nil {
 						_ = ew.Close()
-						vfs.PutLargeBuf(buf)
 						_ = aw.Close()
 						return oErr
 					}
@@ -406,21 +438,26 @@ func rewriteLayerToFile(
 					_ = sf.Close()
 					if cpErr != nil {
 						_ = ew.Close()
-						vfs.PutLargeBuf(buf)
 						_ = aw.Close()
 						return cpErr
 					}
-					sink.addProgress(n, 1, "Appending "+path.Base(item.hdr.Path)+"...")
+					if onProg != nil {
+						sink.addProgress(n, 1, "Appending "+path.Base(item.hdr.Path)+"...")
+					} else {
+						sink.addProgress(n, 1, "")
+					}
 				} else {
-					sink.addProgress(0, 1, "Updating directory structure...")
+					if onProg != nil {
+						sink.addProgress(0, 1, "Updating directory structure...")
+					} else {
+						sink.addProgress(0, 1, "")
+					}
 				}
 				if err := ew.Close(); err != nil {
-					vfs.PutLargeBuf(buf)
 					_ = aw.Close()
 					return err
 				}
 			}
-			vfs.PutLargeBuf(buf)
 		}
 	}
 
@@ -490,12 +527,10 @@ func (s *Session) rewriteLayeredInPlace(
 		return p, err
 	}
 
-	var (
-		keepIDs  []vfs.EntryID
-		hdrByID  = make(map[vfs.EntryID]vfs.EntryHeader, len(top.entries))
-		totalRaw = extraBytes
-		hadCrypt bool
-	)
+	keepIDs := make([]vfs.EntryID, 0, len(top.entries))
+	keepHdrs := make([]vfs.EntryHeader, 0, len(top.entries))
+	totalRaw := extraBytes
+	var hadCrypt bool
 	for i := range top.entries {
 		e := &top.entries[i]
 		if e.Flags&vfs.EntryFlagEncrypted != 0 {
@@ -506,7 +541,7 @@ func (s *Session) rewriteLayeredInPlace(
 			continue
 		}
 		keepIDs = append(keepIDs, e.ID)
-		hdrByID[e.ID] = newHdr
+		keepHdrs = append(keepHdrs, newHdr)
 		if e.UncompressedSize > 0 {
 			totalRaw += e.UncompressedSize
 		}
@@ -558,7 +593,7 @@ func (s *Session) rewriteLayeredInPlace(
 
 	err = rewriteLayerToFile(
 		ctx, top.reader, formatID, wOpts, comment,
-		keepIDs, hdrByID, appendItems, allowRawCopy, totalRaw,
+		keepIDs, keepHdrs, appendItems, allowRawCopy, totalRaw,
 		top.name, s.telemetry, onProg, curTmpFile,
 	)
 	_ = curTmpFile.Close()
@@ -591,8 +626,8 @@ func (s *Session) rewriteLayeredInPlace(
 			childMode = 0o644
 		}
 
-		var pKeep []vfs.EntryID
-		pHdr := make(map[vfs.EntryID]vfs.EntryHeader, len(parent.entries))
+		pKeep := make([]vfs.EntryID, 0, len(parent.entries))
+		pHdrs := make([]vfs.EntryHeader, 0, len(parent.entries))
 		var pRawTotal int64 = st.Size()
 		var pHadCrypt bool
 		for i := range parent.entries {
@@ -605,7 +640,7 @@ func (s *Session) rewriteLayeredInPlace(
 				continue
 			}
 			pKeep = append(pKeep, pe.ID)
-			pHdr[pe.ID] = entryToHeader(pe)
+			pHdrs = append(pHdrs, entryToHeader(pe))
 			if pe.UncompressedSize > 0 {
 				pRawTotal += pe.UncompressedSize
 			}
@@ -640,7 +675,7 @@ func (s *Session) rewriteLayeredInPlace(
 
 		rErr := rewriteLayerToFile(
 			ctx, parent.reader, pFmt, pOpts, parent.comment,
-			pKeep, pHdr, childAppend, true, pRawTotal,
+			pKeep, pHdrs, childAppend, true, pRawTotal,
 			parent.name, s.telemetry, nil, nextTmpFile,
 		)
 		clear(pOpts.Password)

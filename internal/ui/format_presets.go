@@ -19,6 +19,7 @@ type packFormatSpec struct {
 
 var extendedFormatSegmentOptions = []input.SegmentOption{
 	{Key: "deb", Label: ".deb"},
+	{Key: "rpm", Label: ".rpm"},
 	{Key: "xar", Label: ".xar"},
 	{Key: "lzh", Label: ".lzh"},
 	{Key: "arj", Label: ".arj"},
@@ -34,6 +35,7 @@ var extendedFormatSegmentOptions = []input.SegmentOption{
 	{Key: "fat", Label: ".fat"},
 	{Key: "exfat", Label: ".exfat"},
 	{Key: "hfsplus", Label: ".hfs"},
+	{Key: "ntfs", Label: ".ntfs"},
 }
 
 func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
@@ -55,6 +57,8 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"tar", "compress", ".tar.Z", false, false}
 	case "deb":
 		spec = packFormatSpec{"deb", "zstd", ".deb", true, false}
+	case "rpm":
+		spec = packFormatSpec{"rpm", "zstd", ".rpm", true, false}
 	case "xar":
 		spec = packFormatSpec{"xar", "zlib", ".xar", true, false}
 	case "lzh":
@@ -83,6 +87,8 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"exfat", "", ".exfat", false, true}
 	case "hfsplus":
 		spec = packFormatSpec{"hfsplus", "", ".hfs", false, true}
+	case "ntfs":
+		spec = packFormatSpec{"ntfs", "", ".ntfs", false, true}
 	default:
 		spec = packFormatSpec{"tar", "zstd", ".tar.zst", false, false}
 	}
@@ -140,6 +146,15 @@ func codecOptionsForFormat(defaultLabel, formatKey string) []input.SegmentOption
 			{Key: "zstd", Label: "Zstd"},
 			{Key: "gzip", Label: "Gzip"},
 			{Key: "xz", Label: "XZ"},
+			{Key: "store", Label: "Store"},
+		}
+	case "rpm":
+		return []input.SegmentOption{
+			def,
+			{Key: "zstd", Label: "Zstd"},
+			{Key: "gzip", Label: "Gzip"},
+			{Key: "xz", Label: "XZ"},
+			{Key: "bzip2", Label: "BZip2"},
 			{Key: "store", Label: "Store"},
 		}
 	case "wim":

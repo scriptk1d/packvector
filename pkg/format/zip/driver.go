@@ -4,7 +4,6 @@
 package zip
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -51,11 +50,8 @@ var (
 		},
 	}
 
-	flateDecPool    sync.Pool
-	flateEncPools   [10]sync.Pool
-	zipOutBuf1MPool = sync.Pool{
-		New: func() any { return bufio.NewWriterSize(nil, 1<<20) },
-	}
+	flateDecPool  sync.Pool
+	flateEncPools [10]sync.Pool
 )
 
 type pooledFlateReader struct {
@@ -244,26 +240,28 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		}
 		return nil, err
 	}
-	registerExtraDecompressors(zr)
+	n := len(zr.File)
+	entries := make([]vfs.Entry, n)
+	dataOffsets := make([]int64, n)
 
 	var lead [4]byte
 	isSFX := false
-	if n, _ := src.ReadAt(lead[:], 0); n == 4 {
+	if nl, _ := src.ReadAt(lead[:], 0); nl == 4 {
 		if !bytes.Equal(lead[:], zipLocalMagic) && !bytes.Equal(lead[:], zipEmptyMagic) && !bytes.Equal(lead[:], zipSplitMagic) {
 			isSFX = true
 		}
 	}
 
-	n := len(zr.File)
-	entries := make([]vfs.Entry, n)
-
 	populateSlice := func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			zf := zr.File[i]
 			off := int64(i)
+			dataOff := int64(-1)
 			if actualOff, oErr := zf.DataOffset(); oErr == nil {
 				off = actualOff
+				dataOff = actualOff
 			}
+			dataOffsets[i] = dataOff
 
 			var flags vfs.EntryFlags
 			isAE2 := false
@@ -356,12 +354,14 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	}
 
 	return &archiveReader{
-		zr:       zr,
-		entries:  entries,
-		archName: opts.Name,
-		pwdProv:  opts.Password,
-		isSFX:    isSFX,
-		volCount: volCount,
+		src:         src,
+		zr:          zr,
+		entries:     entries,
+		dataOffsets: dataOffsets,
+		archName:    opts.Name,
+		pwdProv:     opts.Password,
+		isSFX:       isSFX,
+		volCount:    volCount,
 	}, nil
 }
 
@@ -408,14 +408,16 @@ func methodCodeName(m uint16) string {
 }
 
 type archiveReader struct {
-	zr        *kpzip.Reader
-	entries   []vfs.Entry
-	archName  string
-	pwdProv   vfs.PasswordProvider
-	isSFX     bool
-	volCount  int
-	pwdMu     sync.Mutex
-	cachedPwd []byte
+	src         io.ReaderAt
+	zr          *kpzip.Reader
+	entries     []vfs.Entry
+	dataOffsets []int64
+	archName    string
+	pwdProv     vfs.PasswordProvider
+	isSFX       bool
+	volCount    int
+	pwdMu       sync.Mutex
+	cachedPwd   []byte
 }
 
 func (r *archiveReader) Caps() vfs.ReaderCaps {
@@ -576,29 +578,13 @@ func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
 }
 
 func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	bw := zipOutBuf1MPool.Get().(*bufio.Writer)
-	bw.Reset(w)
-	zw := kpzip.NewWriter(bw)
 	lvl := opts.Level
 	if lvl < flate.HuffmanOnly || lvl > flate.BestCompression {
 		lvl = flate.DefaultCompression
 	}
-	zw.RegisterCompressor(MethodDeflate, func(out io.Writer) (io.WriteCloser, error) {
-		fw, idx, err := acquireFlateWriter(out, lvl)
-		if err != nil {
-			return nil, err
-		}
-		return &pooledFlateWriteCloser{fw: fw, idx: idx}, nil
-	})
-	for _, m := range []uint16{MethodZstd, MethodBZip2, MethodLZMA, MethodXZ} {
-		methodID := m
-		encWorkers := opts.Concurrency
-		if encWorkers <= 0 {
-			encWorkers = max(runtime.GOMAXPROCS(0), 1)
-		}
-		zw.RegisterCompressor(methodID, func(out io.Writer) (io.WriteCloser, error) {
-			return newZipCodecWriter(out, methodID, lvl, encWorkers)
-		})
+	encWorkers := opts.Concurrency
+	if encWorkers <= 0 {
+		encWorkers = max(runtime.GOMAXPROCS(0), 1)
 	}
 
 	method := MethodDeflate
@@ -619,9 +605,9 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 		}
 	}
 
+	zw := newZipStreamWriter(w, lvl, encWorkers)
 	return &archiveWriter{
 		zw:     zw,
-		bw:     bw,
 		opts:   opts,
 		method: method,
 		level:  lvl,
@@ -630,8 +616,7 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 }
 
 type archiveWriter struct {
-	zw     *kpzip.Writer
-	bw     *bufio.Writer
+	zw     *zipStreamWriter
 	opts   vfs.WriteOptions
 	method uint16
 	level  int
@@ -643,7 +628,10 @@ func (w *archiveWriter) SetComment(comment string) error {
 }
 
 func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.WriteCloser, error) {
-	cleanPath := strings.TrimPrefix(strings.ReplaceAll(hdr.Path, "\\", "/"), "/")
+	cleanPath := strings.TrimPrefix(hdr.Path, "/")
+	if strings.IndexByte(cleanPath, '\\') >= 0 {
+		cleanPath = strings.TrimPrefix(strings.ReplaceAll(cleanPath, "\\", "/"), "/")
+	}
 	isDir := hdr.Mode.IsDir() || strings.HasSuffix(cleanPath, "/")
 	if isDir && !strings.HasSuffix(cleanPath, "/") {
 		cleanPath += "/"
@@ -700,18 +688,7 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 
 func (w *archiveWriter) Close() error {
 	clear(w.pwd)
-	err1 := w.zw.Close()
-	var err2 error
-	if w.bw != nil {
-		err2 = w.bw.Flush()
-		w.bw.Reset(nil)
-		zipOutBuf1MPool.Put(w.bw)
-		w.bw = nil
-	}
-	if err1 != nil {
-		return err1
-	}
-	return err2
+	return w.zw.Close()
 }
 
 type compressedBatchSlot struct {
@@ -875,45 +852,39 @@ func (w *archiveWriter) CopyEntryRaw(
 		return false, 0, nil
 	}
 	zf := srcZip.zr.File[srcID]
+	srcEnt := &srcZip.entries[srcID]
 
-	cleanPath := strings.TrimPrefix(strings.ReplaceAll(newHdr.Path, "\\", "/"), "/")
-	isDir := zf.FileInfo().IsDir() || newHdr.Mode.IsDir() || strings.HasSuffix(zf.Name, "/")
+	cleanPath := strings.TrimPrefix(newHdr.Path, "/")
+	if strings.IndexByte(cleanPath, '\\') >= 0 {
+		cleanPath = strings.TrimPrefix(strings.ReplaceAll(cleanPath, "\\", "/"), "/")
+	}
+	isDir := srcEnt.IsDir() || newHdr.Mode.IsDir() || strings.HasSuffix(zf.Name, "/")
 	if isDir && !strings.HasSuffix(cleanPath, "/") {
 		cleanPath += "/"
 	}
 
-	rawR, err := zf.OpenRaw()
-	if err != nil {
-		return false, 0, err
+	flags := zf.Flags
+	if zf.Name != cleanPath && requiresUTF8Flag(cleanPath) {
+		flags |= flagUTF8
+	}
+	creatorVer := zf.CreatorVersion
+	extAttrs := zf.ExternalAttrs
+	if newHdr.Mode != 0 && srcEnt.Mode != newHdr.Mode {
+		var tmp kpzip.FileHeader
+		tmp.CreatorVersion = creatorVer
+		tmp.SetMode(newHdr.Mode)
+		creatorVer = tmp.CreatorVersion
+		extAttrs = tmp.ExternalAttrs
 	}
 
-	// Clone FileHeader and Extra slice so destination writer does not retain source backing arrays.
-	fh := zf.FileHeader
-	fh.Extra = bytes.Clone(zf.Extra)
-	if fh.Name != cleanPath {
-		fh.Name = cleanPath
-		if requiresUTF8Flag(cleanPath) {
-			fh.Flags |= flagUTF8
-			fh.NonUTF8 = false
-		}
+	dataOff := int64(-1)
+	if int(srcID) < len(srcZip.dataOffsets) {
+		dataOff = srcZip.dataOffsets[srcID]
 	}
-	if newHdr.Mode != 0 && zf.Mode() != newHdr.Mode {
-		fh.SetMode(newHdr.Mode)
-	}
-
-	dstW, err := w.zw.CreateRaw(&fh)
-	if err != nil {
+	if err := w.zw.copyRawFromReader(zf, cleanPath, isDir, creatorVer, flags, extAttrs, srcZip.src, dataOff); err != nil {
 		return false, 0, err
 	}
-	if !isDir && fh.CompressedSize64 > 0 {
-		buf := vfs.GetLargeBuf()
-		_, cpErr := io.CopyBuffer(dstW, rawR, buf)
-		vfs.PutLargeBuf(buf)
-		if cpErr != nil {
-			return false, 0, cpErr
-		}
-	}
-	return true, int64(fh.UncompressedSize64), nil
+	return true, int64(zf.UncompressedSize64), nil
 }
 
 // WriteBatch compresses and optionally AES-256 encrypts regular files (<= 48 MiB) concurrently

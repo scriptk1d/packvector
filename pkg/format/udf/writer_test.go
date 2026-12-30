@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"testing"
 	"time"
 
@@ -341,5 +342,73 @@ func TestUDFEdgeCasesAndAllocExtentContinuation(t *testing.T) {
 	verifyUDFDescriptorCRC(t, contBlocks, tagAllocExtentDesc, 50)
 	if dLen := binary.LittleEndian.Uint32(contBlocks[20:24]); dLen != 4*16 {
 		t.Fatalf("expected 4 continuation long_ads (64 bytes), got %d", dLen)
+	}
+}
+
+func TestUDFSpoolDiskSpillAndCleanup(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	t.Setenv("TMP", tempDir)
+	t.Setenv("TEMP", tempDir)
+
+	ctx := context.Background()
+	drv := Driver{}
+	const payloadSize = 17 << 20
+	payload := bytes.Repeat([]byte{0xDE, 0xAD, 0xBE, 0xEF}, payloadSize/4)
+
+	var out bytes.Buffer
+	w, err := drv.Create(ctx, &out, vfs.WriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ew1, err := w.CreateEntry(ctx, vfs.EntryHeader{Path: "big_udf.bin", Mode: 0o644})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ew1.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := ew1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ew2, err := w.CreateEntry(ctx, vfs.EntryHeader{Path: "note.txt", Mode: 0o644})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ew2.Write([]byte("udf-tail")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ew2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	leftovers, err := os.ReadDir(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("expected all spilled UDF temp files cleaned up, found %d", len(leftovers))
+	}
+
+	raw := out.Bytes()
+	r, err := drv.Open(ctx, bytes.NewReader(raw), vfs.OpenOptions{Name: "spill.udf", Size: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if len(r.Entries()) != 2 || r.Entries()[0].UncompressedSize != payloadSize {
+		t.Fatalf("unexpected UDF entries after >16MiB spill: %+v", r.Entries())
+	}
+	rc, err := r.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("spilled UDF payload mismatch: err=%v len=%d", err, len(got))
 	}
 }

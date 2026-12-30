@@ -424,7 +424,7 @@ func buildLayerFrameWithProgress(
 	if defaultEnc == "" {
 		defaultEnc = charset.EncodingAuto
 	}
-	resolvedEnc, _ := charset.ApplyEntries(entries, defaultEnc)
+	resolvedEnc, _ := applyLayerCharset(entries, defaultEnc)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -825,4 +825,25 @@ func (s *Session) FindEntryByPath(cleanPath string) (vfs.Entry, bool) {
 		}
 	}
 	return vfs.Entry{}, false
+}
+
+func applyLayerCharset(entries []vfs.Entry, requested string) (resolved string, changed int) {
+	resolved, changed = charset.ApplyEntries(entries, requested)
+	for i := range entries {
+		p := entries[i].Path
+		if len(p) <= 2 || p[0] != '.' || p[1] != '/' {
+			continue
+		}
+		for strings.HasPrefix(p, "./") {
+			rest := p[2:]
+			if rest == "" || strings.HasPrefix(rest, "..") {
+				break
+			}
+			p = rest
+		}
+		if p != entries[i].Path {
+			entries[i].Path = p
+		}
+	}
+	return resolved, changed
 }

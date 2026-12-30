@@ -22,6 +22,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/ar"
 	_ "github.com/scriptk1d/packvector/pkg/format/arj"
 	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
+	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
 	_ "github.com/scriptk1d/packvector/pkg/format/erofs"
 	_ "github.com/scriptk1d/packvector/pkg/format/exfat"
@@ -29,6 +30,8 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/fat"
 	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
 	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
+	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
+	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
@@ -401,7 +404,9 @@ func TestCLIFilterSmartUpdateAndRecursiveExtract(t *testing.T) {
 		codec   string
 	}{
 		{"cli_pkg.deb", "zstd"},
+		{"cli_pkg.rpm", "zstd"},
 		{"cli_fs.ext4", ""},
+		{"cli_disk.ntfs", ""},
 		{"cli_arc.xar", "zlib"},
 		{"cli_arc.lzh", ""},
 		{"cli_disk.udf", ""},

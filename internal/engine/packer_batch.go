@@ -198,6 +198,10 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 		return ".exfat"
 	case "hfsplus", "hfs", "hfsx":
 		return ".hfs"
+	case "rpm":
+		return ".rpm"
+	case "ntfs":
+		return ".ntfs"
 	default:
 		return ".tar.zst"
 	}

@@ -10,12 +10,16 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
+	_ "github.com/scriptk1d/packvector/pkg/codec/bzip2"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
+	_ "github.com/scriptk1d/packvector/pkg/codec/xz"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
@@ -38,6 +42,9 @@ func (stubCPIODriver) Extensions() []string {
 }
 
 func (d stubCPIODriver) Probe(_ context.Context, p vfs.ProbeContext) int {
+	if len(p.Header) >= 6 && string(p.Header[:6]) == "070701" {
+		return 100
+	}
 	lower := strings.ToLower(p.Name)
 	for _, ext := range d.Extensions() {
 		if strings.HasSuffix(lower, ext) {
@@ -62,7 +69,12 @@ func (stubCPIODriver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOption
 		}
 	} else {
 		raw = make([]byte, opts.Size)
-		_, _ = r.ReadAt(raw, 0)
+		if _, err := io.NewSectionReader(r, 0, opts.Size).Read(raw); err != nil && err != io.EOF {
+			return nil, err
+		}
+	}
+	if bytes.HasPrefix(raw, []byte("070701")) {
+		return parseTestNewcCPIOReader(raw)
 	}
 	return &stubCPIOReader{data: raw}, nil
 }
@@ -104,6 +116,136 @@ func (s *stubCPIOReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCl
 func (s *stubCPIOReader) ExtractBatch(ctx context.Context, _ []vfs.EntryID, sink vfs.EntrySink) error {
 	e := s.Entries()[0]
 	return sink.ConsumeEntry(ctx, &e, bytes.NewReader(s.data))
+}
+
+func parseTestNewcCPIOReader(raw []byte) (vfs.ArchiveReader, error) {
+	var entries []vfs.Entry
+	var payloads [][]byte
+	pos := 0
+	for pos+110 <= len(raw) {
+		if string(raw[pos:pos+6]) != "070701" {
+			return nil, vfs.ErrCorruptArchive
+		}
+		hexField := func(off int) uint64 {
+			v, _ := strconv.ParseUint(string(raw[pos+off:pos+off+8]), 16, 64)
+			return v
+		}
+		modeRaw := uint32(hexField(14))
+		uid := int(hexField(22))
+		gid := int(hexField(30))
+		mtime := int64(hexField(46))
+		fileSize := int(hexField(54))
+		nameSize := int(hexField(94))
+		if nameSize == 0 || pos+110+nameSize > len(raw) {
+			return nil, vfs.ErrCorruptArchive
+		}
+		name := strings.TrimRight(string(raw[pos+110:pos+110+nameSize]), "\x00")
+		hdrTotal := 110 + nameSize
+		hdrPad := (4 - (hdrTotal % 4)) % 4
+		dataStart := pos + hdrTotal + hdrPad
+		if dataStart+fileSize > len(raw) {
+			return nil, vfs.ErrCorruptArchive
+		}
+		dataPad := (4 - (fileSize % 4)) % 4
+		pos = dataStart + fileSize + dataPad
+		if name == "TRAILER!!!" {
+			break
+		}
+		clean := strings.TrimPrefix(strings.TrimPrefix(name, "./"), "/")
+		if clean == "" || clean == "." {
+			continue
+		}
+		fm := testCPIOModeToFSMode(modeRaw)
+		var body []byte
+		var linkTarget string
+		uncomp := int64(fileSize)
+		if fm&fs.ModeSymlink != 0 {
+			linkTarget = string(raw[dataStart : dataStart+fileSize])
+			uncomp = 0
+		} else if fm.IsRegular() && fileSize > 0 {
+			body = raw[dataStart : dataStart+fileSize]
+		}
+		entries = append(entries, vfs.Entry{
+			ID:               vfs.EntryID(len(entries)),
+			RawName:          []byte(name),
+			Path:             clean,
+			LinkTarget:       linkTarget,
+			UncompressedSize: uncomp,
+			CompressedSize:   -1,
+			ModTime:          time.Unix(mtime, 0).UTC(),
+			Mode:             fm,
+			UID:              uid,
+			GID:              gid,
+			Method:           "CPIO/newc",
+			Flags:            vfs.EntryFlagRawUTF8,
+		})
+		payloads = append(payloads, body)
+	}
+	return &testNewcCPIOReader{entries: entries, payloads: payloads}, nil
+}
+
+func testCPIOModeToFSMode(raw uint32) fs.FileMode {
+	perm := fs.FileMode(raw & 0o777)
+	if raw&0o4000 != 0 {
+		perm |= fs.ModeSetuid
+	}
+	if raw&0o2000 != 0 {
+		perm |= fs.ModeSetgid
+	}
+	if raw&0o1000 != 0 {
+		perm |= fs.ModeSticky
+	}
+	switch raw & 0o170000 {
+	case 0o040000:
+		return perm | fs.ModeDir
+	case 0o120000:
+		return perm | fs.ModeSymlink
+	default:
+		return perm
+	}
+}
+
+type testNewcCPIOReader struct {
+	entries  []vfs.Entry
+	payloads [][]byte
+}
+
+func (r *testNewcCPIOReader) Caps() vfs.ReaderCaps {
+	return vfs.ReaderCaps{FormatID: "cpio", Topology: vfs.TopologySequential, VolumeCount: 1}
+}
+func (r *testNewcCPIOReader) Comment() string      { return "" }
+func (r *testNewcCPIOReader) Entries() []vfs.Entry { return r.entries }
+func (r *testNewcCPIOReader) Close() error         { return nil }
+func (r *testNewcCPIOReader) Open(name string) (fs.File, error) {
+	return vfs.OpenFSByPath(r, name)
+}
+func (r *testNewcCPIOReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser, error) {
+	if int(id) >= len(r.entries) {
+		return nil, vfs.ErrEntryNotFound
+	}
+	return io.NopCloser(bytes.NewReader(r.payloads[id])), nil
+}
+func (r *testNewcCPIOReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	if len(targets) == 0 {
+		targets = make([]vfs.EntryID, len(r.entries))
+		for i := range r.entries {
+			targets[i] = vfs.EntryID(i)
+		}
+	}
+	for _, id := range targets {
+		if int(id) >= len(r.entries) {
+			continue
+		}
+		e := r.entries[id]
+		var rd io.Reader
+		if e.Mode.IsRegular() {
+			rd = bytes.NewReader(r.payloads[id])
+		}
+		if err := sink.ConsumeEntry(ctx, &e, rd); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildRPMHeaderSection(tags []struct {

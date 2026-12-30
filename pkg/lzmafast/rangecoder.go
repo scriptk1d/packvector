@@ -32,22 +32,35 @@ func (e *rangeEncoder) upperBoundBytes() int {
 }
 
 //go:noinline
-func (e *rangeEncoder) shiftLow() {
-	low32 := uint32(e.low)
-	hi := byte(e.low >> 32)
+func (e *rangeEncoder) shiftLowSlow(hi byte, low32 uint32) {
 	if low32 < 0xff000000 || hi != 0 {
 		tmp := e.cache
-		n := e.cacheLen
-		for n > 0 {
+		for n := e.cacheLen; n > 0; n-- {
 			e.buf = append(e.buf, tmp+hi)
 			tmp = 0xff
-			n--
 		}
-		e.cacheLen = 0
+		e.cacheLen = 1
 		e.cache = byte(low32 >> 24)
+		e.low = uint64(low32 << 8)
+		return
 	}
 	e.cacheLen++
 	e.low = uint64(low32 << 8)
+}
+
+func (e *rangeEncoder) shiftLow() {
+	low32 := uint32(e.low)
+	hi := byte(e.low >> 32)
+	n := len(e.buf)
+	if (low32 < 0xff000000 || hi != 0) && e.cacheLen == 1 && n < cap(e.buf) {
+		b := e.buf[:n+1]
+		b[n] = e.cache + hi
+		e.buf = b
+		e.cache = byte(low32 >> 24)
+		e.low = uint64(low32 << 8)
+		return
+	}
+	e.shiftLowSlow(hi, low32)
 }
 
 func (e *rangeEncoder) encodeBit(p *uint16, bit uint32) {
@@ -170,6 +183,39 @@ func (d *rangeDecoder) initReader(r io.Reader, scratch []byte) error {
 	return nil
 }
 
+func (d *rangeDecoder) ensureFast(need int) bool {
+	if d.end-d.pos >= need {
+		return true
+	}
+	if d.r == nil || d.eof || d.err != nil {
+		return false
+	}
+	rem := d.end - d.pos
+	if rem > 0 {
+		copy(d.buf[:rem], d.buf[d.pos:d.end])
+	}
+	d.pos = 0
+	d.end = rem
+	for d.end < need {
+		n, err := d.r.Read(d.buf[d.end:])
+		if n > 0 {
+			d.end += n
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				d.eof = true
+			} else {
+				d.err = err
+			}
+			break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return d.end-d.pos >= need
+}
+
 func (d *rangeDecoder) refill() error {
 	if d.err != nil {
 		return d.err
@@ -226,17 +272,12 @@ func (d *rangeDecoder) normalizeSlow() error {
 func (d *rangeDecoder) decodeBit(p *uint16) (uint32, error) {
 	pr := uint32(*p)
 	bound := (d.nrange >> probBits) * pr
-	var bit uint32
-	if d.code < bound {
-		d.nrange = bound
-		*p = uint16(pr + ((2048 - pr) >> moveBits))
-		bit = 0
-	} else {
-		d.code -= bound
-		d.nrange -= bound
-		*p = uint16(pr - (pr >> moveBits))
-		bit = 1
-	}
+	diff := int64(bound) - 1 - int64(d.code)
+	negBit := uint32(diff >> 63)
+	m := ^negBit
+	d.code -= bound & negBit
+	d.nrange = (bound & m) | ((d.nrange - bound) & negBit)
+	*p = uint16(pr + (64 & m) - ((pr + (31 & m)) >> moveBits))
 	if d.nrange < rangeTop {
 		d.nrange <<= 8
 		if d.pos < d.end {
@@ -248,7 +289,7 @@ func (d *rangeDecoder) decodeBit(p *uint16) (uint32, error) {
 			}
 		}
 	}
-	return bit, nil
+	return negBit & 1, nil
 }
 
 func (d *rangeDecoder) decodeDirectBits(nBits int) (uint32, error) {

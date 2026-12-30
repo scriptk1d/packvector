@@ -102,7 +102,7 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 			reqCharset = charset.EncodingAuto
 		}
 		if entries := ar.Entries(); len(entries) > 0 {
-			charset.ApplyEntries(entries, reqCharset)
+			applyLayerCharset(entries, reqCharset)
 		}
 
 		res, exErr = ExecuteExtract(ctx, ar, ExtractJob{

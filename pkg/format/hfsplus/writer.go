@@ -4,7 +4,6 @@
 package hfsplus
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -56,58 +55,119 @@ func newHFSPlusWriter(ctx context.Context, w io.Writer, _ vfs.WriteOptions) (vfs
 	}, nil
 }
 
+const hfsSpoolSlabSize = 512 << 10
+
+var (
+	hfsSlabPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, hfsSpoolSlabSize)
+			return &b
+		},
+	}
+	hfsZeroBlock [hfsBlockSize]byte
+)
+
 type hfsSpool struct {
-	mem     bytes.Buffer
-	tmp     *os.File
-	spilled bool
-	size    int64
+	slabs    [hfsHybridSpoolLimit / hfsSpoolSlabSize]*[]byte
+	numSlabs int
+	tmp      *os.File
+	spilled  bool
+	size     int64
+}
+
+func (s *hfsSpool) spillToFile() error {
+	f, err := os.CreateTemp("", "packvector-hfsplus-*.spool")
+	if err != nil {
+		return err
+	}
+	rem := s.size
+	for i := 0; i < s.numSlabs && rem > 0; i++ {
+		n := int(min(int64(hfsSpoolSlabSize), rem))
+		if _, wErr := f.Write((*s.slabs[i])[:n]); wErr != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return wErr
+		}
+		rem -= int64(n)
+	}
+	for i := 0; i < s.numSlabs; i++ {
+		hfsSlabPool.Put(s.slabs[i])
+		s.slabs[i] = nil
+	}
+	s.numSlabs = 0
+	s.tmp = f
+	s.spilled = true
+	return nil
 }
 
 func (s *hfsSpool) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if !s.spilled && s.mem.Len()+len(p) > hfsHybridSpoolLimit {
-		f, err := os.CreateTemp("", "packvector-hfsplus-*.spool")
-		if err != nil {
+	if !s.spilled && s.size+int64(len(p)) > hfsHybridSpoolLimit {
+		if err := s.spillToFile(); err != nil {
 			return 0, err
 		}
-		if s.mem.Len() > 0 {
-			if _, err := io.Copy(f, &s.mem); err != nil {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-				return 0, err
-			}
-			s.mem.Reset()
-		}
-		s.tmp = f
-		s.spilled = true
 	}
-	var (
-		n   int
-		err error
-	)
 	if s.spilled {
-		n, err = s.tmp.Write(p)
-	} else {
-		n, err = s.mem.Write(p)
+		n, err := s.tmp.Write(p)
+		s.size += int64(n)
+		return n, err
 	}
-	s.size += int64(n)
-	return n, err
+	written := 0
+	for written < len(p) {
+		slabIdx := int(s.size / hfsSpoolSlabSize)
+		slabOff := int(s.size % hfsSpoolSlabSize)
+		if slabIdx >= len(s.slabs) {
+			if err := s.spillToFile(); err != nil {
+				return written, err
+			}
+			n, err := s.tmp.Write(p[written:])
+			s.size += int64(n)
+			return written + n, err
+		}
+		ptr := s.slabs[slabIdx]
+		if ptr == nil {
+			ptr = hfsSlabPool.Get().(*[]byte)
+			s.slabs[slabIdx] = ptr
+			s.numSlabs = slabIdx + 1
+		}
+		copied := copy((*ptr)[slabOff:], p[written:])
+		written += copied
+		s.size += int64(copied)
+	}
+	return written, nil
 }
 
-func (s *hfsSpool) reader() (io.Reader, error) {
-	if !s.spilled {
-		return bytes.NewReader(s.mem.Bytes()), nil
+func (s *hfsSpool) copyRangeDirect(dst io.Writer, off, length int64) error {
+	if length <= 0 {
+		return nil
 	}
-	if _, err := s.tmp.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	cur := off
+	rem := length
+	for rem > 0 {
+		slabIdx := int(cur / hfsSpoolSlabSize)
+		slabOff := int(cur % hfsSpoolSlabSize)
+		take := int(min(rem, int64(hfsSpoolSlabSize-slabOff)))
+		if _, err := dst.Write((*s.slabs[slabIdx])[slabOff : slabOff+take]); err != nil {
+			return err
+		}
+		cur += int64(take)
+		rem -= int64(take)
 	}
-	return s.tmp, nil
+	return nil
 }
 
 func (s *hfsSpool) cleanup() {
-	s.mem.Reset()
+	for i := 0; i < s.numSlabs; i++ {
+		if s.slabs[i] != nil {
+			hfsSlabPool.Put(s.slabs[i])
+			s.slabs[i] = nil
+		}
+	}
+	s.numSlabs = 0
+	s.spilled = false
+	s.size = 0
 	if s.tmp != nil {
 		name := s.tmp.Name()
 		_ = s.tmp.Close()
@@ -375,16 +435,16 @@ func (hw *hfsWriter) Close() error {
 		dataBlocks += fn.blockCount
 	}
 
-	// Build catalog records and pack Catalog B-Tree first to know catTotalNodes!
-	// Note: File record dataFork extents depend on dataStartBlock, which shifts linearly once allocBlocks is known,
-	// and does not affect record sizes! So we estimate B-Tree node count first, solve allocBlocks fixed-point,
-	// assign final file startBlocks, then build final Catalog B-Tree bytes.
-	estCatRecords := hw.buildCatalogRecords(allDirs, allFiles)
-	catBTreeDry, _, err := buildHFSBTree(estCatRecords, hfsBTreeNodeSize, 516, 0xcf, 0x0006)
+	// Build catalog records ONCE into a pooled arena and plan Catalog B-Tree layout.
+	// File dataFork startBlock values are patched in-place once allocBlocks is solved.
+	arena := getHFSCatArena()
+	defer putHFSCatArena(arena)
+	hw.buildCatalogRecordsInto(arena, allDirs, allFiles)
+	plan, err := planHFSBTree(arena, hfsBTreeNodeSize)
 	if err != nil {
 		return err
 	}
-	catNodes := uint32(len(catBTreeDry) / hfsBTreeNodeSize)
+	catNodes := plan.totalNodes
 
 	const extNodes = uint32(1)
 	nonAllocBlocks := 1 + extNodes + catNodes + dataBlocks + 1 // Block 0 VH + Extents + Catalog + Data + Last Block altVH
@@ -414,30 +474,19 @@ func (hw *hfsWriter) Close() error {
 		curDataBlock += fn.blockCount
 	}
 
-	// Rebuild Catalog B-Tree with final file startBlock extents.
-	catRecords := hw.buildCatalogRecords(allDirs, allFiles)
-	catBTree, _, err := buildHFSBTree(catRecords, hfsBTreeNodeSize, 516, 0xcf, 0x0006)
-	if err != nil {
-		return err
-	}
-	if uint32(len(catBTree)/hfsBTreeNodeSize) != catNodes {
-		return errors.New("hfsplus: catalog B-tree node count changed unexpectedly")
-	}
-
-	// Build empty Extents Overflow B-Tree (Header Node 0 only).
-	extBTree, _, err := buildHFSBTree(nil, hfsExtNodeSize, 10, 0x00, 0x0002)
-	if err != nil {
-		return err
-	}
-
-	// Build MSB-first Allocation Bitmap covering all totalBlocks (all allocated).
-	allocBitmap := make([]byte, allocBlocks*hfsBlockSize)
-	for b := uint32(0); b < totalBlocks; b++ {
-		allocBitmap[b/8] |= 0x80 >> (b % 8)
+	// Patch finalized startBlock directly into the already-built Catalog file records.
+	for i := range arena.recs {
+		r := &arena.recs[i]
+		if r.fileNode != nil && r.fileNode.size > 0 {
+			off := r.recOff + r.keyLen + 104
+			binary.BigEndian.PutUint32(arena.buf[off:off+4], r.fileNode.startBlock)
+		}
 	}
 
 	// Build 512B Volume Header (used for both Primary at +1024 and Alternate at totalSize - 1024).
-	vh := buildHFSVolumeHeader(
+	var vh [512]byte
+	buildHFSVolumeHeaderInto(
+		vh[:],
 		hw.now, fileCount, folderCount, totalBlocks, 0, nextCNID,
 		allocStartBlock, allocBlocks,
 		extStartBlock, extNodes,
@@ -445,71 +494,138 @@ func (hw *hfsWriter) Close() error {
 	)
 
 	// 1. Write Block 0 (1024B zero pad + 512B VH + 2560B zero pad).
-	block0 := make([]byte, hfsBlockSize)
-	copy(block0[hfsVolHeaderOff:hfsVolHeaderOff+512], vh)
-	if _, err := hw.out.Write(block0); err != nil {
+	var blkBuf [hfsBlockSize]byte
+	copy(blkBuf[hfsVolHeaderOff:hfsVolHeaderOff+512], vh[:])
+	if _, err := hw.out.Write(blkBuf[:]); err != nil {
 		return err
 	}
 
-	// 2. Write Allocation Bitmap file.
-	if _, err := hw.out.Write(allocBitmap); err != nil {
+	// 2. Stream MSB-first Allocation Bitmap covering all totalBlocks (all allocated).
+	if err := writeHFSAllocBitmap(hw.out, blkBuf[:], allocBlocks, totalBlocks); err != nil {
 		return err
 	}
 
-	// 3. Write Extents Overflow B-Tree header node.
-	if _, err := hw.out.Write(extBTree); err != nil {
+	// 3. Write Extents Overflow B-Tree header node (Node 0 only).
+	encodeBTreeHeaderNodeInto(blkBuf[:], hfsExtNodeSize, 0, 0, 0, 0, 0, 10, 1, 0x00, 0x0002, nil)
+	if _, err := hw.out.Write(blkBuf[:hfsExtNodeSize]); err != nil {
 		return err
 	}
 
-	// 4. Write Catalog B-Tree.
-	if _, err := hw.out.Write(catBTree); err != nil {
+	// 4. Stream Catalog B-Tree nodes using reusable block buffer.
+	if err := writeHFSBTreeTo(hw.out, blkBuf[:], arena, plan, hfsBTreeNodeSize, 516, 0xcf, 0x0006); err != nil {
 		return err
 	}
 
 	// 5. Stream file/symlink payloads sequentially from spool, padding each to 4096B block boundary.
-	sr, err := hw.spool.reader()
-	if err != nil {
-		return err
-	}
-	copyBuf := make([]byte, 64<<10)
-	zeroBuf := make([]byte, hfsBlockSize)
-	for _, fn := range hw.fileOrder {
-		if fn.superseded {
-			if fn.size > 0 {
-				if _, err := io.CopyBuffer(io.Discard, io.LimitReader(sr, fn.size), copyBuf); err != nil {
+	if !hw.spool.spilled {
+		var curOff int64
+		for _, fn := range hw.fileOrder {
+			if fn.superseded {
+				curOff += fn.size
+				continue
+			}
+			if fn.size <= 0 {
+				continue
+			}
+			if err := hw.spool.copyRangeDirect(hw.out, curOff, fn.size); err != nil {
+				return err
+			}
+			curOff += fn.size
+			if rem := int(fn.size % hfsBlockSize); rem != 0 {
+				if _, err := hw.out.Write(hfsZeroBlock[:hfsBlockSize-rem]); err != nil {
 					return err
 				}
 			}
-			continue
 		}
-		if fn.size <= 0 {
-			continue
-		}
-		if _, err := io.CopyBuffer(hw.out, io.LimitReader(sr, fn.size), copyBuf); err != nil {
+	} else {
+		if _, err := hw.spool.tmp.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		if rem := int(fn.size % hfsBlockSize); rem != 0 {
-			if _, err := hw.out.Write(zeroBuf[:hfsBlockSize-rem]); err != nil {
-				return err
+		copyBuf := vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(copyBuf)
+		for _, fn := range hw.fileOrder {
+			if fn.superseded {
+				if fn.size > 0 {
+					if _, err := hw.spool.tmp.Seek(fn.size, io.SeekCurrent); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if fn.size <= 0 {
+				continue
+			}
+			rem := fn.size
+			for rem > 0 {
+				want := int(min(rem, int64(len(copyBuf))))
+				n, rErr := hw.spool.tmp.Read(copyBuf[:want])
+				if n > 0 {
+					if _, wErr := hw.out.Write(copyBuf[:n]); wErr != nil {
+						return wErr
+					}
+					rem -= int64(n)
+				}
+				if rErr != nil {
+					if rErr == io.EOF && rem == 0 {
+						break
+					}
+					if rErr == io.EOF {
+						return io.ErrUnexpectedEOF
+					}
+					return rErr
+				}
+			}
+			if remPad := int(fn.size % hfsBlockSize); remPad != 0 {
+				if _, err := hw.out.Write(hfsZeroBlock[:hfsBlockSize-remPad]); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
 	// 6. Write Final Block containing Alternate Volume Header at [totalSize - 1024 : totalSize - 512].
-	lastBlock := make([]byte, hfsBlockSize)
-	copy(lastBlock[hfsBlockSize-1024:hfsBlockSize-512], vh)
-	_, err = hw.out.Write(lastBlock)
+	clear(blkBuf[:])
+	copy(blkBuf[hfsBlockSize-1024:hfsBlockSize-512], vh[:])
+	_, err = hw.out.Write(blkBuf[:])
 	return err
 }
 
-func buildHFSVolumeHeader(
+func writeHFSAllocBitmap(w io.Writer, blkBuf []byte, allocBlocks, totalBlocks uint32) error {
+	bitsPerBlock := uint32(hfsBlockSize) * 8
+	remBits := totalBlocks
+	for range allocBlocks {
+		if remBits >= bitsPerBlock {
+			for i := range blkBuf {
+				blkBuf[i] = 0xff
+			}
+			remBits -= bitsPerBlock
+		} else {
+			clear(blkBuf)
+			fullBytes := int(remBits / 8)
+			for i := range fullBytes {
+				blkBuf[i] = 0xff
+			}
+			if tail := remBits % 8; tail != 0 {
+				blkBuf[fullBytes] = byte(0xff << (8 - tail))
+			}
+			remBits = 0
+		}
+		if _, err := w.Write(blkBuf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildHFSVolumeHeaderInto(
+	vh []byte,
 	now time.Time,
 	fileCount, folderCount, totalBlocks, freeBlocks, nextCNID uint32,
 	allocStart, allocBlocks uint32,
 	extStart, extBlocks uint32,
 	catStart, catBlocks uint32,
-) []byte {
-	vh := make([]byte, 512)
+) {
+	clear(vh[:512])
 	binary.BigEndian.PutUint16(vh[0:2], hfsPlusSig)
 	binary.BigEndian.PutUint16(vh[2:4], 4)
 	binary.BigEndian.PutUint32(vh[4:8], 0x00000100) // kHFSVolumeUnmountedMask
@@ -533,7 +649,6 @@ func buildHFSVolumeHeader(
 	writeHFSForkData(vh[112:192], int64(allocBlocks)*hfsBlockSize, hfsBlockSize, allocStart, allocBlocks)
 	writeHFSForkData(vh[192:272], int64(extBlocks)*hfsBlockSize, hfsBlockSize, extStart, extBlocks)
 	writeHFSForkData(vh[272:352], int64(catBlocks)*hfsBlockSize, hfsBlockSize, catStart, catBlocks)
-	return vh
 }
 
 func writeHFSForkData(dst []byte, logicalSize int64, clumpSize, startBlock, blockCount uint32) {
@@ -548,74 +663,233 @@ func writeHFSForkData(dst []byte, logicalSize int64, clumpSize, startBlock, bloc
 
 type hfsCatRecord struct {
 	parentID uint32
-	nameU16  []uint16
-	keyBytes []byte
-	recBytes []byte
+	u16Start int
+	u16Len   int
+	keyLen   int
+	recOff   int
+	recLen   int
+	fileNode *hfsNode
 }
 
-func (hw *hfsWriter) buildCatalogRecords(allDirs []*hfsNode, allFiles []*hfsNode) []hfsCatRecord {
-	recs := make([]hfsCatRecord, 0, (len(allDirs)+len(allFiles))*2)
+type hfsBTNodeSpec struct {
+	nodeID      uint32
+	kind        int8
+	height      uint8
+	fLink       uint32
+	bLink       uint32
+	startIdx    int
+	endIdx      int
+	firstKeyOff int
+	firstKeyLen int
+}
 
-	addFolder := func(d *hfsNode) {
+type hfsCatArena struct {
+	u16       []uint16
+	buf       []byte
+	recs      []hfsCatRecord
+	btNodes   []hfsBTNodeSpec
+	curLevel  []int
+	nextLevel []int
+	mapBits   []byte
+}
+
+var hfsCatArenaPool = sync.Pool{
+	New: func() any { return &hfsCatArena{} },
+}
+
+func getHFSCatArena() *hfsCatArena {
+	a := hfsCatArenaPool.Get().(*hfsCatArena)
+	a.u16 = a.u16[:0]
+	a.buf = a.buf[:0]
+	a.recs = a.recs[:0]
+	a.btNodes = a.btNodes[:0]
+	a.curLevel = a.curLevel[:0]
+	a.nextLevel = a.nextLevel[:0]
+	a.mapBits = a.mapBits[:0]
+	return a
+}
+
+func putHFSCatArena(a *hfsCatArena) {
+	if a == nil {
+		return
+	}
+	for i := range a.recs {
+		a.recs[i].fileNode = nil
+	}
+	if cap(a.buf) <= hfsHybridSpoolLimit && cap(a.recs) <= 1<<18 && cap(a.u16) <= 1<<20 {
+		hfsCatArenaPool.Put(a)
+	}
+}
+
+func allocArenaSlice(buf *[]byte, n int) (int, []byte) {
+	off := len(*buf)
+	if cap(*buf) < off+n {
+		grown := make([]byte, off, max(off+n, max(cap(*buf)*2, 4096)))
+		copy(grown, *buf)
+		*buf = grown
+	}
+	*buf = (*buf)[:off+n]
+	s := (*buf)[off : off+n]
+	clear(s)
+	return off, s
+}
+
+func appendHFSNameU16(dst []uint16, name string) []uint16 {
+	start := len(dst)
+	ascii := true
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		limit := min(len(name), 255)
+		if cap(dst) < start+limit {
+			grown := make([]uint16, start, max(start+limit, max(cap(dst)*2, 256)))
+			copy(grown, dst)
+			dst = grown
+		}
+		dst = dst[:start+limit]
+		for i := range limit {
+			c := name[i]
+			if c == ':' {
+				c = '/'
+			}
+			dst[start+i] = uint16(c)
+		}
+		return dst
+	}
+	for _, r := range name {
+		if r == ':' {
+			r = '/'
+		}
+		if r >= 0x10000 {
+			if len(dst)-start+2 > 255 {
+				break
+			}
+			dst = utf16.AppendRune(dst, r)
+		} else {
+			if len(dst)-start+1 > 255 {
+				break
+			}
+			dst = append(dst, uint16(r))
+		}
+	}
+	return dst
+}
+
+func (hw *hfsWriter) buildCatalogRecordsInto(arena *hfsCatArena, allDirs []*hfsNode, allFiles []*hfsNode) {
+	needRecs := (len(allDirs) + len(allFiles)) * 2
+	if cap(arena.recs) < needRecs {
+		arena.recs = make([]hfsCatRecord, 0, needRecs)
+	}
+	if cap(arena.buf) < needRecs*180 {
+		arena.buf = make([]byte, 0, needRecs*180)
+	}
+
+	writeKey := func(dst []byte, parentID uint32, nameU16 []uint16) int {
+		keyBodyLen := 6 + len(nameU16)*2
+		binary.BigEndian.PutUint16(dst[0:2], uint16(keyBodyLen))
+		binary.BigEndian.PutUint32(dst[2:6], parentID)
+		binary.BigEndian.PutUint16(dst[6:8], uint16(len(nameU16)))
+		for i, c := range nameU16 {
+			binary.BigEndian.PutUint16(dst[8+i*2:10+i*2], c)
+		}
+		return 2 + keyBodyLen
+	}
+	writeThreadData := func(dst []byte, recType uint16, parentID uint32, nameU16 []uint16) {
+		binary.BigEndian.PutUint16(dst[0:2], recType)
+		binary.BigEndian.PutUint32(dst[4:8], parentID)
+		binary.BigEndian.PutUint16(dst[8:10], uint16(len(nameU16)))
+		for i, c := range nameU16 {
+			binary.BigEndian.PutUint16(dst[10+i*2:12+i*2], c)
+		}
+	}
+
+	for _, d := range allDirs {
 		parentID := uint32(1)
 		if d != hw.root && d.parent != nil {
 			parentID = d.parent.cnid
 		}
-		nameU16 := encodeHFSName(d.name)
-		key := buildHFSCatalogKey(parentID, nameU16)
-		data := hw.buildHFSFolderData(d)
-		rec := make([]byte, len(key)+len(data))
-		copy(rec, key)
-		copy(rec[len(key):], data)
-		recs = append(recs, hfsCatRecord{parentID: parentID, nameU16: nameU16, keyBytes: key, recBytes: rec})
+		u16Start := len(arena.u16)
+		arena.u16 = appendHFSNameU16(arena.u16, d.name)
+		u16Len := len(arena.u16) - u16Start
+		nameU16 := arena.u16[u16Start : u16Start+u16Len]
 
-		tKey := buildHFSCatalogKey(d.cnid, nil)
-		tData := buildHFSThreadData(recFolderThread, parentID, nameU16)
-		tRec := make([]byte, len(tKey)+len(tData))
-		copy(tRec, tKey)
-		copy(tRec[len(tKey):], tData)
-		recs = append(recs, hfsCatRecord{parentID: d.cnid, nameU16: nil, keyBytes: tKey, recBytes: tRec})
+		kLen := 8 + u16Len*2
+		recLen := kLen + 88
+		recOff, rec := allocArenaSlice(&arena.buf, recLen)
+		writeKey(rec[:kLen], parentID, nameU16)
+		hw.fillHFSFolderData(rec[kLen:], d)
+		arena.recs = append(arena.recs, hfsCatRecord{
+			parentID: parentID,
+			u16Start: u16Start,
+			u16Len:   u16Len,
+			keyLen:   kLen,
+			recOff:   recOff,
+			recLen:   recLen,
+		})
+
+		tRecLen := 8 + 10 + u16Len*2
+		tRecOff, tRec := allocArenaSlice(&arena.buf, tRecLen)
+		writeKey(tRec[:8], d.cnid, nil)
+		writeThreadData(tRec[8:], recFolderThread, parentID, nameU16)
+		arena.recs = append(arena.recs, hfsCatRecord{
+			parentID: d.cnid,
+			keyLen:   8,
+			recOff:   tRecOff,
+			recLen:   tRecLen,
+		})
 	}
 
-	addFile := func(f *hfsNode) {
-		parentID := f.parent.cnid
-		nameU16 := encodeHFSName(f.name)
-		key := buildHFSCatalogKey(parentID, nameU16)
-		data := hw.buildHFSFileData(f)
-		rec := make([]byte, len(key)+len(data))
-		copy(rec, key)
-		copy(rec[len(key):], data)
-		recs = append(recs, hfsCatRecord{parentID: parentID, nameU16: nameU16, keyBytes: key, recBytes: rec})
-
-		tKey := buildHFSCatalogKey(f.cnid, nil)
-		tData := buildHFSThreadData(recFileThread, parentID, nameU16)
-		tRec := make([]byte, len(tKey)+len(tData))
-		copy(tRec, tKey)
-		copy(tRec[len(tKey):], tData)
-		recs = append(recs, hfsCatRecord{parentID: f.cnid, nameU16: nil, keyBytes: tKey, recBytes: tRec})
-	}
-
-	for _, d := range allDirs {
-		addFolder(d)
-	}
 	for _, f := range allFiles {
-		addFile(f)
+		parentID := f.parent.cnid
+		u16Start := len(arena.u16)
+		arena.u16 = appendHFSNameU16(arena.u16, f.name)
+		u16Len := len(arena.u16) - u16Start
+		nameU16 := arena.u16[u16Start : u16Start+u16Len]
+
+		kLen := 8 + u16Len*2
+		recLen := kLen + 248
+		recOff, rec := allocArenaSlice(&arena.buf, recLen)
+		writeKey(rec[:kLen], parentID, nameU16)
+		hw.fillHFSFileData(rec[kLen:], f)
+		arena.recs = append(arena.recs, hfsCatRecord{
+			parentID: parentID,
+			u16Start: u16Start,
+			u16Len:   u16Len,
+			keyLen:   kLen,
+			recOff:   recOff,
+			recLen:   recLen,
+			fileNode: f,
+		})
+
+		tRecLen := 8 + 10 + u16Len*2
+		tRecOff, tRec := allocArenaSlice(&arena.buf, tRecLen)
+		writeKey(tRec[:8], f.cnid, nil)
+		writeThreadData(tRec[8:], recFileThread, parentID, nameU16)
+		arena.recs = append(arena.recs, hfsCatRecord{
+			parentID: f.cnid,
+			keyLen:   8,
+			recOff:   tRecOff,
+			recLen:   tRecLen,
+		})
 	}
 
-	slices.SortFunc(recs, func(a, b hfsCatRecord) int {
+	u16All := arena.u16
+	slices.SortFunc(arena.recs, func(a, b hfsCatRecord) int {
 		if a.parentID < b.parentID {
 			return -1
 		}
 		if a.parentID > b.parentID {
 			return 1
 		}
-		return hfsCompareUTF16(a.nameU16, b.nameU16)
+		return hfsCompareUTF16(u16All[a.u16Start:a.u16Start+a.u16Len], u16All[b.u16Start:b.u16Start+b.u16Len])
 	})
-	return recs
 }
 
-func (hw *hfsWriter) buildHFSFolderData(d *hfsNode) []byte {
-	data := make([]byte, 88)
+func (hw *hfsWriter) fillHFSFolderData(data []byte, d *hfsNode) {
 	binary.BigEndian.PutUint16(data[0:2], recFolder)
 	binary.BigEndian.PutUint16(data[2:4], 0x0002) // kHFSThreadExistsMask
 	binary.BigEndian.PutUint32(data[4:8], uint32(len(d.order)))
@@ -635,11 +909,9 @@ func (hw *hfsWriter) buildHFSFolderData(d *hfsNode) []byte {
 		}
 	}
 	writeHFSBSDInfo(data[32:48], d.uid, d.gid, d.mode, true, 2+childDirs)
-	return data
 }
 
-func (hw *hfsWriter) buildHFSFileData(f *hfsNode) []byte {
-	data := make([]byte, 248)
+func (hw *hfsWriter) fillHFSFileData(data []byte, f *hfsNode) {
 	binary.BigEndian.PutUint16(data[0:2], recFile)
 	binary.BigEndian.PutUint16(data[2:4], 0x0002) // kHFSThreadExistsMask
 	binary.BigEndian.PutUint32(data[8:12], f.cnid)
@@ -658,7 +930,6 @@ func (hw *hfsWriter) buildHFSFileData(f *hfsNode) []byte {
 		copy(data[52:56], "rhap")
 	}
 	writeHFSForkData(data[88:168], f.size, hfsBlockSize, f.startBlock, f.blockCount)
-	return data
 }
 
 func writeHFSBSDInfo(dst []byte, uid, gid int, mode fs.FileMode, isDir bool, linkCount uint32) {
@@ -686,195 +957,237 @@ func writeHFSBSDInfo(dst []byte, uid, gid int, mode fs.FileMode, isDir bool, lin
 	binary.BigEndian.PutUint32(dst[12:16], linkCount)
 }
 
-func buildHFSCatalogKey(parentID uint32, nameU16 []uint16) []byte {
-	keyLen := 6 + len(nameU16)*2
-	b := make([]byte, 2+keyLen)
-	binary.BigEndian.PutUint16(b[0:2], uint16(keyLen))
-	binary.BigEndian.PutUint32(b[2:6], parentID)
-	binary.BigEndian.PutUint16(b[6:8], uint16(len(nameU16)))
-	for i, c := range nameU16 {
-		binary.BigEndian.PutUint16(b[8+i*2:10+i*2], c)
-	}
-	return b
+type hfsBTreePlan struct {
+	treeDepth    uint16
+	rootNode     uint32
+	firstLeaf    uint32
+	lastLeaf     uint32
+	totalNodes   uint32
+	mapNodeCount int
+	firstMapID   uint32
 }
 
-func buildHFSThreadData(recType uint16, parentID uint32, nameU16 []uint16) []byte {
-	b := make([]byte, 10+len(nameU16)*2)
-	binary.BigEndian.PutUint16(b[0:2], recType)
-	binary.BigEndian.PutUint32(b[4:8], parentID)
-	binary.BigEndian.PutUint16(b[8:10], uint16(len(nameU16)))
-	for i, c := range nameU16 {
-		binary.BigEndian.PutUint16(b[10+i*2:12+i*2], c)
-	}
-	return b
-}
-
-type btBuiltNode struct {
-	nodeID   uint32
-	kind     int8
-	height   uint8
-	fLink    uint32
-	bLink    uint32
-	firstKey []byte
-	records  [][]byte
-}
-
-func buildHFSBTree(recs []hfsCatRecord, nodeSize int, maxKeyLen uint16, keyCompareType uint8, attributes uint32) ([]byte, uint32, error) {
+func planHFSBTree(arena *hfsCatArena, nodeSize int) (hfsBTreePlan, error) {
+	recs := arena.recs
 	if len(recs) == 0 {
-		node0 := encodeBTreeHeaderNode(nodeSize, 0, 0, 0, 0, 0, maxKeyLen, 1, keyCompareType, attributes, nil)
-		return node0, 0, nil
+		return hfsBTreePlan{totalNodes: 1}, nil
 	}
 
 	// 1. Pack sorted records into Leaf Nodes (node IDs 1 .. L).
-	var leaves []*btBuiltNode
-	cur := &btBuiltNode{kind: btNodeLeaf, height: 1}
+	arena.btNodes = arena.btNodes[:0]
+	arena.curLevel = arena.curLevel[:0]
+	cur := hfsBTNodeSpec{kind: btNodeLeaf, height: 1, startIdx: 0}
 	usedBytes := 14
-	for _, r := range recs {
-		need := len(r.recBytes) + 2
-		if len(cur.records) > 0 && usedBytes+need+2 > nodeSize {
-			leaves = append(leaves, cur)
-			cur = &btBuiltNode{kind: btNodeLeaf, height: 1}
+	for i := range recs {
+		r := &recs[i]
+		if 14+r.recLen+4 > nodeSize {
+			return hfsBTreePlan{}, errors.New("hfsplus: catalog record exceeds B-Tree node size")
+		}
+		need := r.recLen + 2
+		if i > cur.startIdx && usedBytes+need+2 > nodeSize {
+			cur.endIdx = i
+			cur.firstKeyOff = recs[cur.startIdx].recOff
+			cur.firstKeyLen = recs[cur.startIdx].keyLen
+			idx := len(arena.btNodes)
+			arena.btNodes = append(arena.btNodes, cur)
+			arena.curLevel = append(arena.curLevel, idx)
+			cur = hfsBTNodeSpec{kind: btNodeLeaf, height: 1, startIdx: i}
 			usedBytes = 14
 		}
-		if 14+len(r.recBytes)+4 > nodeSize {
-			return nil, 0, errors.New("hfsplus: catalog record exceeds B-Tree node size")
-		}
-		if len(cur.records) == 0 {
-			cur.firstKey = r.keyBytes
-		}
-		cur.records = append(cur.records, r.recBytes)
 		usedBytes += need
 	}
-	if len(cur.records) > 0 {
-		leaves = append(leaves, cur)
+	if cur.startIdx < len(recs) {
+		cur.endIdx = len(recs)
+		cur.firstKeyOff = recs[cur.startIdx].recOff
+		cur.firstKeyLen = recs[cur.startIdx].keyLen
+		idx := len(arena.btNodes)
+		arena.btNodes = append(arena.btNodes, cur)
+		arena.curLevel = append(arena.curLevel, idx)
 	}
 
 	nextID := uint32(1)
-	for i, lf := range leaves {
-		lf.nodeID = nextID
+	for i, nodeIdx := range arena.curLevel {
+		nd := &arena.btNodes[nodeIdx]
+		nd.nodeID = nextID
 		nextID++
 		if i > 0 {
-			lf.bLink = lf.nodeID - 1
+			nd.bLink = nd.nodeID - 1
 		}
-		if i+1 < len(leaves) {
-			lf.fLink = lf.nodeID + 1
+		if i+1 < len(arena.curLevel) {
+			nd.fLink = nd.nodeID + 1
 		}
 	}
 
-	firstLeaf := leaves[0].nodeID
-	lastLeaf := leaves[len(leaves)-1].nodeID
-
-	allNodes := make([]*btBuiltNode, 0, len(leaves)+16)
-	allNodes = append(allNodes, leaves...)
+	firstLeaf := arena.btNodes[arena.curLevel[0]].nodeID
+	lastLeaf := arena.btNodes[arena.curLevel[len(arena.curLevel)-1]].nodeID
 
 	// 2. If > 1 leaf node, build Index Node levels bottom-up until a single root Index Node remains.
-	curLevel := leaves
 	curHeight := uint8(1)
-	for len(curLevel) > 1 {
+	for len(arena.curLevel) > 1 {
 		curHeight++
-		var nextLevel []*btBuiltNode
-		idxNode := &btBuiltNode{kind: btNodeIndex, height: curHeight}
+		arena.nextLevel = arena.nextLevel[:0]
+		idxSpec := hfsBTNodeSpec{kind: btNodeIndex, height: curHeight, startIdx: arena.curLevel[0]}
 		idxUsed := 14
-		for _, child := range curLevel {
-			irec := make([]byte, len(child.firstKey)+4)
-			copy(irec, child.firstKey)
-			binary.BigEndian.PutUint32(irec[len(child.firstKey):], child.nodeID)
-			need := len(irec) + 2
-			if len(idxNode.records) > 0 && idxUsed+need+2 > nodeSize {
-				nextLevel = append(nextLevel, idxNode)
-				idxNode = &btBuiltNode{kind: btNodeIndex, height: curHeight}
+		for i, childNodeIdx := range arena.curLevel {
+			child := &arena.btNodes[childNodeIdx]
+			need := (child.firstKeyLen + 4) + 2
+			if childNodeIdx > idxSpec.startIdx && idxUsed+need+2 > nodeSize {
+				idxSpec.endIdx = childNodeIdx
+				idxSpec.firstKeyOff = arena.btNodes[idxSpec.startIdx].firstKeyOff
+				idxSpec.firstKeyLen = arena.btNodes[idxSpec.startIdx].firstKeyLen
+				nIdx := len(arena.btNodes)
+				arena.btNodes = append(arena.btNodes, idxSpec)
+				arena.nextLevel = append(arena.nextLevel, nIdx)
+				idxSpec = hfsBTNodeSpec{kind: btNodeIndex, height: curHeight, startIdx: childNodeIdx}
 				idxUsed = 14
 			}
-			if len(idxNode.records) == 0 {
-				idxNode.firstKey = child.firstKey
-			}
-			idxNode.records = append(idxNode.records, irec)
 			idxUsed += need
+			_ = i
 		}
-		if len(idxNode.records) > 0 {
-			nextLevel = append(nextLevel, idxNode)
+		lastChildIdx := arena.curLevel[len(arena.curLevel)-1]
+		if idxSpec.startIdx <= lastChildIdx {
+			idxSpec.endIdx = lastChildIdx + 1
+			idxSpec.firstKeyOff = arena.btNodes[idxSpec.startIdx].firstKeyOff
+			idxSpec.firstKeyLen = arena.btNodes[idxSpec.startIdx].firstKeyLen
+			nIdx := len(arena.btNodes)
+			arena.btNodes = append(arena.btNodes, idxSpec)
+			arena.nextLevel = append(arena.nextLevel, nIdx)
 		}
-		for i, nd := range nextLevel {
+		for i, nodeIdx := range arena.nextLevel {
+			nd := &arena.btNodes[nodeIdx]
 			nd.nodeID = nextID
 			nextID++
 			if i > 0 {
 				nd.bLink = nd.nodeID - 1
 			}
-			if i+1 < len(nextLevel) {
+			if i+1 < len(arena.nextLevel) {
 				nd.fLink = nd.nodeID + 1
 			}
 		}
-		allNodes = append(allNodes, nextLevel...)
-		curLevel = nextLevel
+		arena.curLevel, arena.nextLevel = arena.nextLevel, arena.curLevel
 	}
 
-	rootNode := curLevel[0].nodeID
-	treeDepth := uint16(curHeight)
-	totalNodes := uint32(1 + len(allNodes))
+	rootNode := arena.btNodes[arena.curLevel[0]].nodeID
+	totalNodes := uint32(1 + len(arena.btNodes))
 
-	// Check if Map Nodes are needed when totalNodes exceeds Header Node 0's inline map record.
 	headerMapBits := (nodeSize - 256) * 8
-	var mapNodes []*btBuiltNode
+	mapNodeCount := 0
+	var firstMapID uint32
 	if int(totalNodes) > headerMapBits {
 		mapCapBits := (nodeSize - 18) * 8
 		remBits := int(totalNodes) - headerMapBits
+		firstMapID = nextID
 		for remBits > 0 {
-			mn := &btBuiltNode{
-				nodeID: nextID,
-				kind:   btNodeMap,
-				height: 0,
-			}
 			nextID++
 			totalNodes++
-			mapNodes = append(mapNodes, mn)
-			remBits -= mapCapBits - 1 // -1 accounts for this map node's own bit
+			mapNodeCount++
+			remBits -= mapCapBits - 1
 		}
 	}
 
-	// Build complete node-used bitmap (nodes 0..totalNodes-1).
-	mapBytesLen := (int(totalNodes) + 7) / 8
-	fullMap := make([]byte, max(nodeSize-256, mapBytesLen))
-	for n := uint32(0); n < totalNodes; n++ {
-		fullMap[n/8] |= 0x80 >> (n % 8)
+	return hfsBTreePlan{
+		treeDepth:    uint16(curHeight),
+		rootNode:     rootNode,
+		firstLeaf:    firstLeaf,
+		lastLeaf:     lastLeaf,
+		totalNodes:   totalNodes,
+		mapNodeCount: mapNodeCount,
+		firstMapID:   firstMapID,
+	}, nil
+}
+
+func writeHFSBTreeTo(
+	w io.Writer,
+	nodeBuf []byte,
+	arena *hfsCatArena,
+	plan hfsBTreePlan,
+	nodeSize int,
+	maxKeyLen uint16,
+	keyCompareType uint8,
+	attributes uint32,
+) error {
+	mapBytesLen := (int(plan.totalNodes) + 7) / 8
+	needMap := max(nodeSize-256, mapBytesLen)
+	if cap(arena.mapBits) < needMap {
+		arena.mapBits = make([]byte, needMap)
+	} else {
+		arena.mapBits = arena.mapBits[:needMap]
+		clear(arena.mapBits)
+	}
+	for n := uint32(0); n < plan.totalNodes; n++ {
+		arena.mapBits[n/8] |= 0x80 >> (n % 8)
 	}
 
-	var out bytes.Buffer
-	headerMapSlice := fullMap[:nodeSize-256]
-	var headerFLink uint32
-	if len(mapNodes) > 0 {
-		headerFLink = mapNodes[0].nodeID
-	}
-	node0 := encodeBTreeHeaderNode(
-		nodeSize, headerFLink, treeDepth, rootNode, uint32(len(recs)),
-		firstLeaf, maxKeyLen, totalNodes, keyCompareType, attributes, headerMapSlice,
+	headerMapSlice := arena.mapBits[:nodeSize-256]
+	encodeBTreeHeaderNodeInto(
+		nodeBuf, nodeSize, plan.firstMapID, plan.treeDepth, plan.rootNode, uint32(len(arena.recs)),
+		plan.firstLeaf, maxKeyLen, plan.totalNodes, keyCompareType, attributes, headerMapSlice,
 	)
-	// Update lastLeafNode in node0[14+14:14+18].
-	binary.BigEndian.PutUint32(node0[14+14:14+18], lastLeaf)
-	out.Write(node0)
+	binary.BigEndian.PutUint32(nodeBuf[14+14:14+18], plan.lastLeaf)
+	if _, err := w.Write(nodeBuf[:nodeSize]); err != nil {
+		return err
+	}
 
-	for _, nd := range allNodes {
-		out.Write(encodeBTreeNode(nd, nodeSize))
+	for i := range arena.btNodes {
+		nd := &arena.btNodes[i]
+		clear(nodeBuf[:nodeSize])
+		binary.BigEndian.PutUint32(nodeBuf[0:4], nd.fLink)
+		binary.BigEndian.PutUint32(nodeBuf[4:8], nd.bLink)
+		nodeBuf[8] = byte(nd.kind)
+		nodeBuf[9] = nd.height
+		numRecs := nd.endIdx - nd.startIdx
+		binary.BigEndian.PutUint16(nodeBuf[10:12], uint16(numRecs))
+
+		off := 14
+		if nd.kind == btNodeLeaf {
+			for rIdx := 0; rIdx < numRecs; rIdx++ {
+				rec := &arena.recs[nd.startIdx+rIdx]
+				copy(nodeBuf[off:], arena.buf[rec.recOff:rec.recOff+rec.recLen])
+				binary.BigEndian.PutUint16(nodeBuf[nodeSize-2*(rIdx+1):nodeSize-2*rIdx], uint16(off))
+				off += rec.recLen
+			}
+		} else {
+			for cIdx := 0; cIdx < numRecs; cIdx++ {
+				child := &arena.btNodes[nd.startIdx+cIdx]
+				kLen := child.firstKeyLen
+				copy(nodeBuf[off:], arena.buf[child.firstKeyOff:child.firstKeyOff+kLen])
+				binary.BigEndian.PutUint32(nodeBuf[off+kLen:off+kLen+4], child.nodeID)
+				binary.BigEndian.PutUint16(nodeBuf[nodeSize-2*(cIdx+1):nodeSize-2*cIdx], uint16(off))
+				off += kLen + 4
+			}
+		}
+		binary.BigEndian.PutUint16(nodeBuf[nodeSize-2*(numRecs+1):nodeSize-2*numRecs], uint16(off))
+		if _, err := w.Write(nodeBuf[:nodeSize]); err != nil {
+			return err
+		}
 	}
 
 	mapOff := nodeSize - 256
-	for i, mn := range mapNodes {
-		if i+1 < len(mapNodes) {
-			mn.fLink = mapNodes[i+1].nodeID
+	recSize := nodeSize - 18
+	for i := range plan.mapNodeCount {
+		clear(nodeBuf[:nodeSize])
+		var fLink uint32
+		if i+1 < plan.mapNodeCount {
+			fLink = plan.firstMapID + uint32(i+1)
 		}
-		recSize := nodeSize - 18
-		rec := make([]byte, recSize)
-		if mapOff < len(fullMap) {
-			copy(rec, fullMap[mapOff:])
+		binary.BigEndian.PutUint32(nodeBuf[0:4], fLink)
+		nodeBuf[8] = byte(btNodeMap)
+		binary.BigEndian.PutUint16(nodeBuf[10:12], 1)
+		if mapOff < len(arena.mapBits) {
+			copy(nodeBuf[14:14+recSize], arena.mapBits[mapOff:])
 		}
 		mapOff += recSize
-		mn.records = [][]byte{rec}
-		out.Write(encodeBTreeNode(mn, nodeSize))
+		binary.BigEndian.PutUint16(nodeBuf[nodeSize-2:nodeSize], 14)
+		binary.BigEndian.PutUint16(nodeBuf[nodeSize-4:nodeSize-2], uint16(14+recSize))
+		if _, err := w.Write(nodeBuf[:nodeSize]); err != nil {
+			return err
+		}
 	}
-
-	return out.Bytes(), rootNode, nil
+	return nil
 }
 
-func encodeBTreeHeaderNode(
+func encodeBTreeHeaderNodeInto(
+	node []byte,
 	nodeSize int,
 	fLink uint32,
 	treeDepth uint16,
@@ -884,8 +1197,8 @@ func encodeBTreeHeaderNode(
 	keyCompareType uint8,
 	attributes uint32,
 	mapSlice []byte,
-) []byte {
-	node := make([]byte, nodeSize)
+) {
+	clear(node[:nodeSize])
 	binary.BigEndian.PutUint32(node[0:4], fLink)
 	node[8] = byte(btNodeHeader)
 	node[9] = 0
@@ -919,25 +1232,6 @@ func encodeBTreeHeaderNode(
 	binary.BigEndian.PutUint16(node[nodeSize-4:nodeSize-2], 120)
 	binary.BigEndian.PutUint16(node[nodeSize-6:nodeSize-4], 248)
 	binary.BigEndian.PutUint16(node[nodeSize-8:nodeSize-6], uint16(nodeSize-8))
-	return node
-}
-
-func encodeBTreeNode(nd *btBuiltNode, nodeSize int) []byte {
-	node := make([]byte, nodeSize)
-	binary.BigEndian.PutUint32(node[0:4], nd.fLink)
-	binary.BigEndian.PutUint32(node[4:8], nd.bLink)
-	node[8] = byte(nd.kind)
-	node[9] = nd.height
-	binary.BigEndian.PutUint16(node[10:12], uint16(len(nd.records)))
-
-	off := 14
-	for i, rec := range nd.records {
-		copy(node[off:], rec)
-		binary.BigEndian.PutUint16(node[nodeSize-2*(i+1):nodeSize-2*i], uint16(off))
-		off += len(rec)
-	}
-	binary.BigEndian.PutUint16(node[nodeSize-2*(len(nd.records)+1):nodeSize-2*len(nd.records)], uint16(off))
-	return node
 }
 
 func (hw *hfsWriter) resolveTime(t time.Time) time.Time {
@@ -960,12 +1254,7 @@ func encodeHFSTime(t time.Time) uint32 {
 
 func encodeHFSName(name string) []uint16 {
 	// HFS+ stores ':' on disk as '/' and converts back on read.
-	onDisk := strings.ReplaceAll(name, ":", "/")
-	u := utf16.Encode([]rune(onDisk))
-	if len(u) > 255 {
-		u = u[:255]
-	}
-	return u
+	return appendHFSNameU16(nil, name)
 }
 
 func hfsFoldChar(u uint16) (uint16, bool) {
@@ -989,8 +1278,45 @@ func hfsFoldChar(u uint16) (uint16, bool) {
 }
 
 func hfsFoldStringKey(name string) string {
-	u := encodeHFSName(name)
-	folded := make([]uint16, 0, len(u))
+	allASCII := true
+	needsTransform := len(name) > 255
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			allASCII = false
+			break
+		}
+		if c == 0 || c == ':' || (c >= 'A' && c <= 'Z') {
+			needsTransform = true
+		}
+	}
+	if allASCII {
+		if !needsTransform {
+			return name
+		}
+		var buf [255]byte
+		limit := min(len(name), 255)
+		n := 0
+		for i := range limit {
+			c := name[i]
+			if c == 0 {
+				continue
+			}
+			if c == ':' {
+				c = '/'
+			} else if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[n] = c
+			n++
+		}
+		return string(buf[:n])
+	}
+
+	var uBuf [255]uint16
+	u := appendHFSNameU16(uBuf[:0], name)
+	var fBuf [255]uint16
+	folded := fBuf[:0]
 	for _, c := range u {
 		if fc, ok := hfsFoldChar(c); ok {
 			folded = append(folded, fc)

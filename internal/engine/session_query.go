@@ -5,10 +5,10 @@ package engine
 
 import (
 	"cmp"
-	"fmt"
 	"path"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -199,16 +199,26 @@ func formatModTime(e *vfs.Entry) string {
 	return e.ModTime.Format("2006-01-02 15:04")
 }
 
+func formatHex32Upper(v uint32) string {
+	const hexDigits = "0123456789ABCDEF"
+	var buf [8]byte
+	for i := 7; i >= 0; i-- {
+		buf[i] = hexDigits[v&0xf]
+		v >>= 4
+	}
+	return string(buf[:])
+}
+
 func entryToRow(e *vfs.Entry, displayName string) EntryRow {
 	if e.IsDir() && !strings.HasSuffix(displayName, "/") {
 		displayName += "/"
 	}
 	crcStr := "-"
 	if !e.IsDir() && (e.Flags&vfs.EntryFlagHasCRC32 != 0 || e.CRC32 != 0) {
-		crcStr = fmt.Sprintf("%08X", e.CRC32)
+		crcStr = formatHex32Upper(e.CRC32)
 	}
 	return EntryRow{
-		Key:        fmt.Sprintf("id:%d", e.ID),
+		Key:        "id:" + strconv.FormatUint(uint64(e.ID), 10),
 		ID:         e.ID,
 		HasEntryID: true,
 		Name:       displayName,
