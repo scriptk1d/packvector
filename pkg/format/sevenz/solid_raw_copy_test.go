@@ -811,3 +811,150 @@ func bytesEqualU64(a, b []uint64) bool {
 	}
 	return true
 }
+
+func TestWriteStreamsInfo7zOfficialSubStreamCRCCount(t *testing.T) {
+	// Folder 0 has 2 substreams, Folder 1 has 1 substream (mutated solid 7z layout).
+	// Official 7-Zip counts SubStreamsInfo kCRC digests as:
+	//   for each folder: if numSubStreams != 1 || !folder.DigestDefined { numDigests += numSubStreams }
+	// bodgit/sevenzip always reads sum(numSubStreams).
+	// Verify writeStreamsInfo emits headers where BOTH counts match the exact trailing bytes before szIDEnd.
+	folders := []szFolderMeta{
+		{
+			coders:   []szCoderMeta{{id: coderCopy, unpackSize: 30}},
+			packSize: 30,
+			hasCRC:   true,
+			subStreams: []szSubStreamMeta{
+				{unpackSize: 10, crc: 0x11111111},
+				{unpackSize: 20, crc: 0x22222222},
+			},
+			unpackCRC: 0xAAAAAAAA,
+		},
+		{
+			coders:   []szCoderMeta{{id: coderCopy, unpackSize: 40}},
+			packSize: 40,
+			hasCRC:   true,
+			subStreams: []szSubStreamMeta{
+				{unpackSize: 40, crc: 0x33333333},
+			},
+			unpackCRC: 0x33333333,
+		},
+	}
+
+	var buf bytes.Buffer
+	writeStreamsInfo(&buf, folders, 0, true)
+	raw := buf.Bytes()
+
+	// Strict official 7-Zip ReadStreamsInfo walk (no fallback).
+	r := bytes.NewReader(raw)
+	mustByte := func(want byte, label string) {
+		got, err := r.ReadByte()
+		if err != nil || got != want {
+			t.Fatalf("%s: got 0x%02x err=%v, want 0x%02x", label, got, err, want)
+		}
+	}
+	mustByte(szIDPackInfo, "PackInfo")
+	if _, err := read7zVarUint64(r); err != nil {
+		t.Fatal(err)
+	}
+	numPack, err := read7zVarUint64(r)
+	if err != nil || numPack != 2 {
+		t.Fatalf("numPack=%d err=%v", numPack, err)
+	}
+	mustByte(szIDSize, "PackSize")
+	for range numPack {
+		if _, err := read7zVarUint64(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustByte(szIDEnd, "PackInfo End")
+
+	mustByte(szIDUnpackInfo, "UnpackInfo")
+	mustByte(szIDFolder, "Folder")
+	numFolders, err := read7zVarUint64(r)
+	if err != nil || numFolders != 2 {
+		t.Fatalf("numFolders=%d err=%v", numFolders, err)
+	}
+	mustByte(0, "external")
+	for range numFolders {
+		numCoders, err := read7zVarUint64(r)
+		if err != nil || numCoders != 1 {
+			t.Fatalf("numCoders=%d err=%v", numCoders, err)
+		}
+		flags, err := r.ReadByte()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Seek(int64(flags&0x0f), io.SeekCurrent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustByte(szIDCodersUnpackSize, "CodersUnpackSize")
+	for range numFolders {
+		if _, err := read7zVarUint64(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nextID, err := r.ReadByte()
+	if err != nil {
+		t.Fatal(err)
+	}
+	folderDigestDef := make([]bool, numFolders)
+	if nextID == szIDCRC {
+		defs, _, err := read7zCRCList(r, int(numFolders))
+		if err != nil {
+			t.Fatalf("UnpackInfo kCRC: %v", err)
+		}
+		copy(folderDigestDef, defs)
+		nextID, err = r.ReadByte()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if nextID != szIDEnd {
+		t.Fatalf("expected UnpackInfo End, got 0x%02x", nextID)
+	}
+
+	mustByte(szIDSubStreamsInfo, "SubStreamsInfo")
+	mustByte(szIDNumUnpackStream, "NumUnpackStream")
+	counts := make([]uint64, numFolders)
+	var totalSubs uint64
+	var officialDigests int
+	for i := range numFolders {
+		c, err := read7zVarUint64(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[i] = c
+		totalSubs += c
+		if c != 1 || !folderDigestDef[i] {
+			officialDigests += int(c)
+		}
+	}
+	if officialDigests != int(totalSubs) {
+		t.Fatalf("7-Zip official digest count (%d) != bodgit totalSubs (%d); folderDigestDef=%v counts=%v",
+			officialDigests, totalSubs, folderDigestDef, counts)
+	}
+	mustByte(szIDSize, "SubStreams Size")
+	for _, c := range counts {
+		if c > 1 {
+			for range c - 1 {
+				if _, err := read7zVarUint64(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	mustByte(szIDCRC, "SubStreams CRC")
+	defs, crcs, err := read7zCRCList(r, officialDigests)
+	if err != nil {
+		t.Fatalf("SubStreams read7zCRCList: %v", err)
+	}
+	if len(crcs) != 3 || !defs[0] || !defs[1] || !defs[2] || crcs[2] != 0x33333333 {
+		t.Fatalf("unexpected SubStreams CRCs: defs=%v crcs=%x", defs, crcs)
+	}
+	mustByte(szIDEnd, "SubStreams End")
+	mustByte(szIDEnd, "StreamsInfo End")
+	if r.Len() != 0 {
+		t.Fatalf("unexpected %d trailing bytes in StreamsInfo", r.Len())
+	}
+}

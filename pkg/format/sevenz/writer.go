@@ -1868,99 +1868,107 @@ func writeStreamsInfo(b *bytes.Buffer, folders []szFolderMeta, packPos uint64, e
 		}
 	}
 
-	crcCount := 0
-	for _, f := range folders {
-		if f.hasCRC {
-			crcCount++
-		}
-	}
-	if crcCount > 0 && len(folders) > 0 {
-		b.WriteByte(szIDCRC)
-		if crcCount == len(folders) {
-			b.WriteByte(1) // allDefined = 1
-		} else {
-			b.WriteByte(0)
-			crcBools := make([]bool, len(folders))
-			for i, f := range folders {
-				crcBools[i] = f.hasCRC
-			}
-			b.Write(packBools(crcBools))
-		}
-		var crcBuf [4]byte
-		for _, f := range folders {
-			if f.hasCRC {
-				binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
-				b.Write(crcBuf[:])
-			}
-		}
-	}
-	b.WriteByte(szIDEnd)
-
-	// kSubStreamsInfo (required when any folder holds >1 file substream, e.g., Solid mode)
+	needSub := false
 	if emitSubStreams {
-		needSub := false
 		for _, f := range folders {
 			if len(f.subStreams) > 1 {
 				needSub = true
 				break
 			}
 		}
-		if needSub {
-			b.WriteByte(szIDSubStreamsInfo)
-			b.WriteByte(szIDNumUnpackStream)
-			for _, f := range folders {
-				n := uint64(len(f.subStreams))
-				if n == 0 {
-					n = 1
-				}
-				write7zUint64(b, n)
+	}
+
+	// Emit UnpackInfo kCRC only when SubStreamsInfo kCRC is not emitted.
+	// When SubStreamsInfo kCRC is present, official 7-Zip skips folders with
+	// numSubStreams == 1 && Folder.DigestDefined, whereas bodgit/sevenzip
+	// always reads sum(numSubStreams) digests. Omitting UnpackInfo kCRC
+	// keeps both parsers and every per-file CRC-32 strictly in sync.
+	if !needSub {
+		crcCount := 0
+		for _, f := range folders {
+			if f.hasCRC {
+				crcCount++
 			}
-			b.WriteByte(szIDSize)
+		}
+		if crcCount > 0 && len(folders) > 0 {
+			b.WriteByte(szIDCRC)
+			if crcCount == len(folders) {
+				b.WriteByte(1) // allDefined = 1
+			} else {
+				b.WriteByte(0)
+				crcBools := make([]bool, len(folders))
+				for i, f := range folders {
+					crcBools[i] = f.hasCRC
+				}
+				b.Write(packBools(crcBools))
+			}
+			var crcBuf [4]byte
 			for _, f := range folders {
-				if len(f.subStreams) > 1 {
-					for i := 0; i < len(f.subStreams)-1; i++ {
-						write7zUint64(b, f.subStreams[i].unpackSize)
-					}
+				if f.hasCRC {
+					binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
+					b.Write(crcBuf[:])
 				}
 			}
-			var subBools []bool
-			subDefCount := 0
+		}
+	}
+	b.WriteByte(szIDEnd)
+
+	// kSubStreamsInfo (required when any folder holds >1 file substream, e.g., Solid mode)
+	if needSub {
+		b.WriteByte(szIDSubStreamsInfo)
+		b.WriteByte(szIDNumUnpackStream)
+		for _, f := range folders {
+			n := uint64(len(f.subStreams))
+			if n == 0 {
+				n = 1
+			}
+			write7zUint64(b, n)
+		}
+		b.WriteByte(szIDSize)
+		for _, f := range folders {
+			if len(f.subStreams) > 1 {
+				for i := 0; i < len(f.subStreams)-1; i++ {
+					write7zUint64(b, f.subStreams[i].unpackSize)
+				}
+			}
+		}
+		var subBools []bool
+		subDefCount := 0
+		for _, f := range folders {
+			if len(f.subStreams) > 0 {
+				for range f.subStreams {
+					subBools = append(subBools, true)
+					subDefCount++
+				}
+			} else {
+				subBools = append(subBools, f.hasCRC)
+				if f.hasCRC {
+					subDefCount++
+				}
+			}
+		}
+		if subDefCount > 0 {
+			b.WriteByte(szIDCRC)
+			if subDefCount == len(subBools) {
+				b.WriteByte(1) // allDefined = 1
+			} else {
+				b.WriteByte(0)
+				b.Write(packBools(subBools))
+			}
+			var crcBuf [4]byte
 			for _, f := range folders {
 				if len(f.subStreams) > 0 {
-					for range f.subStreams {
-						subBools = append(subBools, true)
-						subDefCount++
-					}
-				} else {
-					subBools = append(subBools, f.hasCRC)
-					if f.hasCRC {
-						subDefCount++
-					}
-				}
-			}
-			if subDefCount > 0 {
-				b.WriteByte(szIDCRC)
-				if subDefCount == len(subBools) {
-					b.WriteByte(1) // allDefined = 1
-				} else {
-					b.WriteByte(0)
-					b.Write(packBools(subBools))
-				}
-				var crcBuf [4]byte
-				for _, f := range folders {
-					if len(f.subStreams) > 0 {
-						for _, sub := range f.subStreams {
-							binary.LittleEndian.PutUint32(crcBuf[:], sub.crc)
-							b.Write(crcBuf[:])
-						}
-					} else if f.hasCRC {
-						binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
+					for _, sub := range f.subStreams {
+						binary.LittleEndian.PutUint32(crcBuf[:], sub.crc)
 						b.Write(crcBuf[:])
 					}
+				} else if f.hasCRC {
+					binary.LittleEndian.PutUint32(crcBuf[:], f.unpackCRC)
+					b.Write(crcBuf[:])
 				}
 			}
-			b.WriteByte(szIDEnd)
 		}
+		b.WriteByte(szIDEnd)
 	}
 
 	b.WriteByte(szIDEnd)
