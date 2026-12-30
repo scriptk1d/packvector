@@ -44,9 +44,10 @@ func (wb *Workbench) renderZeroPathPackModal() {
 					OnFileDrop(func(paths []string) {
 						wb.AddPackSourcePaths(paths)
 					}).
+					Label("Create Archive Modal").
 					Style(
-						s.Width(640),
-						s.MaxWidth(s.Percent(94)),
+						s.Width(740),
+						s.MaxWidth(s.Percent(95)),
 						s.MaxHeight(s.Percent(92)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
@@ -236,9 +237,9 @@ func (wb *Workbench) renderZeroPathPackModal() {
 												})
 										}
 									})
-									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 										ui.Text(wb.tPeek("pack.more_formats")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-										renderSquareSegmented(extendedFormatSegmentOptions, wb.PackPreset, func(_ string) {
+										renderSquareSegmentedWrap(extendedFormatSegmentOptions, wb.PackPreset, func(_ string) {
 											if wb.PackCodec != nil {
 												wb.PackCodec.Set("")
 											}
@@ -252,7 +253,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 								_ = wb.Language.Get()
 								curFmt := wb.PackPreset.Get()
 								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
 										ui.Text(wb.tPeek("pack.speed")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 										renderSquareSegmented([]input.SegmentOption{
 											{Key: "store", Label: wb.tPeek("settings.speed.store")},
@@ -263,7 +264,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 										}, wb.PackSpeed, nil)
 									})
 
-									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
 										if curFmt == "7z" && wb.PackSolid != nil {
 											renderSquareSwitch(wb.PackSolid, wb.tPeek("pack.solid_7z"), nil)
 										}
@@ -281,7 +282,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 											s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6),
 										).Children(func() {
 											ui.Text(wb.tPeek("pack.codec_override")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-											renderSquareSegmented(codecOpts, wb.PackCodec, nil)
+											renderSquareSegmentedWrap(codecOpts, wb.PackCodec, nil)
 										})
 									}
 								}

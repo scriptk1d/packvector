@@ -708,6 +708,61 @@ func renderSquareSegmented(options []input.SegmentOption, active *ui.Signal[stri
 	})
 }
 
+func renderSquareSegmentedWrap(options []input.SegmentOption, active *ui.Signal[string], onChange func(string)) {
+	ui.Dynamic(func() {
+		cur := active.Get()
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Wrap(true),
+			s.Padding(4),
+			s.Gap(3),
+			s.Radius(0),
+			s.Background(s.Palette.Background),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.Align(s.Center),
+		).Children(func() {
+			for _, item := range options {
+				opt := item
+				isActive := cur == opt.Key
+				bg := s.Transparent
+				border := s.Palette.Border.Alpha(0.5)
+				fg := s.Palette.TextMuted
+				if isActive {
+					bg = s.Palette.Accent.Alpha(0.18)
+					border = s.Palette.Accent
+					fg = s.Palette.Text
+				}
+				ui.ButtonBase().
+					Label(opt.Label).
+					OnClick(func() {
+						active.Set(opt.Key)
+						if onChange != nil {
+							onChange(opt.Key)
+						}
+					}).
+					Style(
+						s.Height(23),
+						s.Padding(0, 8),
+						s.Radius(0),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Background(bg),
+						s.BorderWidth(1),
+						s.BorderColor(border),
+						s.TextColor(fg),
+						s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+						s.Cursor(s.CursorPointer),
+						s.Shrink(0),
+					).
+					Children(func() {
+						ui.Text(opt.Label).Style(s.FontSize(11), s.FontWeight(s.Medium), s.SingleLine(true))
+					})
+			}
+		})
+	})
+}
+
 // --- Context Menus & WinRAR Tool Menus ---
 
 func renderSquareCheck(checked bool, label string, onClick func()) {

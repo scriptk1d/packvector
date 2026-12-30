@@ -70,9 +70,10 @@ func (wb *Workbench) renderEncryptConvertModal() {
 			Children(func() {
 				ui.Column().
 					OnClick(func() {}).
+					Label("Encrypt Convert Modal").
 					Style(
-						s.Width(640),
-						s.MaxWidth(s.Percent(94)),
+						s.Width(740),
+						s.MaxWidth(s.Percent(95)),
 						s.MaxHeight(s.Percent(92)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
@@ -102,7 +103,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 
 							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10), s.Grow(1), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
 								// Target format selector
-								ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 									ui.Text(wb.tPeek("enc.target_format")).
 										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 									onFmtSelect := func(fmtKey string) {
@@ -122,7 +123,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 											}
 										}
 									}
-									renderSquareSegmented([]input.SegmentOption{
+									renderSquareSegmentedWrap([]input.SegmentOption{
 										{Key: "zip", Label: wb.tPeek("enc.fmt.zip")},
 										{Key: "zip.zst", Label: wb.tPeek("enc.fmt.zip_zst")},
 										{Key: "7z", Label: ".7z"},
@@ -131,9 +132,9 @@ func (wb *Workbench) renderEncryptConvertModal() {
 										{Key: "tar.gz", Label: ".tar.gz"},
 										{Key: "tar.bz2", Label: ".tar.bz2"},
 									}, wb.EncryptFormat, onFmtSelect)
-									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 										ui.Text(wb.tPeek("pack.more_formats")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-										renderSquareSegmented(extendedFormatSegmentOptions, wb.EncryptFormat, onFmtSelect)
+										renderSquareSegmentedWrap(extendedFormatSegmentOptions, wb.EncryptFormat, onFmtSelect)
 									})
 								})
 
@@ -169,7 +170,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 												s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 											).Children(func() {
 												ui.Text(wb.tPeek("pack.codec_override")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-												renderSquareSegmented(codecOpts, wb.EncryptCodec, nil)
+												renderSquareSegmentedWrap(codecOpts, wb.EncryptCodec, nil)
 											})
 										}
 									}

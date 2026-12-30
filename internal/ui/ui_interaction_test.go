@@ -2655,3 +2655,74 @@ func TestDropPromptDiskPartitionsAndComprehensiveGUIBenchmark(t *testing.T) {
 		t.Fatalf("unexpected disposed memo accesses: %v", dm)
 	}
 }
+
+func TestPackAndEncryptModalExtendedFormatsStayWithinBounds(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	wb.Language.Set(i18n.LangZHCN)
+	wb.PackModal.Set(true)
+
+	tester := ui.NewTester(wb.RenderRootView, 1200, 820)
+	defer tester.Close()
+	tester.Frame()
+
+	extLabels := []string{
+		".deb", ".rpm", ".xar", ".lzh", ".arj", ".cab", ".wim", ".cfb",
+		".tar.Z", ".tar.lz", ".iso", ".udf", ".squashfs", ".erofs",
+		".ext4", ".fat", ".exfat", ".hfs", ".ntfs",
+	}
+
+	assertModalBounds := func(modalLabel, belowLabel string) {
+		t.Helper()
+		modalRect, ok := tester.Find(modalLabel)
+		if !ok {
+			t.Fatalf("missing modal %q", modalLabel)
+		}
+		var maxExtBottom float32
+		for _, lbl := range extLabels {
+			r, found := tester.Find(lbl)
+			if !found {
+				t.Errorf("%s: missing extended format button %q", modalLabel, lbl)
+				continue
+			}
+			if r.X < modalRect.X || r.X+r.W > modalRect.X+modalRect.W {
+				t.Errorf("%s: format %q overflows horizontally (btn=[%.1f..%.1f] modal=[%.1f..%.1f])",
+					modalLabel, lbl, r.X, r.X+r.W, modalRect.X, modalRect.X+modalRect.W)
+			}
+			if r.Y+r.H > maxExtBottom {
+				maxExtBottom = r.Y + r.H
+			}
+		}
+		if belowLabel != "" {
+			br, ok := tester.Find(belowLabel)
+			if !ok {
+				t.Errorf("%s: missing lower control %q", modalLabel, belowLabel)
+			} else if maxExtBottom > br.Y+1 {
+				t.Errorf("%s: extended formats bottom (%.1f) overlaps %q top (%.1f)",
+					modalLabel, maxExtBottom, belowLabel, br.Y)
+			}
+		}
+	}
+
+	assertModalBounds("Create Archive Modal", i18n.T(i18n.LangZHCN, "settings.speed.store"))
+
+	// Click an item that previously overflowed out of the dialog (.ntfs) to verify it is selectable.
+	if err := tester.Click(".ntfs"); err != nil {
+		t.Fatalf("click .ntfs in PackModal: %v", err)
+	}
+	tester.Frame()
+	if wb.PackPreset.Peek() != "ntfs" {
+		t.Fatalf("expected PackPreset=ntfs after clicking .ntfs, got %q", wb.PackPreset.Peek())
+	}
+
+	wb.PackModal.Set(false)
+	wb.EncryptModal.Set(true)
+	tester.Frame()
+	assertModalBounds("Encrypt Convert Modal", i18n.T(i18n.LangZHCN, "settings.speed.store"))
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+}
