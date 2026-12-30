@@ -28,12 +28,13 @@ const (
 	arjMagic0 byte = 0x60
 	arjMagic1 byte = 0xea
 
-	arjMaxEntries    = 500_000
-	arjMaxBasicHdr   = 2600
-	arjFlagGarbled   = 0x01
-	arjFlagVolume    = 0x04
-	arjFileTypeDir   = 3
-	arjFileTypeLabel = 4
+	arjMaxEntries      = 500_000
+	arjMaxBasicHdr     = 2600
+	arjMaxSFXScanBytes = 2 << 20
+	arjFlagGarbled     = 0x01
+	arjFlagVolume      = 0x04
+	arjFileTypeDir     = 3
+	arjFileTypeLabel   = 4
 
 	arjDicSize    = 1 << 15 // 32768-byte sliding window for ARJ Methods 1..4
 	arjDicMask    = arjDicSize - 1
@@ -55,7 +56,36 @@ func (Driver) ID() string { return "arj" }
 
 func (Driver) Extensions() []string { return []string{".arj"} }
 
-func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
+var arjMagicSig = []byte{arjMagic0, arjMagic1}
+
+// findARJSFXMainHeaderInSlice scans buf (starting at offset 1) for a CRC-verified
+// ARJ main archive header embedded after an executable SFX stub.
+func findARJSFXMainHeaderInSlice(buf []byte) int {
+	for off := 1; off+38 <= len(buf); {
+		idx := bytes.Index(buf[off:], arjMagicSig)
+		if idx < 0 {
+			return -1
+		}
+		off += idx
+		if off+38 > len(buf) {
+			return -1
+		}
+		bSize := int(binary.LittleEndian.Uint16(buf[off+2 : off+4]))
+		if bSize >= 30 && bSize <= arjMaxBasicHdr && off+4+bSize+4 <= len(buf) {
+			basic := buf[off+4 : off+4+bSize]
+			if int(basic[0]) >= 30 && int(basic[0]) <= bSize && basic[6] == arjFileTypeMain {
+				hdrCRC := binary.LittleEndian.Uint32(buf[off+4+bSize : off+8+bSize])
+				if crc32.ChecksumIEEE(basic) == hdrCRC {
+					return off
+				}
+			}
+		}
+		off += 2
+	}
+	return -1
+}
+
+func (Driver) Probe(ctx context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 12 && p.Header[0] == arjMagic0 && p.Header[1] == arjMagic1 {
 		bSize := int(binary.LittleEndian.Uint16(p.Header[2:4]))
 		if bSize >= 30 && bSize <= arjMaxBasicHdr && 4+bSize+4 <= len(p.Header) {
@@ -66,6 +96,16 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 		}
 		if bSize >= 30 && bSize <= arjMaxBasicHdr {
 			return 82
+		}
+	}
+	if findARJSFXMainHeaderInSlice(p.Header) > 0 {
+		return 94
+	}
+	if p.Source != nil && vfs.LooksLikeExecutableStub(p) {
+		tmp := arjReader{r: p.Source, size: p.Size}
+		var hdrBuf [4 + arjMaxBasicHdr + 4]byte
+		if _, _, isSFX, err := tmp.findMainHeader(ctx, &hdrBuf, vfs.DefaultSFXScanLimit); err == nil && isSFX {
+			return 94
 		}
 	}
 	if strings.HasSuffix(strings.ToLower(p.Name), ".arj") {
@@ -104,6 +144,7 @@ type arjReader struct {
 	entries []vfs.Entry
 	locs    []arjLoc
 	isMulti bool
+	isSFX   bool
 }
 
 func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
@@ -181,13 +222,55 @@ func (ar *arjReader) readHeaderAt(pos int64, buf *[4 + arjMaxBasicHdr + 4]byte) 
 	return basic, cur, false, nil
 }
 
+func (ar *arjReader) findMainHeader(ctx context.Context, hdrBuf *[4 + arjMaxBasicHdr + 4]byte, scanLimit int64) ([]byte, int64, bool, error) {
+	if mainBasic, pos, isEnd, err := ar.readHeaderAt(0, hdrBuf); err == nil && !isEnd {
+		return mainBasic, pos, false, nil
+	}
+
+	// Probe for an ARJ SFX stub followed by a CRC-verified main archive header.
+	maxScan := min(ar.size, scanLimit)
+	if maxScan < 38 {
+		return nil, 0, false, vfs.ErrCorruptArchive
+	}
+	const chunkSize = 64 << 10
+	scanBuf := make([]byte, chunkSize+1)
+	for base := int64(1); base+38 <= maxScan; base += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, false, err
+		}
+		want := int(min(int64(len(scanBuf)), maxScan-base))
+		n, rErr := readFullAt(ar.r, scanBuf[:want], base)
+		if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+			return nil, 0, false, rErr
+		}
+		if n < 2 {
+			break
+		}
+		slice := scanBuf[:n]
+		for rel := 0; rel+2 <= len(slice); {
+			idx := bytes.Index(slice[rel:], arjMagicSig)
+			if idx < 0 {
+				break
+			}
+			candOff := base + int64(rel+idx)
+			if mainBasic, nextPos, isEnd, err := ar.readHeaderAt(candOff, hdrBuf); err == nil && !isEnd {
+				if int(mainBasic[0]) >= 30 && int(mainBasic[0]) <= len(mainBasic) && mainBasic[6] == arjFileTypeMain {
+					return mainBasic, nextPos, true, nil
+				}
+			}
+			rel += idx + 2
+		}
+	}
+	return nil, 0, false, vfs.ErrCorruptArchive
+}
+
 func (ar *arjReader) parseHeaders(ctx context.Context, onIndexed func(int)) error {
 	var hdrBuf [4 + arjMaxBasicHdr + 4]byte
-	// Main archive header at offset 0 (optionally preceded by SFX stub search in future; offset 0 standard).
-	mainBasic, pos, isEnd, err := ar.readHeaderAt(0, &hdrBuf)
-	if err != nil || isEnd {
-		return vfs.ErrCorruptArchive
+	mainBasic, pos, isSFX, err := ar.findMainHeader(ctx, &hdrBuf, arjMaxSFXScanBytes)
+	if err != nil {
+		return err
 	}
+	ar.isSFX = isSFX
 	if mainBasic[4]&arjFlagVolume != 0 {
 		ar.isMulti = true
 	}
@@ -343,6 +426,7 @@ func (ar *arjReader) Caps() vfs.ReaderCaps {
 	return vfs.ReaderCaps{
 		FormatID:        "arj",
 		Topology:        vfs.TopologyRandomAccess,
+		IsSFX:           ar.isSFX,
 		IsMultiVolume:   ar.isMulti,
 		SupportsFastIdx: true,
 	}

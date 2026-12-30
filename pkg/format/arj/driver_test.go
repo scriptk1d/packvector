@@ -225,3 +225,82 @@ func BenchmarkARJExtractBatch8MiB(b *testing.B) {
 		_ = ar.Close()
 	}
 }
+
+func TestARJSFXOffsetProbingAndExtraction(t *testing.T) {
+	ctx := context.Background()
+	storePayload := []byte("PackVector ARJ SFX Payload Data 0123456789")
+
+	var arc bytes.Buffer
+	arc.Write(buildARJHeader(0, 2, "sfx_inner.arj", "SFX Main Comment", 0, nil, 0))
+	arc.Write(buildARJHeader(0, 0, "docs/readme.txt", "", uint32(len(storePayload)), storePayload, crc32.ChecksumIEEE(storePayload)))
+	arc.Write([]byte{arjMagic0, arjMagic1, 0, 0})
+	arjBytes := arc.Bytes()
+
+	cases := []struct {
+		name      string
+		stubSize  int
+		expectSFX bool
+	}{
+		{name: "small_mz_stub_within_probe_header", stubSize: 512, expectSFX: true},
+		{name: "chunk_boundary_straddling_stub", stubSize: (64 << 10), expectSFX: true},
+		{name: "large_mz_stub_80kib", stubSize: 80 << 10, expectSFX: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := make([]byte, tc.stubSize)
+			stub[0], stub[1] = 'M', 'Z'
+			// Plant decoy 0x60 0xEA bytes with invalid CRC inside the stub.
+			copy(stub[64:], []byte{arjMagic0, arjMagic1, 0x30, 0x00, 0xde, 0xad, 0xbe, 0xef})
+			// Plant a valid file header (not main header, type 0) inside the stub as a decoy.
+			decoyFileHdr := buildARJHeader(0, 0, "decoy.txt", "", 0, nil, 0)
+			if len(stub) > 128+len(decoyFileHdr) {
+				copy(stub[128:], decoyFileHdr)
+			}
+
+			raw := append(stub, arjBytes...)
+			r := bytes.NewReader(raw)
+			probe := vfs.BuildProbeContext("installer.exe", int64(len(raw)), r)
+			if sc := (Driver{}).Probe(ctx, probe); sc != 94 {
+				t.Fatalf("expected ARJ SFX probe score 94, got %d", sc)
+			}
+
+			ar, err := (Driver{}).Open(ctx, r, vfs.OpenOptions{Name: "installer.exe", Size: int64(len(raw))})
+			if err != nil {
+				t.Fatalf("Open ARJ SFX: %v", err)
+			}
+			defer ar.Close()
+
+			if ar.Caps().IsSFX != tc.expectSFX {
+				t.Fatalf("expected IsSFX=%v, got %v", tc.expectSFX, ar.Caps().IsSFX)
+			}
+			if ar.Comment() != "SFX Main Comment" {
+				t.Fatalf("unexpected SFX comment: %q", ar.Comment())
+			}
+			if len(ar.Entries()) != 1 || ar.Entries()[0].Path != "docs/readme.txt" {
+				t.Fatalf("unexpected SFX entries: %+v", ar.Entries())
+			}
+			rc, err := ar.OpenEntry(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil || !bytes.Equal(got, storePayload) {
+				t.Fatalf("SFX payload mismatch: got %q err=%v", got, err)
+			}
+		})
+	}
+
+	// Corrupt stub with decoy magic but no valid ARJ main header must fail cleanly.
+	corruptStub := make([]byte, 4096)
+	corruptStub[0], corruptStub[1] = 'M', 'Z'
+	copy(corruptStub[100:], []byte{arjMagic0, arjMagic1, 0x20, 0x00, 0x11, 0x22, 0x33, 0x44})
+	probe := vfs.BuildProbeContext("not_arj.exe", int64(len(corruptStub)), bytes.NewReader(corruptStub))
+	if sc := (Driver{}).Probe(ctx, probe); sc != 0 {
+		t.Fatalf("expected probe score 0 for corrupt stub, got %d", sc)
+	}
+	if _, err := (Driver{}).Open(ctx, bytes.NewReader(corruptStub), vfs.OpenOptions{Name: "not_arj.exe", Size: int64(len(corruptStub))}); !errors.Is(err, vfs.ErrCorruptArchive) {
+		t.Fatalf("expected ErrCorruptArchive for corrupt stub, got %v", err)
+	}
+}
