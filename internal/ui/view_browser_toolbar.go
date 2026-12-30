@@ -41,6 +41,8 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 			// Left Primary Action Cluster (responsive: wide -> medium -> compact icon-only + overflow menu)
 			ui.Dynamic(func() {
 				_ = wb.Language.Get()
+				_ = wb.ArchiveEpoch.Get()
+				hasArc := wb.Session.HasActive()
 				tier := wb.ToolbarTier.Get()
 				compact := tier == "compact"
 
@@ -49,7 +51,7 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						renderSquareToolbarIconButton(wb.tPeek("toolbar.open"), wb.tPeek("toolbar.open.tip"), icons.FolderOpen, false, func() {
 							wb.TriggerNativeOpenArchive()
 						})
-						renderSquareToolbarIconButton(wb.tPeek("toolbar.extract_here"), wb.tPeek("toolbar.extract_here.tip"), icons.Download, true, func() {
+						renderSquareToolbarIconButtonState(wb.tPeek("toolbar.extract_here"), wb.tPeek("toolbar.extract_here.tip"), icons.Download, true, !hasArc, func() {
 							wb.TriggerExtractHere()
 						})
 						renderSquareToolbarIconButton(wb.tPeek("toolbar.pack"), wb.tPeek("toolbar.pack.tip"), icons.Plus, false, func() {
@@ -59,11 +61,11 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						renderSquareToolbarButton(wb.tPeek("toolbar.open"), wb.tPeek("toolbar.open.tip"), icons.FolderOpen, false, func() {
 							wb.TriggerNativeOpenArchive()
 						})
-						renderSquareToolbarButton(wb.tPeek("toolbar.extract_here"), wb.tPeek("toolbar.extract_here.tip"), icons.Download, true, func() {
+						renderSquareToolbarButtonState(wb.tPeek("toolbar.extract_here"), wb.tPeek("toolbar.extract_here.tip"), icons.Download, true, !hasArc, func() {
 							wb.TriggerExtractHere()
 						})
 						if tier == "wide" {
-							renderSquareToolbarButton(wb.tPeek("toolbar.extract_to"), wb.tPeek("toolbar.extract_to.tip"), icons.Explorer, false, func() {
+							renderSquareToolbarButtonState(wb.tPeek("toolbar.extract_to"), wb.tPeek("toolbar.extract_to.tip"), icons.Explorer, false, !hasArc, func() {
 								wb.TriggerExtractToFolder()
 							})
 						}
@@ -222,6 +224,8 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 			// Right Utility Cluster (clean icon tools — Storage moved to bottom-right status bar, Security in Tools menu)
 			ui.Dynamic(func() {
 				_ = wb.Language.Get()
+				_ = wb.ArchiveEpoch.Get()
+				hasArc := wb.Session.HasActive()
 				tier := wb.ToolbarTier.Get()
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
@@ -253,10 +257,11 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						})
 					}
 
-					renderSquareIconToggle(
+					renderSquareIconToggleState(
 						icons.Search,
 						wb.tPeek("toolbar.global_search.tip"),
 						false,
+						!hasArc,
 						func() { wb.OpenGlobalSearchModal() },
 					)
 
@@ -425,11 +430,17 @@ func renderBreadcrumbNavIconBtn(label, tip string, ic *ui.SVG, enabled bool, onC
 }
 
 func renderSquareToolbarButton(label, tip string, ic *ui.SVG, primary bool, onClick func()) {
+	renderSquareToolbarButtonState(label, tip, ic, primary, false, onClick)
+}
+
+func renderSquareToolbarButtonState(label, tip string, ic *ui.SVG, primary, disabled bool, onClick func()) {
 	bg := s.Palette.Background
 	border := s.Palette.Border
 	fg := s.Palette.Text
 	hover := s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.BorderStrong))
 	weight := s.Medium
+	cursor := s.CursorPointer
+	opacity := float32(1)
 	if primary {
 		bg = s.Palette.Accent
 		border = s.Palette.Accent
@@ -437,9 +448,18 @@ func renderSquareToolbarButton(label, tip string, ic *ui.SVG, primary bool, onCl
 		hover = s.Hover(s.Background(s.Palette.AccentHover), s.BorderColor(s.Palette.AccentHover))
 		weight = s.Semibold
 	}
+	if disabled {
+		bg = s.Palette.Surface
+		border = s.Palette.Border
+		fg = s.Palette.TextMuted
+		hover = s.Opacity(0.45)
+		cursor = s.CursorDefault
+		opacity = 0.45
+	}
 	ui.ButtonBase().
 		Label(label).
 		Tooltip(tip).
+		Disabled(disabled).
 		OnClick(onClick).
 		Style(
 			s.Height(28),
@@ -453,7 +473,8 @@ func renderSquareToolbarButton(label, tip string, ic *ui.SVG, primary bool, onCl
 			s.BorderColor(border),
 			s.TextColor(fg),
 			hover,
-			s.Cursor(s.CursorPointer),
+			s.Opacity(opacity),
+			s.Cursor(cursor),
 			s.Shrink(0),
 		).
 		Children(func() {
@@ -465,19 +486,34 @@ func renderSquareToolbarButton(label, tip string, ic *ui.SVG, primary bool, onCl
 }
 
 func renderSquareToolbarIconButton(label, tip string, ic *ui.SVG, primary bool, onClick func()) {
+	renderSquareToolbarIconButtonState(label, tip, ic, primary, false, onClick)
+}
+
+func renderSquareToolbarIconButtonState(label, tip string, ic *ui.SVG, primary, disabled bool, onClick func()) {
 	bg := s.Palette.Background
 	border := s.Palette.Border
 	fg := s.Palette.Text
 	hover := s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.BorderStrong))
+	cursor := s.CursorPointer
+	opacity := float32(1)
 	if primary {
 		bg = s.Palette.Accent
 		border = s.Palette.Accent
 		fg = s.Palette.AccentText
 		hover = s.Hover(s.Background(s.Palette.AccentHover), s.BorderColor(s.Palette.AccentHover))
 	}
+	if disabled {
+		bg = s.Palette.Surface
+		border = s.Palette.Border
+		fg = s.Palette.TextMuted
+		hover = s.Opacity(0.45)
+		cursor = s.CursorDefault
+		opacity = 0.45
+	}
 	ui.ButtonBase().
 		Label(label).
 		Tooltip(tip).
+		Disabled(disabled).
 		OnClick(onClick).
 		Style(
 			s.Width(28),
@@ -490,7 +526,8 @@ func renderSquareToolbarIconButton(label, tip string, ic *ui.SVG, primary bool, 
 			s.BorderColor(border),
 			s.TextColor(fg),
 			hover,
-			s.Cursor(s.CursorPointer),
+			s.Opacity(opacity),
+			s.Cursor(cursor),
 			s.Shrink(0),
 		).
 		Children(func() {
@@ -501,17 +538,32 @@ func renderSquareToolbarIconButton(label, tip string, ic *ui.SVG, primary bool, 
 }
 
 func renderSquareIconToggle(ic *ui.SVG, tip string, active bool, onClick func()) {
+	renderSquareIconToggleState(ic, tip, active, false, onClick)
+}
+
+func renderSquareIconToggleState(ic *ui.SVG, tip string, active, disabled bool, onClick func()) {
 	bg := s.Palette.Background
 	border := s.Palette.Border
 	fg := s.Palette.TextMuted
-	if active {
+	hover := s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.BorderStrong), s.TextColor(s.Palette.Text))
+	cursor := s.CursorPointer
+	opacity := float32(1)
+	if active && !disabled {
 		bg = s.Palette.Accent.Alpha(0.18)
 		border = s.Palette.Accent
 		fg = s.Palette.Accent
 	}
+	if disabled {
+		bg = s.Palette.Surface
+		border = s.Palette.Border
+		hover = s.Opacity(0.45)
+		cursor = s.CursorDefault
+		opacity = 0.45
+	}
 	ui.ButtonBase().
 		Label(tip).
 		Tooltip(tip).
+		Disabled(disabled).
 		OnClick(onClick).
 		Style(
 			s.Width(28),
@@ -523,8 +575,9 @@ func renderSquareIconToggle(ic *ui.SVG, tip string, active bool, onClick func())
 			s.BorderWidth(1),
 			s.BorderColor(border),
 			s.TextColor(fg),
-			s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.BorderStrong), s.TextColor(s.Palette.Text)),
-			s.Cursor(s.CursorPointer),
+			hover,
+			s.Opacity(opacity),
+			s.Cursor(cursor),
 			s.Shrink(0),
 		).
 		Children(func() {

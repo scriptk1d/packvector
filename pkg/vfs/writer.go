@@ -60,3 +60,11 @@ type BatchArchiveWriter interface {
 type RawEntryCopier interface {
 	CopyEntryRaw(ctx context.Context, src ArchiveReader, srcID EntryID, newHdr EntryHeader) (copied bool, rawBytes int64, err error)
 }
+
+// SolidFolderCopier is an optional extension implemented by solid-capable ArchiveWriters (such as 7z)
+// to copy entire intact solid compression blocks (folders) verbatim when every non-empty entry in a
+// source folder is preserved (including renames or metadata edits), avoiding expensive decompression/recompression.
+type SolidFolderCopier interface {
+	CanCopySolidGroup(src ArchiveReader, srcIDs []EntryID, newHdrs []EntryHeader) bool
+	CopySolidGroupRaw(ctx context.Context, src ArchiveReader, srcIDs []EntryID, newHdrs []EntryHeader) (copied bool, rawBytes int64, err error)
+}

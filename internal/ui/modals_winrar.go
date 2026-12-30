@@ -41,6 +41,7 @@ func applySquareMenuTheme(m *ui.Menu) {
 // renderWinRARAndSecurityModals mounts all square-cornered WinRAR-parity, search, diff, and YAML Rule CRUD modal dialogs.
 func (wb *Workbench) renderWinRARAndSecurityModals() {
 	wb.renderEncryptConvertModal()
+	wb.renderBatchRenameModal()
 	wb.renderNamePromptModal()
 	wb.renderDeleteConfirmModal()
 	wb.renderArchiveInfoModal()
@@ -50,6 +51,7 @@ func (wb *Workbench) renderWinRARAndSecurityModals() {
 	wb.renderRecoveryModal()
 	wb.renderSalvageModal()
 	wb.renderBenchModal()
+	wb.renderDropChoiceModal()
 	wb.renderAboutModal()
 }
 
@@ -110,6 +112,9 @@ func (wb *Workbench) renderEncryptConvertModal() {
 										if !strings.HasPrefix(fmtKey, "zip") && fmtKey != "7z" {
 											wb.EncryptEnablePwd.Set(false)
 											wb.EncryptInPlace.Set(false)
+											if wb.EncryptCreateSFX != nil {
+												wb.EncryptCreateSFX.Set(false)
+											}
 										} else {
 											w, fid, _ := wb.Session.CanMutateInPlace()
 											if !w || (fid == "zip" && !strings.HasPrefix(fmtKey, "zip")) || (fid == "7z" && fmtKey != "7z") {
@@ -150,7 +155,11 @@ func (wb *Workbench) renderEncryptConvertModal() {
 												ui.Text(wb.tPeek("enc.inplace.desc")).
 													Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 											})
-											renderSquareSwitch(wb.EncryptInPlace, wb.tPeek("enc.inplace.switch"), nil)
+											renderSquareSwitch(wb.EncryptInPlace, wb.tPeek("enc.inplace.switch"), func(on bool) {
+												if on && wb.EncryptCreateSFX != nil {
+													wb.EncryptCreateSFX.Set(false)
+												}
+											})
 										})
 									}
 									if wb.EncryptCodec != nil {
@@ -216,6 +225,9 @@ func (wb *Workbench) renderEncryptConvertModal() {
 										}, wb.EncryptSplitSize, func(v string) {
 											if v != "0" {
 												wb.EncryptInPlace.Set(false)
+												if wb.EncryptCreateSFX != nil {
+													wb.EncryptCreateSFX.Set(false)
+												}
 											}
 										})
 										if wb.EncryptSplitSize.Get() == "custom" && wb.EncryptSplitCustomMB != nil {
@@ -260,7 +272,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 														AutoFocus:   true,
 														OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 														OnSubmit: func() {
-															wb.ExecuteEncryptConvertModal()
+															wb.ExecuteEncryptConvertWithOptions()
 														},
 													})
 												})
@@ -269,7 +281,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 														Placeholder: wb.tPeek("enc.pwd_placeholder") + " (Confirm)",
 														OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 														OnSubmit: func() {
-															wb.ExecuteEncryptConvertModal()
+															wb.ExecuteEncryptConvertWithOptions()
 														},
 													})
 												})
@@ -316,6 +328,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 										}
 									})
 								})
+								wb.renderEncryptConvertSFXAndRecoverySection()
 							})
 
 							ui.Row().Style(
@@ -336,7 +349,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 										}
 									}
 									renderSquareToolbarButton(btnLbl, btnLbl, icons.Lock, true, func() {
-										wb.ExecuteEncryptConvertModal()
+										wb.ExecuteEncryptConvertWithOptions()
 									})
 								})
 							})
@@ -611,11 +624,10 @@ func (wb *Workbench) renderArchiveInfoModal() {
 								renderSquareToolbarButton(wb.tPeek("search.close"), wb.tPeek("search.close"), nil, false, func() {
 									wb.InfoModal.Set(false)
 								})
-								if info.WritableInPlace && info.FormatID == "ZIP" {
-									renderSquareToolbarButton(wb.tPeek("info.save_comment"), wb.tPeek("info.save_comment"), icons.Save, true, func() {
-										wb.SaveArchiveComment()
-									})
-								}
+								canEditComment := info.WritableInPlace && info.FormatID == "ZIP"
+								renderSquareToolbarButtonState(wb.tPeek("info.save_comment"), wb.tPeek("info.save_comment"), icons.Save, true, !canEditComment, func() {
+									wb.SaveArchiveComment()
+								})
 							})
 						})
 					})

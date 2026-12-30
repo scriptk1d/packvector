@@ -125,6 +125,11 @@ type TransferModalState struct {
 	EncryptPasswordConfirm *ui.Signal[string]
 	EncryptSplitSize       *ui.Signal[string]
 	EncryptSplitCustomMB   *ui.Signal[string]
+	EncryptCreateSFX       *ui.Signal[bool]
+	EncryptSFXTarget       *ui.Signal[string]
+	EncryptSFXBanner       *ui.Signal[string]
+	EncryptCreateRecovery  *ui.Signal[bool]
+	BatchRename            *BatchRenameState
 
 	NamePromptModal    *ui.Signal[bool]
 	NamePromptMode     *ui.Signal[string]
@@ -136,13 +141,17 @@ type TransferModalState struct {
 	InfoData           *ui.Signal[engine.ArchivePhysicalInfo]
 	InfoCommentInput   *ui.Signal[string]
 
-	BatchModal        *ui.Signal[bool]
-	BatchArchivePaths *ui.Signal[[]string]
-	EntryPropModal    *ui.Signal[bool]
-	EntryPropData     *ui.Signal[EntryPropertiesData]
-	entryPropMu       sync.Mutex
-	entryPropCancel   context.CancelFunc
-	entryPropSeq      uint64
+	BatchModal          *ui.Signal[bool]
+	BatchArchivePaths   *ui.Signal[[]string]
+	DropChoiceModal     *ui.Signal[bool]
+	DropChoicePaths     *ui.Signal[[]string]
+	DropChoiceTargetDir *ui.Signal[string]
+	DropChoiceCanOpen   *ui.Signal[bool]
+	EntryPropModal      *ui.Signal[bool]
+	EntryPropData       *ui.Signal[EntryPropertiesData]
+	entryPropMu         sync.Mutex
+	entryPropCancel     context.CancelFunc
+	entryPropSeq        uint64
 
 	dragMu       sync.Mutex
 	dragTempDirs []string
@@ -225,6 +234,11 @@ func newTransferModalState(initialArchivePath string, defCfg UserSettings) Trans
 		EncryptPasswordConfirm: ui.NewSignal(""),
 		EncryptSplitSize:       ui.NewSignal("0"),
 		EncryptSplitCustomMB:   ui.NewSignal("100"),
+		EncryptCreateSFX:       ui.NewSignal(false),
+		EncryptSFXTarget:       ui.NewSignal("auto"),
+		EncryptSFXBanner:       ui.NewSignal(""),
+		EncryptCreateRecovery:  ui.NewSignal(false),
+		BatchRename:            newBatchRenameState(),
 		NamePromptModal:        ui.NewSignal(false),
 		NamePromptMode:         ui.NewSignal("rename"),
 		NamePromptTarget:       ui.NewSignal(""),
@@ -236,6 +250,10 @@ func newTransferModalState(initialArchivePath string, defCfg UserSettings) Trans
 		InfoCommentInput:       ui.NewSignal(""),
 		BatchModal:             ui.NewSignal(false),
 		BatchArchivePaths:      ui.NewSignalFunc([]string(nil), nil),
+		DropChoiceModal:        ui.NewSignal(false),
+		DropChoicePaths:        ui.NewSignalFunc([]string(nil), slices.Equal),
+		DropChoiceTargetDir:    ui.NewSignal(""),
+		DropChoiceCanOpen:      ui.NewSignal(false),
 		EntryPropModal:         ui.NewSignal(false),
 		EntryPropData:          ui.NewSignal(EntryPropertiesData{}),
 	}
@@ -432,6 +450,7 @@ func (wb *Workbench) CloseActiveArchive() {
 	wb.DeleteConfirmModal.Set(false)
 	wb.InfoModal.Set(false)
 	wb.RuleEditorModal.Set(false)
+	wb.closeBatchRenameModal()
 
 	wb.CurrentDir.Set("")
 	wb.ExpandedDirs.Set(map[string]bool{"": true})
@@ -609,6 +628,7 @@ func (wb *Workbench) returnToBrowserMainView() {
 	wb.DeleteConfirmModal.Set(false)
 	wb.InfoModal.Set(false)
 	wb.RuleEditorModal.Set(false)
+	wb.closeBatchRenameModal()
 	if wb.ActiveView.Peek() != ViewBrowser || !wb.IsPaneDocked(PaneFiles) {
 		wb.ApplyWorkspacePreset(ViewBrowser)
 	}
@@ -687,20 +707,17 @@ func (wb *Workbench) HandleDroppedPaths(paths []string) {
 	}
 
 	packAlreadyOpen := wb.PackModal.Peek()
+	hasArc := wb.Session != nil && wb.Session.HasActive()
 	process := func() {
-		if !packAlreadyOpen && len(cleaned) == 1 {
+		canOpenSingle := false
+		allArchives := len(cleaned) > 1
+		if len(cleaned) == 1 {
 			single := cleaned[0]
-			lower := strings.ToLower(single)
-			if strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
-				wb.ImportYAMLRulesFromPath(single)
-				return
-			}
 			if info, err := os.Stat(single); err == nil && !info.IsDir() && looksOpenableArchive(single) {
-				wb.OpenArchivePathAsync(single)
-				return
+				canOpenSingle = true
 			}
-		} else if !packAlreadyOpen && len(cleaned) > 1 {
-			allArchives := true
+			allArchives = canOpenSingle
+		} else {
 			for _, candidate := range cleaned {
 				info, err := os.Stat(candidate)
 				if err != nil || info.IsDir() || !looksOpenableArchive(candidate) {
@@ -708,13 +725,34 @@ func (wb *Workbench) HandleDroppedPaths(paths []string) {
 					break
 				}
 			}
-			if allArchives {
-				batchCopy := slices.Clone(cleaned)
-				wb.postUI(func() {
-					wb.OpenBatchArchiveModal(batchCopy)
-				})
+		}
+
+		if !packAlreadyOpen && hasArc {
+			dropPaths := slices.Clone(cleaned)
+			canOpen := canOpenSingle || (len(cleaned) > 1 && allArchives)
+			wb.postUI(func() {
+				wb.OpenDropChoiceModal(dropPaths, wb.CurrentDir.Peek(), canOpen)
+			})
+			return
+		}
+
+		if !packAlreadyOpen && len(cleaned) == 1 {
+			single := cleaned[0]
+			lower := strings.ToLower(single)
+			if strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
+				wb.ImportYAMLRulesFromPath(single)
 				return
 			}
+			if canOpenSingle {
+				wb.OpenArchivePathAsync(single)
+				return
+			}
+		} else if !packAlreadyOpen && len(cleaned) > 1 && allArchives {
+			batchCopy := slices.Clone(cleaned)
+			wb.postUI(func() {
+				wb.OpenBatchArchiveModal(batchCopy)
+			})
+			return
 		}
 
 		newItems := statPackSourceItems(cleaned)

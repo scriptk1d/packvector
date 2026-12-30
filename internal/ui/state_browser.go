@@ -58,17 +58,19 @@ type BrowserState struct {
 	navHistory []navLocation
 	navIndex   int
 
-	CurrentDir    *ui.Signal[string]
-	ExpandedDirs  *ui.Signal[map[string]bool]
-	FilterQuery   *ui.Signal[string]
-	SortBy        *ui.Signal[string]
-	SortDesc      *ui.Signal[bool]
-	SelectedRow   *ui.Signal[string]
-	SelectedRows  *ui.Signal[map[string]bool]
-	ColWidths     *ui.Signal[map[string]float32]
-	ColHidden     *ui.Signal[map[string]bool]
-	FocusedID     *ui.Signal[int]
-	CharsetChoice *ui.Signal[string]
+	CurrentDir      *ui.Signal[string]
+	ExpandedDirs    *ui.Signal[map[string]bool]
+	FilterQuery     *ui.Signal[string]
+	SortBy          *ui.Signal[string]
+	SortDesc        *ui.Signal[bool]
+	SelectedRow     *ui.Signal[string]
+	SelectedRows    *ui.Signal[map[string]bool]
+	SelectionAnchor *ui.Signal[string]
+	Marquee         *MarqueeController
+	ColWidths       *ui.Signal[map[string]float32]
+	ColHidden       *ui.Signal[map[string]bool]
+	FocusedID       *ui.Signal[int]
+	CharsetChoice   *ui.Signal[string]
 
 	RecentArchives *ui.Signal[[]RecentArchiveItem]
 
@@ -98,6 +100,8 @@ func newBrowserState(startView, cwd string, defCfg UserSettings) BrowserState {
 		SortDesc:          ui.NewSignal(false),
 		SelectedRow:       ui.NewSignal(""),
 		SelectedRows:      table.NewSelectedKeys(),
+		SelectionAnchor:   ui.NewSignal(""),
+		Marquee:           newMarqueeController(),
 		ColWidths:         table.NewColumnWidths(),
 		ColHidden:         ui.NewSignalFunc(map[string]bool{}, nil),
 		FocusedID:         ui.NewSignal(-1),
@@ -654,6 +658,9 @@ func (wb *Workbench) MoveSelectedBrowserRow(delta int, extend bool) bool {
 	}
 	target := rows[nextIdx]
 	wb.SelectedRow.Set(target.Key)
+	if !extend && target.Key != ParentNavRowKey {
+		wb.SelectionAnchor.Set(target.Key)
+	}
 	if extend {
 		curSel := wb.SelectedRows.Peek()
 		nextSel := make(map[string]bool, len(curSel)+2)
@@ -691,7 +698,9 @@ func (wb *Workbench) SelectEntryByPath(relPath string) {
 		parent = ""
 	}
 	wb.NavigateToDir(parent)
-	wb.SelectedRow.Set(fmt.Sprintf("id:%d", e.ID))
+	key := fmt.Sprintf("id:%d", e.ID)
+	wb.SelectedRow.Set(key)
+	wb.SelectionAnchor.Set(key)
 	wb.OpenPreviewForEntry(e.ID, false)
 }
 
@@ -708,6 +717,9 @@ func (wb *Workbench) SelectAllCurrentDirRows() int {
 		}
 	}
 	table.SetAllRowKeys(wb.SelectedRows, keys, true)
+	if len(keys) > 0 {
+		wb.SelectionAnchor.Set(keys[0])
+	}
 	return len(keys)
 }
 

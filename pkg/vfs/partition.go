@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode/utf16"
 )
 
 var gptSignature = []byte("EFI PART")
@@ -22,6 +23,7 @@ type PartitionSpan struct {
 	Size    int64
 	MBRType byte     // Non-zero for MBR/EBR partitions
 	GPTType [16]byte // Non-zero for GPT partitions
+	GPTName string   // Optional UTF-16LE partition name from GPT entry
 	APMType string   // Non-empty for Apple Partition Map (APM) partitions
 	APMName string   // Optional partition name from APM
 	IsGPT   bool
@@ -122,10 +124,29 @@ func parseGPTAtSectorSize(r io.ReaderAt, totalSize, sectorSize int64) []Partitio
 			Offset:  off,
 			Size:    sz,
 			GPTType: typeGUID,
+			GPTName: decodeGPTNameUTF16LE(ent[56:128]),
 			IsGPT:   true,
 		})
 	}
 	return spans
+}
+
+func decodeGPTNameUTF16LE(raw []byte) string {
+	if len(raw) < 2 {
+		return ""
+	}
+	u16 := make([]uint16, 0, len(raw)/2)
+	for i := 0; i+1 < len(raw); i += 2 {
+		v := binary.LittleEndian.Uint16(raw[i : i+2])
+		if v == 0 {
+			break
+		}
+		u16 = append(u16, v)
+	}
+	if len(u16) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(utf16.Decode(u16)))
 }
 
 func trimAPMCString(b []byte) string {

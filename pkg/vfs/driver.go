@@ -201,8 +201,17 @@ func (reg *Registry) ResolveDirectExtract(ctx context.Context, r io.ReaderAt, op
 	return dd, true
 }
 
-// Open probes all registered drivers in score order and opens the best-matching archive.
+// Open probes all registered drivers in score order and opens the best-matching archive or multi-partition disk image.
 func (reg *Registry) Open(ctx context.Context, r io.ReaderAt, opts OpenOptions) (ArchiveReader, error) {
+	if !opts.Salvage {
+		if mpr, matched, pErr := tryOpenPartitionedDisk(ctx, reg, r, opts); matched {
+			return mpr, pErr
+		}
+	}
+	return reg.openDirectMinScore(ctx, r, opts, 1)
+}
+
+func (reg *Registry) openDirectMinScore(ctx context.Context, r io.ReaderAt, opts OpenOptions, minScore int) (ArchiveReader, error) {
 	probe := BuildProbeContext(opts.Name, opts.Size, r)
 
 	type scored struct {
@@ -212,7 +221,7 @@ func (reg *Registry) Open(ctx context.Context, r io.ReaderAt, opts OpenOptions) 
 	var candidates []scored
 	for _, drv := range reg.Drivers() {
 		sc := drv.Probe(ctx, probe)
-		if sc > 0 {
+		if sc >= minScore {
 			candidates = append(candidates, scored{drv: drv, score: sc})
 		}
 	}

@@ -5,37 +5,35 @@ package ui
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/scriptk1d/nothing/badge"
 	"github.com/scriptk1d/nothing/icons"
+	"github.com/scriptk1d/nothing/input"
 
 	"github.com/scriptk1d/packvector/internal/engine"
-	"github.com/scriptk1d/packvector/internal/security"
-	"github.com/scriptk1d/packvector/pkg/recovery"
 	"github.com/scriptk1d/packvector/pkg/simd"
-	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
-// BenchRow holds one measured workload row displayed in the GUI Benchmark & SIMD modal.
+// BenchRow holds one formatted workload row displayed in the GUI Benchmark modal.
 type BenchRow struct {
+	Category   engine.BenchCategory
 	Label      string
+	Detail     string
 	PackStr    string
 	ExtractStr string
 	RatioStr   string
+	RateStr    string
+	AllocStr   string
 	ElapsedStr string
 }
 
-// OpenBenchModal opens the built-in multi-core + SIMD benchmark modal.
+// OpenBenchModal opens the multi-category performance benchmark modal.
 func (wb *Workbench) OpenBenchModal() {
 	wb.BenchModal.Set(true)
 	if len(wb.BenchRows.Peek()) == 0 && !wb.BenchRunning.Peek() {
@@ -43,18 +41,40 @@ func (wb *Workbench) OpenBenchModal() {
 	}
 }
 
-// TriggerRunBenchmark executes a non-blocking 16 MiB mixed-corpus + SIMD benchmark off the UI thread.
+// TriggerRunBenchmark runs engine.RunBenchmarkSuite off the UI thread covering all registered
+// stream codecs, containers, filesystems, security/recovery primitives, and hardware SIMD kernels.
 func (wb *Workbench) TriggerRunBenchmark() {
 	if wb.BenchRunning.Peek() {
 		return
 	}
 	wb.BenchRunning.Set(true)
 	wb.BenchRows.Set(nil)
+	wb.BenchProgress.Set(wb.tPeek("modal.bench.running"))
 
 	run := func() {
-		rows := executeGUIBenchmark(context.Background())
+		rep, err := engine.RunBenchmarkSuite(context.Background(), engine.BenchSuiteOptions{
+			CorpusMiB:   4,
+			Category:    engine.BenchCatAll,
+			IncludeSlow: false,
+			OnProgress: func(done, total int, cur string) {
+				if wb.MainWin != nil {
+					wb.postUI(func() {
+						wb.BenchProgress.Set(fmt.Sprintf("%s (%d/%d: %s)", wb.tPeek("modal.bench.running"), done, total, cur))
+					})
+				}
+			},
+		})
+		rows := formatBenchMetrics(rep.Metrics)
+		summary := ""
+		if err == nil {
+			summary = wb.tPeek("modal.bench.summary_fmt", len(rows), rep.CorpusMiB, rep.ElapsedMs)
+		} else {
+			summary = err.Error()
+		}
 		wb.postUI(func() {
+			wb.BenchLastReport.Set(rep)
 			wb.BenchRows.Set(rows)
+			wb.BenchProgress.Set(summary)
 			wb.BenchRunning.Set(false)
 		})
 	}
@@ -65,134 +85,76 @@ func (wb *Workbench) TriggerRunBenchmark() {
 	}
 }
 
-func executeGUIBenchmark(ctx context.Context) []BenchRow {
-	var rows []BenchRow
+func formatBenchMetrics(metrics []engine.BenchMetric) []BenchRow {
+	rows := make([]BenchRow, 0, len(metrics))
+	for _, m := range metrics {
+		packStr := "-"
+		extStr := "-"
+		ratioStr := "-"
+		rateStr := "-"
+		allocStr := "-"
 
-	// 1. L2-hot SIMD micro-kernels (64 MiB each)
-	const blk = 64 << 10
-	const iters = 1024
-	totalSIMD := float64(blk*iters) / (1 << 20)
-	low, high := simd.BuildGF256Tables(0x53)
-	dst := make([]byte, blk)
-	src := make([]byte, blk)
-	for i := range src {
-		src[i] = byte(i*37 + 13)
-	}
-
-	tGF := time.Now()
-	for range iters {
-		simd.MulAddGF256(dst, src, &low, &high)
-	}
-	dGF := time.Since(tGF)
-	rows = append(rows, BenchRow{
-		Label:      "Recovery Encoding (64 MiB)",
-		PackStr:    fmt.Sprintf("%.1f MiB/s", totalSIMD/max(dGF.Seconds(), 1e-6)),
-		ExtractStr: "-",
-		RatioStr:   "-",
-		ElapsedStr: fmt.Sprintf("%.1f ms", float64(dGF.Microseconds())/1000.0),
-	})
-
-	tScan := time.Now()
-	needle := []byte("powershell")
-	for range iters {
-		_ = simd.ContainsFoldASCII(src, needle)
-	}
-	dScan := time.Since(tScan)
-	rows = append(rows, BenchRow{
-		Label:      "Threat Content Scan (64 MiB)",
-		PackStr:    fmt.Sprintf("%.1f MiB/s", totalSIMD/max(dScan.Seconds(), 1e-6)),
-		ExtractStr: "-",
-		RatioStr:   "-",
-		ElapsedStr: fmt.Sprintf("%.1f ms", float64(dScan.Microseconds())/1000.0),
-	})
-
-	// 2. Real 8 MiB mixed-corpus archive pack/extract + Reed-Solomon recovery
-	tmp, err := os.MkdirTemp("", "packvector-uibench-*")
-	if err != nil {
-		return rows
-	}
-	defer os.RemoveAll(tmp)
-
-	srcDir := filepath.Join(tmp, "corpus")
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
-		return rows
-	}
-	const totalBytes int64 = 8 << 20
-	textTotal := (totalBytes * 70) / 100
-	binTotal := totalBytes - textTotal
-	perText := int(textTotal / 16)
-	seed := []byte("package packvector\n// Pure-Go SIMD accelerated archival & security inspection engine.\nfunc Process(dst, src []byte) { for i := range src { dst[i] ^= src[i] } }\n")
-	for i := range 16 {
-		buf := make([]byte, 0, perText+64)
-		for len(buf) < perText {
-			buf = append(buf, seed...)
-			buf = fmt.Appendf(buf, "// block-%02d-%d\n", i, len(buf))
+		if m.PackMBs > 0 {
+			packStr = fmt.Sprintf("%.1f MiB/s", m.PackMBs)
+		} else if m.Throughput > 0 {
+			packStr = fmt.Sprintf("%.1f MiB/s", m.Throughput)
 		}
-		_ = os.WriteFile(filepath.Join(srcDir, fmt.Sprintf("mod_%02d.go", i)), buf[:perText], 0o644)
-	}
-	binData := make([]byte, binTotal)
-	_, _ = rand.Read(binData)
-	_ = os.WriteFile(filepath.Join(srcDir, "payload.bin"), binData, 0o644)
-
-	totalMiB := float64(totalBytes) / (1 << 20)
-	benchFormat := func(label, outName string, wOpts vfs.WriteOptions) string {
-		arcPath := filepath.Join(tmp, outName)
-		t0 := time.Now()
-		if _, err := engine.ExecutePack(ctx, engine.PackJob{
-			OutputPath: arcPath,
-			Inputs:     []string{srcDir},
-			WriteOpts:  wOpts,
-		}); err != nil {
-			return ""
+		if m.ExtractMBs > 0 {
+			extStr = fmt.Sprintf("%.1f MiB/s", m.ExtractMBs)
 		}
-		dPack := time.Since(t0)
-		st, _ := os.Stat(arcPath)
-		ratio := 100.0
-		if st != nil {
-			ratio = float64(st.Size()) * 100.0 / float64(totalBytes)
+		if m.RatioPct > 0 {
+			ratioStr = fmt.Sprintf("%.1f%%", m.RatioPct)
 		}
-
-		extDir := filepath.Join(tmp, "ext-"+outName)
-		t1 := time.Now()
-		_, err := engine.ExecuteDirectFileExtract(ctx, arcPath, engine.DirectExtractJob{
-			BaseDestDir: extDir,
-			UseSmartDir: false,
-			Password:    vfs.StaticPassword(string(wOpts.Password)),
-			WriterOpts:  security.RootWriterOptions{FastOverwrite: true},
-		})
-		dExt := time.Since(t1)
-		_ = os.RemoveAll(extDir)
-		if err != nil {
-			return arcPath
-		}
-		rows = append(rows, BenchRow{
-			Label:      label,
-			PackStr:    fmt.Sprintf("%.1f MiB/s", totalMiB/max(dPack.Seconds(), 1e-6)),
-			ExtractStr: fmt.Sprintf("%.1f MiB/s", totalMiB/max(dExt.Seconds(), 1e-6)),
-			RatioStr:   fmt.Sprintf("%.1f%%", ratio),
-			ElapsedStr: fmt.Sprintf("%.1f ms", float64((dPack+dExt).Microseconds())/1000.0),
-		})
-		return arcPath
-	}
-
-	zstPath := benchFormat(".tar.zst (Zstd L3)", "b.tar.zst", vfs.WriteOptions{CodecID: "zstd", Level: 3})
-	benchFormat(".zip (Deflate L5)", "b.zip", vfs.WriteOptions{Level: 5})
-	if zstPath != "" {
-		if st, sErr := os.Stat(zstPath); sErr == nil && st.Size() > 0 {
-			t0 := time.Now()
-			if _, err := recovery.Create(ctx, zstPath, zstPath+".pvrec", recovery.CreateOptions{RedundancyPercent: 10}); err == nil {
-				dRec := time.Since(t0)
-				rows = append(rows, BenchRow{
-					Label:      "Recovery Record (.pvrec 10%)",
-					PackStr:    fmt.Sprintf("%.1f MiB/s", (float64(st.Size())/(1<<20))/max(dRec.Seconds(), 1e-6)),
-					ExtractStr: "-",
-					RatioStr:   "+10%",
-					ElapsedStr: fmt.Sprintf("%.1f ms", float64(dRec.Microseconds())/1000.0),
-				})
+		if m.FilesPerSec > 0 {
+			if m.FilesPerSec >= 1000 {
+				rateStr = fmt.Sprintf("%.1fk/s", m.FilesPerSec/1000.0)
+			} else {
+				rateStr = fmt.Sprintf("%.0f/s", m.FilesPerSec)
 			}
 		}
+		if m.AllocKiB > 0 {
+			if m.AllocKiB >= 1024 {
+				allocStr = fmt.Sprintf("%.1f MiB", float64(m.AllocKiB)/1024.0)
+			} else {
+				allocStr = fmt.Sprintf("%d KiB", m.AllocKiB)
+			}
+		}
+
+		rows = append(rows, BenchRow{
+			Category:   m.Category,
+			Label:      m.Name,
+			Detail:     m.Detail,
+			PackStr:    packStr,
+			ExtractStr: extStr,
+			RatioStr:   ratioStr,
+			RateStr:    rateStr,
+			AllocStr:   allocStr,
+			ElapsedStr: fmt.Sprintf("%.1f ms", m.ElapsedMs),
+		})
 	}
 	return rows
+}
+
+func (wb *Workbench) copyBenchMarkdownReport() {
+	rep := wb.BenchLastReport.Peek()
+	rows := wb.BenchRows.Peek()
+	cat := engine.NormalizeBenchCategory(wb.BenchCategory.Peek())
+	var b strings.Builder
+	fmt.Fprintf(&b, "# PackVector Benchmark (%s, %d threads, %s, %d MiB)\n\n",
+		rep.Arch, rep.CPUs, rep.SIMDBackend, rep.CorpusMiB)
+	b.WriteString("| Category | Workload | Pack / Speed | Extract | Ratio | Files/s | Alloc | Elapsed |\n")
+	b.WriteString("|---|---|---:|---:|---:|---:|---:|---:|\n")
+	count := 0
+	for _, r := range rows {
+		if cat != engine.BenchCatAll && r.Category != cat {
+			continue
+		}
+		count++
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			r.Category, r.Label, r.PackStr, r.ExtractStr, r.RatioStr, r.RateStr, r.AllocStr, r.ElapsedStr)
+	}
+	wb.CopyTextToClipboard("Benchmark Report", b.String())
+	_ = count
 }
 
 func (wb *Workbench) renderBenchModal() {
@@ -214,8 +176,8 @@ func (wb *Workbench) renderBenchModal() {
 				ui.Column().
 					OnClick(func() {}).
 					Style(
-						s.Width(680),
-						s.MaxWidth(s.Percent(94)),
+						s.Width(860),
+						s.MaxWidth(s.Percent(95)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
 						s.BorderWidth(1),
@@ -245,73 +207,113 @@ func (wb *Workbench) renderBenchModal() {
 							})
 						})
 
-						// Hardware & SIMD Summary Bar
+						// Hardware + Category Filter Strip
 						caps := simd.Capabilities()
 						ui.Row().Style(
-							s.Width(s.Fill), s.Padding(10, 16), s.Align(s.Center), s.Justify(s.SpaceBetween),
+							s.Width(s.Fill), s.Padding(8, 16), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8),
 							s.Background(s.Palette.Background), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
 						).Children(func() {
 							hwInfo := fmt.Sprintf("%s · %d threads · %d-bit vectors", caps.Arch, runtime.GOMAXPROCS(0), caps.VectorBits)
 							if len(caps.Features) > 0 {
 								hwInfo += " · " + strings.Join(caps.Features, ", ")
 							}
-							ui.Text(hwInfo).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-							tone := badge.ToneSuccess
-							if caps.VectorBits <= 64 {
-								tone = badge.ToneNeutral
-							}
-							badge.Pill(caps.PrimarySIMD, tone)
+							ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+								ui.Text(hwInfo).Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+								tone := badge.ToneSuccess
+								if caps.VectorBits <= 64 {
+									tone = badge.ToneNeutral
+								}
+								badge.Pill(caps.PrimarySIMD, tone)
+							})
+
+							renderSquareSegmented([]input.SegmentOption{
+								{Key: "all", Label: wb.tPeek("modal.bench.cat_all")},
+								{Key: "codec", Label: wb.tPeek("modal.bench.cat_codec")},
+								{Key: "container", Label: wb.tPeek("modal.bench.cat_container")},
+								{Key: "filesystem", Label: wb.tPeek("modal.bench.cat_filesystem")},
+								{Key: "security", Label: wb.tPeek("modal.bench.cat_security")},
+								{Key: "simd", Label: wb.tPeek("modal.bench.cat_simd")},
+							}, wb.BenchCategory, nil)
 						})
 
-						// Results table
-						ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(6)).Children(func() {
+						// Results table with all metrics
+						ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(4)).Children(func() {
 							ui.Row().Style(
 								s.Width(s.Fill), s.Padding(6, 10), s.Gap(8),
 								s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 							).Children(func() {
-								ui.Text(wb.tPeek("modal.bench.col_workload")).Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-								ui.Text(wb.tPeek("modal.bench.col_pack")).Style(s.Width(118), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-								ui.Text(wb.tPeek("modal.bench.col_extract")).Style(s.Width(112), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-								ui.Text(wb.tPeek("modal.bench.col_ratio")).Style(s.Width(64), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-								ui.Text(wb.tPeek("modal.bench.col_time")).Style(s.Width(72), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_workload")).Style(s.Grow(1), s.MinWidth(180), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_pack")).Style(s.Width(96), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_extract")).Style(s.Width(92), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_ratio")).Style(s.Width(58), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_files_s")).Style(s.Width(68), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_alloc")).Style(s.Width(72), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_time")).Style(s.Width(68), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 							})
 
-							ui.Dynamic(func() {
-								if wb.BenchRunning.Get() {
-									ui.Box().Style(s.Width(s.Fill), s.Padding(24, 12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-										ui.Text(wb.tPeek("modal.bench.running")).Style(s.FontSize(11.5), s.TextColor(s.Palette.Accent))
+							ui.Box().Style(s.Width(s.Fill), s.Height(360), s.Overflow(s.Scroll)).Children(func() {
+								ui.Dynamic(func() {
+									if wb.BenchRunning.Get() {
+										prog := wb.BenchProgress.Get()
+										ui.Box().Style(s.Width(s.Fill), s.Padding(36, 12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+											ui.Text(prog).Style(s.FontSize(11.5), s.TextColor(s.Palette.Accent))
+										})
+										return
+									}
+									cat := engine.NormalizeBenchCategory(wb.BenchCategory.Get())
+									rows := wb.BenchRows.Get()
+									ui.Column().Style(s.Width(s.Fill)).Children(func() {
+										for _, r := range rows {
+											if cat != engine.BenchCatAll && r.Category != cat {
+												continue
+											}
+											ui.Row().Style(
+												s.Width(s.Fill), s.Padding(6, 10), s.Gap(8), s.Align(s.Center),
+												s.Background(s.Palette.Background),
+												s.BorderWidth(0, 1, 1, 1), s.BorderColor(s.Palette.Border),
+											).Children(func() {
+												ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(1)).Children(func() {
+													ui.Text(r.Label).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+													if r.Detail != "" {
+														ui.Text(string(r.Category)+" · "+r.Detail).Style(s.Font("monospace"), s.FontSize(9), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+													}
+												})
+												ui.Text(r.PackStr).Style(s.Width(96), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent))
+												ui.Text(r.ExtractStr).Style(s.Width(92), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Text))
+												ui.Text(r.RatioStr).Style(s.Width(58), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+												ui.Text(r.RateStr).Style(s.Width(68), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+												ui.Text(r.AllocStr).Style(s.Width(72), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+												ui.Text(r.ElapsedStr).Style(s.Width(68), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+											})
+										}
 									})
-									return
-								}
-								rows := wb.BenchRows.Get()
-								for _, r := range rows {
-									ui.Row().Style(
-										s.Width(s.Fill), s.Padding(7, 10), s.Gap(8),
-										s.Background(s.Palette.Background),
-										s.BorderWidth(0, 1, 1, 1), s.BorderColor(s.Palette.Border),
-									).Children(func() {
-										ui.Text(r.Label).Style(s.Grow(1), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-										ui.Text(r.PackStr).Style(s.Width(118), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Accent))
-										ui.Text(r.ExtractStr).Style(s.Width(112), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.Text))
-										ui.Text(r.RatioStr).Style(s.Width(64), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-										ui.Text(r.ElapsedStr).Style(s.Width(72), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-									})
-								}
+								})
 							})
 						})
 
 						// Footer
 						ui.Row().Style(
-							s.Width(s.Fill), s.Padding(10, 16), s.Align(s.Center), s.Justify(s.End), s.Gap(8),
+							s.Width(s.Fill), s.Padding(10, 16), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8),
 							s.Background(s.Palette.Background), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border),
 						).Children(func() {
-							renderSquareToolbarButton(wb.tPeek("modal.close"), wb.tPeek("modal.close"), nil, false, func() {
-								if !wb.BenchRunning.Peek() {
-									wb.BenchModal.Set(false)
-								}
+							ui.Dynamic(func() {
+								ui.Text(wb.BenchProgress.Get()).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 							})
-							renderSquareToolbarButton(wb.tPeek("modal.bench.btn_rerun"), wb.tPeek("modal.bench.btn_rerun"), icons.Cpu, true, func() {
-								wb.TriggerRunBenchmark()
+							ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+								renderSquareToolbarButton(wb.tPeek("modal.bench.copy_report"), wb.tPeek("modal.bench.copy_report"), icons.Copy, false, func() {
+									wb.copyBenchMarkdownReport()
+								})
+								renderSquareToolbarButton(wb.tPeek("modal.close"), wb.tPeek("modal.close"), nil, false, func() {
+									if !wb.BenchRunning.Peek() {
+										wb.BenchModal.Set(false)
+									}
+								})
+								ui.Dynamic(func() {
+									running := wb.BenchRunning.Get()
+									renderSquareToolbarButtonState(wb.tPeek("modal.bench.btn_rerun"), wb.tPeek("modal.bench.btn_rerun"), icons.Cpu, true, running, func() {
+										wb.TriggerRunBenchmark()
+									})
+								})
 							})
 						})
 					})

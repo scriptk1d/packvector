@@ -17,11 +17,12 @@ import (
 )
 
 type previewModeTab struct {
-	Key     string
-	Label   string
-	Tooltip string
-	Active  bool
-	OnClick func()
+	Key      string
+	Label    string
+	Tooltip  string
+	Active   bool
+	Disabled bool
+	OnClick  func()
 }
 
 // renderInlinePreviewPane renders the unified, square-cornered, full-bleed Zero-Extract Preview Inspector.
@@ -187,9 +188,16 @@ func (wb *Workbench) renderPreviewCommandBar() {
 						tCopy := tab
 						bg := s.Palette.Background
 						fg := s.Palette.TextMuted
+						hoverStyle := s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text))
+						cursor := s.CursorPointer
+						opacity := float32(1)
 						if tCopy.Active {
 							bg = s.Palette.Accent
 							fg = s.Hex("#ffffff")
+						} else if tCopy.Disabled {
+							hoverStyle = s.Opacity(0.45)
+							cursor = s.CursorDefault
+							opacity = 0.45
 						}
 						leftBorder := float32(0)
 						if i > 0 {
@@ -198,6 +206,7 @@ func (wb *Workbench) renderPreviewCommandBar() {
 						ui.ButtonBase().
 							Label("Preview Mode: "+tCopy.Key).
 							Tooltip(tCopy.Tooltip).
+							Disabled(tCopy.Disabled).
 							OnClick(tCopy.OnClick).
 							Style(
 								s.Height(22),
@@ -209,8 +218,9 @@ func (wb *Workbench) renderPreviewCommandBar() {
 								s.TextColor(fg),
 								s.BorderWidth(0, 0, 0, leftBorder),
 								s.BorderColor(s.Palette.BorderStrong),
-								s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
-								s.Cursor(s.CursorPointer),
+								hoverStyle,
+								s.Opacity(opacity),
+								s.Cursor(cursor),
 								s.Shrink(0),
 							).
 							Children(func() {
@@ -250,6 +260,8 @@ func (wb *Workbench) buildPreviewModeTabs(e vfs.Entry, kind PreviewKind) []previ
 			isKnownBin = true
 		}
 	}
+
+	writable, _, _ := wb.Session.CanMutateInPlace()
 
 	switch {
 	case isRichDoc:
@@ -293,11 +305,12 @@ func (wb *Workbench) buildPreviewModeTabs(e vfs.Entry, kind PreviewKind) []previ
 				OnClick: func() { wb.LoadPreviewSourceAsync(id) },
 			},
 			{
-				Key:     "Edit",
-				Label:   wb.tPeek("preview.mode.edit"),
-				Tooltip: wb.tPeek("preview.mode.edit"),
-				Active:  kind == PreviewEdit,
-				OnClick: func() { wb.LoadPreviewEditAsync(id) },
+				Key:      "Edit",
+				Label:    wb.tPeek("preview.mode.edit"),
+				Tooltip:  wb.tPeek("preview.mode.edit"),
+				Active:   kind == PreviewEdit,
+				Disabled: !writable,
+				OnClick:  func() { wb.LoadPreviewEditAsync(id) },
 			},
 			{
 				Key:     "Hex",
@@ -341,11 +354,12 @@ func (wb *Workbench) buildPreviewModeTabs(e vfs.Entry, kind PreviewKind) []previ
 				OnClick: func() { wb.LoadPreviewSourceAsync(id) },
 			},
 			{
-				Key:     "Edit",
-				Label:   wb.tPeek("preview.mode.edit"),
-				Tooltip: "Edit file in memory and save directly back into archive (Ctrl+S)",
-				Active:  kind == PreviewEdit,
-				OnClick: func() { wb.LoadPreviewEditAsync(id) },
+				Key:      "Edit",
+				Label:    wb.tPeek("preview.mode.edit"),
+				Tooltip:  "Edit file in memory and save directly back into archive (Ctrl+S)",
+				Active:   kind == PreviewEdit,
+				Disabled: !writable,
+				OnClick:  func() { wb.LoadPreviewEditAsync(id) },
 			},
 			{
 				Key:     "Hex",
@@ -372,11 +386,12 @@ func (wb *Workbench) buildPreviewModeTabs(e vfs.Entry, kind PreviewKind) []previ
 				OnClick: func() { wb.LoadPreviewSourceAsync(id) },
 			},
 			{
-				Key:     "Edit",
-				Label:   wb.tPeek("preview.mode.edit"),
-				Tooltip: "Edit JSON in memory and save directly back into archive (Ctrl+S)",
-				Active:  kind == PreviewEdit,
-				OnClick: func() { wb.LoadPreviewEditAsync(id) },
+				Key:      "Edit",
+				Label:    wb.tPeek("preview.mode.edit"),
+				Tooltip:  "Edit JSON in memory and save directly back into archive (Ctrl+S)",
+				Active:   kind == PreviewEdit,
+				Disabled: !writable,
+				OnClick:  func() { wb.LoadPreviewEditAsync(id) },
 			},
 			{
 				Key:     "Hex",
@@ -413,11 +428,12 @@ func (wb *Workbench) buildPreviewModeTabs(e vfs.Entry, kind PreviewKind) []previ
 				OnClick: func() { wb.LoadPreviewAsync(id) },
 			},
 			{
-				Key:     "Edit",
-				Label:   wb.tPeek("preview.mode.edit"),
-				Tooltip: "Edit file in memory and save directly back into archive (Ctrl+S)",
-				Active:  kind == PreviewEdit,
-				OnClick: func() { wb.LoadPreviewEditAsync(id) },
+				Key:      "Edit",
+				Label:    wb.tPeek("preview.mode.edit"),
+				Tooltip:  "Edit file in memory and save directly back into archive (Ctrl+S)",
+				Active:   kind == PreviewEdit,
+				Disabled: !writable,
+				OnClick:  func() { wb.LoadPreviewEditAsync(id) },
 			},
 			{
 				Key:     "Hex",

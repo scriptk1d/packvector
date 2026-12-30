@@ -13,8 +13,19 @@ import (
 )
 
 // BuildSFXStub returns a self-extracting executable prefix matching target ("windows" PE32+
-// for .exe outputs, or "posix" shell script for .sh/.run/.sfx).
+// for .exe outputs, or "posix" shell script for .sh/.run/.sfx) for ZIP payloads.
 func BuildSFXStub(target, outputPath, banner string) []byte {
+	return BuildSFXStubForFormat("zip", target, outputPath, banner)
+}
+
+// BuildSFXStubForFormat returns a self-extracting executable prefix for formatID ("zip" or "7z")
+// matching target ("windows" PE32+ for .exe outputs, or "posix" shell script for .sh/.run/.sfx).
+func BuildSFXStubForFormat(formatID, target, outputPath, banner string) []byte {
+	fid := strings.ToLower(strings.TrimSpace(formatID))
+	switch fid {
+	case "sevenz", "7zip":
+		fid = "7z"
+	}
 	t := strings.ToLower(strings.TrimSpace(target))
 	if t == "" || t == "auto" {
 		if strings.EqualFold(filepath.Ext(outputPath), ".exe") {
@@ -24,7 +35,10 @@ func BuildSFXStub(target, outputPath, banner string) []byte {
 		}
 	}
 	if t == "windows" || t == "pe" || t == "win64" || t == "exe" {
-		return buildWindowsPESFXStub(banner)
+		return buildWindowsPESFXStubForFormat(fid, banner)
+	}
+	if fid == "7z" {
+		return []byte(buildPOSIX7zSFXStub(banner))
 	}
 	return []byte(buildPOSIXSFXStub(banner))
 }
@@ -100,10 +114,68 @@ exit 1
 `
 }
 
-// buildWindowsPESFXStub synthesizes a self-contained 64-bit Windows PE32+ (.exe) header + .text + .rdata
+func buildPOSIX7zSFXStub(banner string) string {
+	cleanBanner := strings.ReplaceAll(strings.ReplaceAll(banner, "\r", " "), "\n", " ")
+	var echoLine string
+	if cleanBanner != "" {
+		cleanBanner = strings.ReplaceAll(cleanBanner, "'", "")
+		echoLine = fmt.Sprintf("printf '%%s\\n' '%s'\n", cleanBanner)
+	}
+	return "#!/bin/sh\nset -eu\n" + echoLine +
+		`TARGET="."
+LIST_ONLY=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      printf 'Usage: %s [-l|--list] [-d|--dir DIR]\n' "$0"
+      exit 0
+      ;;
+    -l|--list)
+      LIST_ONLY=1
+      shift
+      ;;
+    -d|--dir)
+      shift
+      [ "$#" -gt 0 ] || { printf 'error: missing directory for -d\n' >&2; exit 2; }
+      TARGET="$1"
+      shift
+      ;;
+    --dir=*)
+      TARGET="${1#--dir=}"
+      shift
+      ;;
+    *)
+      TARGET="$1"
+      shift
+      ;;
+  esac
+done
+if command -v packvector >/dev/null 2>&1; then
+  if [ "$LIST_ONLY" -eq 1 ]; then
+    exec packvector l "$0"
+  fi
+  mkdir -p "$TARGET"
+  exec packvector x -o "$TARGET" "$0"
+fi
+for sz_bin in 7zz 7z 7za; do
+  if command -v "$sz_bin" >/dev/null 2>&1; then
+    if [ "$LIST_ONLY" -eq 1 ]; then
+      exec "$sz_bin" l "$0"
+    fi
+    mkdir -p "$TARGET"
+    exec "$sz_bin" x -y -o"$TARGET" "$0"
+  fi
+done
+printf 'error: packvector, 7zz, 7z, or 7za is required to run this self-extracting 7z archive\n' >&2
+exit 1
+# PACKVECTOR_7Z_PAYLOAD_BELOW
+`
+}
+
+// buildWindowsPESFXStubForFormat synthesizes a self-contained 64-bit Windows PE32+ (.exe) header + .text + .rdata
 // stub (2048 bytes, FileAlignment 0x200) that locates its own path via GetModuleFileNameW and spawns
-// PowerShell ZIP extraction on the appended ZIP overlay while keeping PE32+ import tables valid.
-func buildWindowsPESFXStub(banner string) []byte {
+// PowerShell ZIP extraction or cmd/7z extraction on the appended archive overlay while keeping PE32+ import tables valid.
+func buildWindowsPESFXStubForFormat(formatID, banner string) []byte {
 	const (
 		fileAlign   = 0x200
 		sectAlign   = 0x1000
@@ -120,7 +192,7 @@ func buildWindowsPESFXStub(banner string) []byte {
 
 	img := make([]byte, totalSize)
 
-	// 1. Build .rdata (Imports from KERNEL32.dll + env var + PowerShell extraction command).
+	// 1. Build .rdata (Imports from KERNEL32.dll + env var + extraction command).
 	rdata := img[dataFileOff : dataFileOff+dataRawSize]
 	// Offsets within .rdata:
 	// 0x00..0x27: IMAGE_IMPORT_DESCRIPTOR[0] (20B) + zero terminator (20B)
@@ -167,23 +239,46 @@ func buildWindowsPESFXStub(banner string) []byte {
 	copy(rdata[envNameOff:], envBytes)
 	cur += len(envBytes)
 
-	cleanBanner := strings.NewReplacer("\r", " ", "\n", " ", "\"", "", "'", "", "`", "", "$", "").Replace(strings.TrimSpace(banner))
-	if len(cleanBanner) > 120 {
-		cleanBanner = cleanBanner[:120]
+	var cmdStr string
+	if formatID == "7z" {
+		cleanBanner := strings.NewReplacer(
+			"\r", " ", "\n", " ", "\"", "", "'", "", "`", "", "$", "",
+			"&", "", "|", "", ">", "", "<", "", "(", "", ")", "", "%", "", "^", "", "!", "",
+		).Replace(strings.TrimSpace(banner))
+		if len(cleanBanner) > 100 {
+			cleanBanner = cleanBanner[:100]
+		}
+		echoCmd := ""
+		if cleanBanner != "" {
+			echoCmd = fmt.Sprintf("echo %s&", cleanBanner)
+		}
+		cmdStr = fmt.Sprintf(
+			`cmd.exe /c %s(packvector x -o . "%%PV_SFX_EXE%%" 2>nul||7z x -y "%%PV_SFX_EXE%%" 2>nul||"%%ProgramFiles%%\7-Zip\7z.exe" x -y "%%PV_SFX_EXE%%")`,
+			echoCmd,
+		)
+	} else {
+		cleanBanner := strings.NewReplacer("\r", " ", "\n", " ", "\"", "", "'", "", "`", "", "$", "").Replace(strings.TrimSpace(banner))
+		if len(cleanBanner) > 120 {
+			cleanBanner = cleanBanner[:120]
+		}
+		psBanner := ""
+		if cleanBanner != "" {
+			psBanner = fmt.Sprintf("Write-Host '%s';", cleanBanner)
+		}
+		cmdStr = fmt.Sprintf(
+			"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"%sAdd-Type -AssemblyName System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($env:PV_SFX_EXE,'.',$true)\"",
+			psBanner,
+		)
 	}
-	psBanner := ""
-	if cleanBanner != "" {
-		psBanner = fmt.Sprintf("Write-Host '%s';", cleanBanner)
-	}
-	psCmd := fmt.Sprintf(
-		"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"%sAdd-Type -AssemblyName System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($env:PV_SFX_EXE,'.',$true)\"",
-		psBanner,
-	)
-	cmdBytes := encodeUTF16LEZ(psCmd)
+	cmdBytes := encodeUTF16LEZ(cmdStr)
 	cmdLineOff := cur
 	if cmdLineOff+len(cmdBytes) > len(rdata) {
-		psCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Add-Type -A System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($env:PV_SFX_EXE,'.',$true)\""
-		cmdBytes = encodeUTF16LEZ(psCmd)
+		if formatID == "7z" {
+			cmdStr = `cmd.exe /c (packvector x -o . "%PV_SFX_EXE%"||7z x -y "%PV_SFX_EXE%")`
+		} else {
+			cmdStr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Add-Type -A System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($env:PV_SFX_EXE,'.',$true)\""
+		}
+		cmdBytes = encodeUTF16LEZ(cmdStr)
 	}
 	copy(rdata[cmdLineOff:], cmdBytes)
 

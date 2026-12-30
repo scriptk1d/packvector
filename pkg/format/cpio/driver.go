@@ -54,6 +54,7 @@ var cpioCompoundExts = []struct {
 	{".cpio.gz", "gzip"},
 	{".cpio.gzip", "gzip"},
 	{".cpio.xz", "xz"},
+	{".cpio.lz", "lzip"},
 	{".cpio.lzma", "lzma"},
 	{".cpio.lz4", "lz4"},
 	{".cpio.bz2", "bzip2"},

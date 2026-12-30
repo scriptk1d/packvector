@@ -5,6 +5,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -62,13 +63,7 @@ func checkLayerWritable(hintPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 			return false, caps.FormatID, fmt.Sprintf("wrapped %s disk/app container cannot be modified in-place (use Convert / Encrypt to export as a standalone archive or image)", strings.ToUpper(strings.TrimPrefix(wrappedExt, ".")))
 		}
 	}
-	baseFmt, wOpts := inferRewriteFormat(hintPath, caps, entries)
-	if baseFmt != "7z" && baseFmt != "zip" {
-		switch strings.ToLower(wOpts.CodecID) {
-		case "lz", "lzip":
-			return false, caps.FormatID, fmt.Sprintf("%s uses read-only %s compression (use Convert / Encrypt to save as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID), strings.ToUpper(wOpts.CodecID))
-		}
-	}
+	baseFmt, _ := inferRewriteFormat(hintPath, caps, entries)
 	if baseFmt != "" && baseFmt != "rawstream" {
 		if drv, ok := vfs.DefaultRegistry.Driver(baseFmt); ok {
 			if wc, writable := drv.WriterCaps(); writable && wc.FormatID != "" {
@@ -291,28 +286,105 @@ func rewriteLayerToFile(
 
 	if len(keepIDs) > 0 {
 		rawCopier, canRawCopy := aw.(vfs.RawEntryCopier)
-		if allowRawCopy && canRawCopy {
+		solidCopier, canSolidCopy := aw.(vfs.SolidFolderCopier)
+		if allowRawCopy && (canRawCopy || canSolidCopy) {
+			handled := make([]bool, len(keepIDs))
+			if canSolidCopy && wOpts.Solid {
+				srcEntries := reader.Entries()
+				entryByID := make(map[vfs.EntryID]vfs.Entry, len(srcEntries))
+				for i := range srcEntries {
+					entryByID[srcEntries[i].ID] = srcEntries[i]
+				}
+				var emptyIdxs []int
+				groupsByStream := make(map[int32][]int)
+				for i, id := range keepIDs {
+					ent, ok := entryByID[id]
+					if !ok {
+						continue
+					}
+					if ent.IsDir() || ent.UncompressedSize == 0 {
+						emptyIdxs = append(emptyIdxs, i)
+					} else if ent.StreamID >= 0 {
+						groupsByStream[ent.StreamID] = append(groupsByStream[ent.StreamID], i)
+					}
+				}
+				copyGroup := func(idxs []int, label string) error {
+					if len(idxs) == 0 {
+						return nil
+					}
+					grpIDs := make([]vfs.EntryID, len(idxs))
+					grpHdrs := make([]vfs.EntryHeader, len(idxs))
+					for k, idx := range idxs {
+						grpIDs[k] = keepIDs[idx]
+						grpHdrs[k] = keepHdrs[idx]
+					}
+					copied, rawB, sErr := solidCopier.CopySolidGroupRaw(ctx, reader, grpIDs, grpHdrs)
+					if sErr != nil {
+						return sErr
+					}
+					if copied {
+						for _, idx := range idxs {
+							handled[idx] = true
+						}
+						if onProg != nil {
+							sink.addProgress(rawB, int64(len(idxs)), label)
+						} else {
+							sink.addProgress(rawB, int64(len(idxs)), "")
+						}
+					}
+					return nil
+				}
+				if err := copyGroup(emptyIdxs, "Copying directories & empty entries..."); err != nil {
+					_ = aw.Close()
+					return err
+				}
+				streamIDs := make([]int32, 0, len(groupsByStream))
+				for sid := range groupsByStream {
+					streamIDs = append(streamIDs, sid)
+				}
+				slices.Sort(streamIDs)
+				for _, sid := range streamIDs {
+					if err := ctx.Err(); err != nil {
+						_ = aw.Close()
+						return err
+					}
+					idxs := groupsByStream[sid]
+					slices.SortFunc(idxs, func(a, b int) int {
+						return cmp.Compare(keepIDs[a], keepIDs[b])
+					})
+					if err := copyGroup(idxs, fmt.Sprintf("Raw-copying solid block (%d files)...", len(idxs))); err != nil {
+						_ = aw.Close()
+						return err
+					}
+				}
+			}
+
 			var fallbackIDs []vfs.EntryID
 			for i, id := range keepIDs {
+				if handled[i] {
+					continue
+				}
 				if err := ctx.Err(); err != nil {
 					_ = aw.Close()
 					return err
 				}
-				hdr := keepHdrs[i]
-				copied, rawB, rErr := rawCopier.CopyEntryRaw(ctx, reader, id, hdr)
-				if rErr != nil {
-					_ = aw.Close()
-					return rErr
-				}
-				if copied {
-					if onProg != nil {
-						sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
-					} else {
-						sink.addProgress(rawB, 1, "")
+				if canRawCopy {
+					hdr := keepHdrs[i]
+					copied, rawB, rErr := rawCopier.CopyEntryRaw(ctx, reader, id, hdr)
+					if rErr != nil {
+						_ = aw.Close()
+						return rErr
 					}
-				} else {
-					fallbackIDs = append(fallbackIDs, id)
+					if copied {
+						if onProg != nil {
+							sink.addProgress(rawB, 1, "Raw-copying "+path.Base(strings.TrimSuffix(hdr.Path, "/"))+"...")
+						} else {
+							sink.addProgress(rawB, 1, "")
+						}
+						continue
+					}
 				}
+				fallbackIDs = append(fallbackIDs, id)
 			}
 			if len(fallbackIDs) > 0 {
 				ensureHdrMap()

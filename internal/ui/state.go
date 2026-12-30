@@ -314,6 +314,7 @@ func (wb *Workbench) AnyModalOpen() bool {
 		wb.DiffModal.Peek() ||
 		wb.RecoveryModal.Peek() ||
 		wb.BenchModal.Peek() ||
+		wb.DropChoiceModal.Peek() ||
 		wb.AboutModal.Peek() ||
 		wb.Updater.PackagePickerOpen.Peek() ||
 		wb.Updater.RestartModalOpen.Peek() ||

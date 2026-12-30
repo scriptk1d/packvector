@@ -10,6 +10,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -37,7 +38,9 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/codec/deflate"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lz4"
+	_ "github.com/scriptk1d/packvector/pkg/codec/lzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lzw"
+	_ "github.com/scriptk1d/packvector/pkg/codec/pbzx"
 	_ "github.com/scriptk1d/packvector/pkg/codec/s2"
 	_ "github.com/scriptk1d/packvector/pkg/codec/xz"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
@@ -222,12 +225,18 @@ func TestCleanStartupComposablePanelsAndNestedDrill(t *testing.T) {
 		t.Fatalf("expected CurrentDir=bundles, got %q", wb.CurrentDir.Peek())
 	}
 
-	// Verify Pack modal has ZERO manual file-path text fields and accepts dropped folders cleanly.
+	// Verify dropping onto an already-open archive asks Add to Current vs Create New Archive,
+	// and picking Create New Archive opens the visual Pack modal with queued folders cleanly.
 	wb.HandleDroppedPaths([]string{tmpDir})
 	tester.Frame()
-	if !wb.PackModal.Peek() || len(wb.PackSources.Peek()) != 1 {
-		t.Fatalf("expected dropping directory to open visual Pack modal with 1 queued source, got open=%v sources=%d",
-			wb.PackModal.Peek(), len(wb.PackSources.Peek()))
+	if !wb.DropChoiceModal.Peek() {
+		t.Fatal("expected dropping directory while archive is open to show DropChoiceModal")
+	}
+	pointerClickText(t, tester, "Create New Archive...")
+	tester.Frame()
+	if wb.DropChoiceModal.Peek() || !wb.PackModal.Peek() || len(wb.PackSources.Peek()) != 1 {
+		t.Fatalf("expected Create New Archive to open visual Pack modal with 1 queued source, got drop=%v pack=%v sources=%d",
+			wb.DropChoiceModal.Peek(), wb.PackModal.Peek(), len(wb.PackSources.Peek()))
 	}
 	pointerClickText(t, tester, "Cancel")
 	if wb.PackModal.Peek() {
@@ -1530,8 +1539,13 @@ func TestCommercialModalsPasswordBookBatchEntryPropsExtractGrepCleanJunk(t *test
 	})
 	wb.HandleDroppedPaths([]string{z1, z2})
 	tester.Frame()
-	if !wb.BatchModal.Peek() {
-		t.Fatalf("expected multi-archive drop to open BatchModal")
+	if !wb.DropChoiceModal.Peek() {
+		t.Fatalf("expected multi-archive drop while archive is open to show DropChoiceModal")
+	}
+	pointerClickText(t, tester, "Batch Extract Archives...")
+	tester.Frame()
+	if wb.DropChoiceModal.Peek() || !wb.BatchModal.Peek() {
+		t.Fatalf("expected choosing Batch Extract Archives to open BatchModal")
 	}
 	wb.ExecuteBatchTestIntegrity()
 	wb.BatchModal.Set(false)
@@ -2007,5 +2021,637 @@ func TestTitleBarTrafficLightInsetAndOSControls(t *testing.T) {
 	}
 	if !tester.DragRegionAt(ui.Point{X: 800, Y: 18}) {
 		t.Fatal("expected TitleBar OS drag region active under macOS traffic-light height")
+	}
+}
+
+func TestUI7zSFXConvertRecoveryAndBatchRenameModal(t *testing.T) {
+	sampleZip, err := pvui.BuildSampleWorkspaceArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	zipPath := filepath.Join(tmpDir, "editable.zip")
+	if err := os.WriteFile(zipPath, sampleZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	if err := wb.Session.OpenRootFile(t.Context(), zipPath, nil); err != nil {
+		t.Fatalf("open writable zip: %v", err)
+	}
+	wb.ArchiveEpoch.Update(func(v uint64) uint64 { return v + 1 })
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Pack modal: selecting "7z" reveals SFX switch and toggling SFX ON reveals target + banner options.
+	wb.PackPreset.Set("7z")
+	wb.PackCreateSFX.Set(false)
+	wb.PackModal.Set(true)
+	tester.Frame()
+	if _, ok := tester.Find("SFX"); !ok {
+		t.Fatal("expected SFX switch visible in Pack modal when 7z format is selected")
+	}
+	if err := tester.Click("SFX"); err != nil {
+		t.Fatalf("click Pack SFX switch: %v", err)
+	}
+	tester.Frame()
+	if !wb.PackCreateSFX.Peek() {
+		t.Fatal("expected PackCreateSFX enabled after clicking SFX switch")
+	}
+	if _, ok := tester.Find(i18n.T(i18n.LangEN, "pack.sfx_target")); !ok {
+		t.Fatal("expected SFX target selector after enabling 7z SFX in Pack modal")
+	}
+	wb.PackCreateSFX.Set(false)
+	wb.PackModal.Set(false)
+	tester.Frame()
+
+	// 2. Convert modal: hides file-only options during in-place mode, then shows .pvrec and SFX toggles for zip and 7z file output.
+	wb.OpenEncryptConvertModal(false)
+	tester.Frame()
+	pvrecLbl := i18n.T(i18n.LangEN, "pack.create_pvrec")
+	if wb.EncryptInPlace.Peek() {
+		if _, ok := tester.Find(pvrecLbl); ok {
+			t.Fatal("expected .pvrec toggle hidden while InPlace mode is active")
+		}
+		wb.EncryptInPlace.Set(false)
+		tester.Frame()
+	}
+	if _, ok := tester.Find(pvrecLbl); !ok {
+		t.Fatalf("expected %q toggle in Convert modal", pvrecLbl)
+	}
+	wb.EncryptFormat.Set("tar.zst")
+	tester.Frame()
+	if _, ok := tester.Find("SFX"); ok {
+		t.Fatal("expected SFX switch hidden for tar.zst in Convert modal")
+	}
+
+	wb.EncryptFormat.Set("zip")
+	tester.Frame()
+	if _, ok := tester.Find("SFX"); !ok {
+		t.Fatalf("expected SFX switch visible for zip in Convert modal (fmt=%q split=%q texts=%v)", wb.EncryptFormat.Peek(), wb.EncryptSplitSize.Peek(), tester.Texts())
+	}
+
+	wb.EncryptFormat.Set("7z")
+	tester.Frame()
+	if _, ok := tester.Find("SFX"); !ok {
+		t.Fatal("expected SFX switch visible for 7z in Convert modal")
+	}
+	if err := tester.Click("SFX"); err != nil {
+		t.Fatalf("click Convert SFX switch: %v", err)
+	}
+	tester.Frame()
+	if !wb.EncryptCreateSFX.Peek() {
+		t.Fatal("expected EncryptCreateSFX enabled after clicking SFX switch")
+	}
+	if _, ok := tester.Find(i18n.T(i18n.LangEN, "pack.sfx_target")); !ok {
+		t.Fatal("expected SFX target options in Convert modal when 7z SFX is enabled")
+	}
+
+	outSFX := filepath.Join(tmpDir, "converted.7z.sh")
+	wb.EncryptSFXTarget.Set("posix")
+	wb.EncryptSFXBanner.Set("UI 7z SFX Banner")
+	wb.EncryptCreateRecovery.Set(true)
+	wb.PickSaveArchive = func(string) (string, error) {
+		return outSFX, nil
+	}
+	wb.ExecuteEncryptConvertWithOptions()
+	tester.Frame()
+
+	rawSFX, err := os.ReadFile(outSFX)
+	if err != nil {
+		t.Fatalf("read converted 7z SFX: %v", err)
+	}
+	if !strings.Contains(string(rawSFX), "PACKVECTOR_7Z_PAYLOAD_BELOW") || !strings.Contains(string(rawSFX), "UI 7z SFX Banner") {
+		t.Fatal("expected converted 7z POSIX SFX stub and banner in output")
+	}
+	if st, err := os.Stat(outSFX + ".pvrec"); err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty .pvrec recovery sidecar alongside converted 7z SFX: %v", err)
+	}
+
+	// Verify converted 7z SFX archive opens cleanly in PackVector.
+	checkWB := pvui.NewWorkbench("", pvui.ViewBrowser)
+	checkWB.ToastTTL = 0
+	defer checkWB.Close()
+	if err := checkWB.Session.OpenRootFile(t.Context(), outSFX, nil); err != nil {
+		t.Fatalf("reopen converted 7z SFX archive: %v", err)
+	}
+	if _, fmtID, _ := checkWB.Session.CanMutateInPlace(); fmtID != "7z" {
+		t.Fatalf("expected reopened SFX formatID=7z, got %q", fmtID)
+	}
+
+	// 3. Batch Rename modal: open, verify live preview, trigger collision warning, resolve conflict, and apply atomically.
+	rows := wb.Session.QueryRows("", "")
+	if len(rows) < 2 {
+		t.Fatalf("expected at least 2 root entries in sample archive, got %d", len(rows))
+	}
+	targets := []string{rows[0].FullPath, rows[1].FullPath}
+	wb.OpenBatchRenameModal(targets)
+	tester.Frame()
+
+	if _, ok := tester.Find(i18n.T(i18n.LangEN, "batch_rename.title")); !ok {
+		t.Fatal("expected Batch Rename modal title to render")
+	}
+	if _, ok := tester.Find(targets[0] + " -> " + targets[0]); !ok {
+		t.Fatalf("expected initial unchanged preview row for %q", targets[0])
+	}
+
+	// Trigger collision between both targets.
+	wb.BatchRename.UseRegex.Set(true)
+	wb.BatchRename.Find.Set(".*")
+	wb.BatchRename.Replace.Set("same_name")
+	wb.BatchRename.IncludeExt.Set(true)
+	tester.Frame()
+
+	conflictBadge := i18n.T(i18n.LangEN, "batch_rename.conflicts_badge", 2)
+	if _, ok := tester.Find(conflictBadge); !ok {
+		t.Fatalf("expected conflict badge %q when two targets collide", conflictBadge)
+	}
+
+	// Resolve collision with counter + suffix while preserving extensions.
+	wb.BatchRename.IncludeExt.Set(false)
+	wb.BatchRename.Replace.Set("item_{num}")
+	wb.BatchRename.Pad.Set("3")
+	wb.BatchRename.Suffix.Set("_v2")
+	tester.Frame()
+
+	if _, ok := tester.Find(conflictBadge); ok {
+		t.Fatalf("expected conflict badge %q cleared after resolving collision", conflictBadge)
+	}
+
+	if err := tester.Click(i18n.T(i18n.LangEN, "batch_rename.apply")); err != nil {
+		t.Fatalf("click Apply Batch Rename: %v", err)
+	}
+	tester.Frame()
+
+	if wb.BatchRename.Modal.Peek() {
+		t.Fatal("expected Batch Rename modal to close after applying valid batch rename")
+	}
+	if _, ok := wb.Session.FindEntryByPath(targets[0]); ok {
+		t.Fatalf("expected old entry %q removed after atomic batch rename", targets[0])
+	}
+	foundNew := false
+	for _, r := range wb.Session.QueryRows("", "") {
+		if strings.HasPrefix(r.Name, "item_001_v2") {
+			foundNew = true
+			break
+		}
+	}
+	if !foundNew {
+		t.Fatal("expected renamed entry starting with item_001_v2 in active archive")
+	}
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+	if dm := tester.DisposedMemos(); len(dm) > 0 {
+		t.Fatalf("unexpected disposed memo accesses: %v", dm)
+	}
+}
+
+func TestTraditionalMultiSelectMarqueeAndDisabledControls(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "select_and_edit.zip")
+	roSFXPath := filepath.Join(tmp, "readonly.zip.sh")
+
+	// Build writable .zip with 4 sorted files + notes.md
+	if zf, err := os.Create(zipPath); err != nil {
+		t.Fatal(err)
+	} else {
+		zw := zip.NewWriter(zf)
+		for _, name := range []string{"a_one.txt", "b_two.txt", "c_three.txt", "d_four.txt", "notes.md"} {
+			w, wErr := zw.Create(name)
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+			_, _ = w.Write([]byte("payload for " + name + "\n"))
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = zf.Close()
+	}
+
+	// Build read-only SFX ZIP (.zip.sh) containing notes.md and binary.bin
+	roSrcDir := filepath.Join(tmp, "ro_src")
+	if err := os.MkdirAll(roSrcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(roSrcDir, "notes.md"), []byte("# Read-only SFX\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(roSrcDir, "binary.bin"), []byte("\x00\x01\x02\x03"), 0o644)
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: roSFXPath,
+		FormatID:   "zip",
+		Inputs:     []string{filepath.Join(roSrcDir, "notes.md"), filepath.Join(roSrcDir, "binary.bin")},
+		CreateSFX:  true,
+		SFXTarget:  "posix",
+	}); err != nil {
+		t.Fatalf("pack readonly sfx: %v", err)
+	}
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	pickCalled := false
+	wb.PickPackFiles = func() ([]string, error) {
+		pickCalled = true
+		return nil, nil
+	}
+	wb.PickExtractDir = func(string) (string, error) {
+		pickCalled = true
+		return "", nil
+	}
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Before opening any archive: Extract Here, Extract To, and Global Search toolbar buttons are disabled.
+	_ = tester.Click(i18n.T(i18n.LangEN, "toolbar.extract_here"))
+	_ = tester.Click(i18n.T(i18n.LangEN, "toolbar.extract_to"))
+	_ = tester.Click(i18n.T(i18n.LangEN, "toolbar.global_search.tip"))
+	tester.Frame()
+	if pickCalled || wb.SearchModal.Peek() || wb.ExtractModal.Peek() {
+		t.Fatalf("expected Extract/Search controls disabled when no archive open (pickCalled=%v search=%v)", pickCalled, wb.SearchModal.Peek())
+	}
+
+	// Open writable ZIP for selection & marquee tests
+	wb.OpenArchivePathAsync(zipPath)
+	tester.Frame()
+
+	keyFor := func(name string) string {
+		for _, r := range wb.Session.QueryRows("", "") {
+			if r.Name == name {
+				return r.Key
+			}
+		}
+		t.Fatalf("row %q not found", name)
+		return ""
+	}
+	kA := keyFor("a_one.txt")
+	kB := keyFor("b_two.txt")
+	kC := keyFor("c_three.txt")
+	kD := keyFor("d_four.txt")
+
+	// 2a. Ctrl+Click multi-select toggle
+	if err := tester.Click("a_one.txt"); err != nil {
+		t.Fatalf("click a_one.txt: %v", err)
+	}
+	tester.Frame()
+	tester.HoldModifiers(ui.Ctrl)
+	if err := tester.Click("c_three.txt"); err != nil {
+		t.Fatalf("ctrl-click c_three.txt: %v", err)
+	}
+	tester.Frame()
+	sel := wb.SelectedRows.Peek()
+	if !sel[kA] || !sel[kC] || sel[kB] || len(sel) != 2 {
+		t.Fatalf("expected Ctrl+Click to select a_one and c_three only, got %+v", sel)
+	}
+
+	// Ctrl+Click again toggles a_one off cleanly
+	if err := tester.Click("a_one.txt"); err != nil {
+		t.Fatalf("ctrl-click toggle off a_one.txt: %v", err)
+	}
+	tester.Frame()
+	sel = wb.SelectedRows.Peek()
+	if sel[kA] || !sel[kC] || len(sel) != 1 {
+		t.Fatalf("expected Ctrl+Click to deselect a_one leaving c_three, got %+v", sel)
+	}
+
+	// 2b. Shift+Click range selection (anchor=a_one -> click d_four spans all 4)
+	tester.HoldModifiers(0)
+	if err := tester.Click("a_one.txt"); err != nil {
+		t.Fatalf("plain click a_one.txt: %v", err)
+	}
+	tester.Frame()
+	tester.HoldModifiers(ui.Shift)
+	if err := tester.Click("d_four.txt"); err != nil {
+		t.Fatalf("shift-click d_four.txt: %v", err)
+	}
+	tester.HoldModifiers(0)
+	tester.Frame()
+	sel = wb.SelectedRows.Peek()
+	if !sel[kA] || !sel[kB] || !sel[kC] || !sel[kD] {
+		t.Fatalf("expected Shift+Click range selection across a..d, got %+v", sel)
+	}
+
+	// 2c. Left-Click drag marquee box selection in List view across rows b..c
+	rB, okB := tester.Find("b_two.txt")
+	rC, okC := tester.Find("c_three.txt")
+	if !okB || !okC {
+		t.Fatalf("expected b_two.txt (%v) and c_three.txt (%v) in viewport", okB, okC)
+	}
+	startPt := ui.Point{X: rB.X + rB.W + 36, Y: rB.Y + rB.H/2}
+	endPt := ui.Point{X: rC.X + rC.W + 64, Y: rC.Y + rC.H/2}
+	tester.PressButton(startPt, 0, 1)
+	tester.MoveTo(ui.Point{X: (startPt.X + endPt.X) / 2, Y: (startPt.Y + endPt.Y) / 2})
+	tester.MoveTo(endPt)
+	tester.Frame()
+	if !wb.Marquee.Overlay.Peek().Active {
+		t.Fatal("expected marquee overlay Active during left-button drag across rows")
+	}
+	tester.ReleaseButton(endPt, 0)
+	tester.Frame()
+	if wb.Marquee.Overlay.Peek().Active {
+		t.Fatal("expected marquee overlay cleared after mouse button release")
+	}
+	sel = wb.SelectedRows.Peek()
+	if !sel[kB] || !sel[kC] || sel[kA] || sel[kD] {
+		t.Fatalf("expected marquee drag from b_two to c_three to select only b_two and c_three, got %+v", sel)
+	}
+
+	// 2d. Switch to Grid view and verify Ctrl+Click works identically
+	wb.BrowserViewMode.Set("grid")
+	tester.Frame()
+	wb.SelectedRows.Set(map[string]bool{})
+	wb.SelectedRow.Set("")
+	wb.SelectionAnchor.Set("")
+	tester.Frame()
+	if err := tester.Click("a_one.txt"); err != nil {
+		t.Fatalf("grid click a_one.txt: %v", err)
+	}
+	tester.Frame()
+	tester.HoldModifiers(ui.Ctrl)
+	if err := tester.Click("d_four.txt"); err != nil {
+		t.Fatalf("grid ctrl-click d_four.txt: %v", err)
+	}
+	tester.HoldModifiers(0)
+	tester.Frame()
+	sel = wb.SelectedRows.Peek()
+	if !sel[kA] || !sel[kD] || len(sel) != 2 {
+		t.Fatalf("expected Grid Ctrl+Click to select a_one and d_four, got %+v", sel)
+	}
+	wb.BrowserViewMode.Set("list")
+	tester.Frame()
+
+	// 3. Open read-only SFX archive and verify mutation controls (Add Files, Preview Edit tab, Hex Edit) are disabled.
+	wb.OpenArchivePathAsync(roSFXPath)
+	tester.Frame()
+
+	if writable, _, _ := wb.Session.CanMutateInPlace(); writable {
+		t.Fatal("expected SFX archive to be read-only")
+	}
+
+	// Open Overflow/Tools popover menu and try clicking disabled "Add Files..." and "New Folder..."
+	if err := tester.Click("Archive Tools"); err != nil {
+		t.Fatalf("click Archive Tools menu button: %v", err)
+	}
+	tester.Frame()
+	_ = tester.Click(i18n.T(i18n.LangEN, "menu.add_files"))
+	_ = tester.Click(i18n.T(i18n.LangEN, "menu.new_folder"))
+	tester.Frame()
+	if pickCalled || wb.NamePromptModal.Peek() || wb.EncryptModal.Peek() {
+		t.Fatalf("expected read-only Add Files / New Folder menu items disabled (pick=%v prompt=%v enc=%v)",
+			pickCalled, wb.NamePromptModal.Peek(), wb.EncryptModal.Peek())
+	}
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+
+	// Preview notes.md and click disabled "Preview Mode: Edit" -> must NOT switch to PreviewEdit.
+	mdEntry, ok := wb.Session.FindEntryByPath("notes.md")
+	if !ok {
+		t.Fatal("missing notes.md in readonly.zip.sh")
+	}
+	wb.OpenPreviewForEntry(mdEntry.ID, false)
+	tester.Frame()
+	_ = tester.Click("Preview Mode: Edit")
+	tester.Frame()
+	if wb.PreviewKind.Peek() == pvui.PreviewEdit {
+		t.Fatal("expected Preview Mode: Edit tab disabled for read-only archive")
+	}
+
+	// Switch to Hex view and try clicking disabled "Hex Edit Mode Toggle" -> must stay false.
+	binEntry, ok := wb.Session.FindEntryByPath("binary.bin")
+	if !ok {
+		t.Fatal("missing binary.bin in readonly.zip.sh")
+	}
+	wb.LoadPreviewHexAsync(binEntry.ID)
+	tester.Frame()
+	_ = tester.Click("Hex Edit Mode Toggle")
+	tester.Frame()
+	if wb.PreviewHexEditMode.Peek() {
+		t.Fatal("expected Hex Edit Mode Toggle disabled for read-only archive")
+	}
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+	if dm := tester.DisposedMemos(); len(dm) > 0 {
+		t.Fatalf("unexpected disposed memo accesses: %v", dm)
+	}
+}
+
+func TestDropPromptDiskPartitionsAndComprehensiveGUIBenchmark(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	// 1. Build writable .zip with folder "sub/" and a read-only SFX archive
+	zipPath := filepath.Join(tmp, "work.zip")
+	if zf, err := os.Create(zipPath); err != nil {
+		t.Fatal(err)
+	} else {
+		zw := zip.NewWriter(zf)
+		w, _ := zw.Create("sub/existing.txt")
+		_, _ = w.Write([]byte("initial\n"))
+		_ = zw.Close()
+		_ = zf.Close()
+	}
+
+	roSFXPath := filepath.Join(tmp, "readonly.zip.sh")
+	origFile := filepath.Join(tmp, "orig.txt")
+	_ = os.WriteFile(origFile, []byte("orig"), 0o644)
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: roSFXPath,
+		FormatID:   "zip",
+		Inputs:     []string{origFile},
+		CreateSFX:  true,
+		SFXTarget:  "posix",
+	}); err != nil {
+		t.Fatalf("pack readonly sfx: %v", err)
+	}
+
+	dropFile1 := filepath.Join(tmp, "dropped_add.txt")
+	dropFile2 := filepath.Join(tmp, "dropped_pack.txt")
+	_ = os.WriteFile(dropFile1, []byte("added-from-drop"), 0o644)
+	_ = os.WriteFile(dropFile2, []byte("packed-from-drop"), 0o644)
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+
+	// 2. Drop file onto open writable archive -> Add to Current Directory ("sub")
+	wb.OpenArchivePathAsync(zipPath)
+	tester.Frame()
+	wb.NavigateToDir("sub")
+	tester.Frame()
+
+	wb.HandleDroppedPaths([]string{dropFile1})
+	tester.Frame()
+	if !wb.DropChoiceModal.Peek() {
+		t.Fatal("expected DropChoiceModal when dropping file onto open archive")
+	}
+	pointerClickText(t, tester, i18n.T(i18n.LangEN, "drop_choice.add_current"))
+	tester.Frame()
+	if wb.DropChoiceModal.Peek() {
+		t.Fatal("expected DropChoiceModal to close after Add to Current Directory")
+	}
+	if _, ok := wb.Session.FindEntryByPath("sub/dropped_add.txt"); !ok {
+		t.Fatal("expected dropped_add.txt added into active folder sub/dropped_add.txt")
+	}
+
+	// Drop another file onto open writable archive -> Create New Archive
+	wb.HandleDroppedPaths([]string{dropFile2})
+	tester.Frame()
+	if !wb.DropChoiceModal.Peek() {
+		t.Fatal("expected DropChoiceModal on second drop onto open archive")
+	}
+	pointerClickText(t, tester, i18n.T(i18n.LangEN, "drop_choice.create_new"))
+	tester.Frame()
+	if wb.DropChoiceModal.Peek() || !wb.PackModal.Peek() || len(wb.PackSources.Peek()) != 1 {
+		t.Fatalf("expected Create New Archive to open PackModal with dropped source, drop=%v pack=%v src=%d",
+			wb.DropChoiceModal.Peek(), wb.PackModal.Peek(), len(wb.PackSources.Peek()))
+	}
+	pointerClickText(t, tester, i18n.T(i18n.LangEN, "pack.cancel"))
+	tester.Frame()
+
+	// Drop file onto open read-only archive -> Add to Current Directory must be disabled
+	wb.OpenArchivePathAsync(roSFXPath)
+	tester.Frame()
+	wb.HandleDroppedPaths([]string{dropFile1})
+	tester.Frame()
+	if !wb.DropChoiceModal.Peek() {
+		t.Fatal("expected DropChoiceModal when dropping onto read-only archive")
+	}
+	_ = tester.Click(i18n.T(i18n.LangEN, "drop_choice.add_current"))
+	tester.Frame()
+	if !wb.DropChoiceModal.Peek() {
+		t.Fatal("expected Add to Current Directory button disabled on read-only archive")
+	}
+	pointerClickText(t, tester, i18n.T(i18n.LangEN, "pack.cancel"))
+	tester.Frame()
+
+	// 3. Multi-partition GPT disk image shows ALL discovered partitions in the left directory tree.
+	buildFS := func(fmtID string, files map[string]string) []byte {
+		var buf bytes.Buffer
+		aw, err := vfs.DefaultRegistry.Create(ctx, fmtID, &buf, vfs.WriteOptions{})
+		if err != nil {
+			t.Fatalf("create %s: %v", fmtID, err)
+		}
+		for p, c := range files {
+			w, wErr := aw.CreateEntry(ctx, vfs.EntryHeader{Path: p, UncompressedSize: int64(len(c)), Mode: 0o644})
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+			_, _ = w.Write([]byte(c))
+			_ = w.Close()
+		}
+		if err := aw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw := buf.Bytes()
+		if rem := len(raw) % 512; rem != 0 {
+			raw = append(raw, make([]byte, 512-rem)...)
+		}
+		return raw
+	}
+	p1 := buildFS("fat", map[string]string{"EFI/BOOT/boot.nsh": "echo efi"})
+	p2 := buildFS("ext4", map[string]string{"etc/os-release": "ID=packvector"})
+	const p1LBA = 34
+	p1Secs := len(p1) / 512
+	p2LBA := p1LBA + p1Secs
+	p2Secs := len(p2) / 512
+	totalSecs := p2LBA + p2Secs + 4
+	disk := make([]byte, totalSecs*512)
+	// Protective MBR
+	disk[446+4] = 0xEE
+	binary.LittleEndian.PutUint32(disk[446+8:], 1)
+	binary.LittleEndian.PutUint32(disk[446+12:], uint32(totalSecs-1))
+	disk[510], disk[511] = 0x55, 0xAA
+	// GPT Header at LBA 1
+	copy(disk[512:], "EFI PART")
+	binary.LittleEndian.PutUint32(disk[512+8:], 0x00010000)
+	binary.LittleEndian.PutUint32(disk[512+12:], 92)
+	binary.LittleEndian.PutUint64(disk[512+72:], 2)
+	binary.LittleEndian.PutUint32(disk[512+80:], 128)
+	binary.LittleEndian.PutUint32(disk[512+84:], 128)
+	writeGPTPart := func(idx int, firstLBA, lastLBA uint64, name string) {
+		e := disk[1024+idx*128:]
+		e[0] = byte(idx + 1)
+		e[16] = byte(idx + 10)
+		binary.LittleEndian.PutUint64(e[32:], firstLBA)
+		binary.LittleEndian.PutUint64(e[40:], lastLBA)
+		for ci, r := range []rune(name) {
+			if 56+ci*2+1 < 128 {
+				binary.LittleEndian.PutUint16(e[56+ci*2:], uint16(r))
+			}
+		}
+	}
+	writeGPTPart(0, p1LBA, uint64(p1LBA+p1Secs-1), "EFI System")
+	writeGPTPart(1, uint64(p2LBA), uint64(p2LBA+p2Secs-1), "Linux Root")
+	copy(disk[p1LBA*512:], p1)
+	copy(disk[p2LBA*512:], p2)
+
+	diskPath := filepath.Join(tmp, "multi_gpt.img")
+	if err := os.WriteFile(diskPath, disk, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wb.OpenArchivePathAsync(diskPath)
+	tester.Frame()
+
+	nodes := wb.Session.VisibleDirectoryNodes(wb.ExpandedDirs.Peek())
+	var treeLabels []string
+	for _, n := range nodes {
+		if n.Depth == 1 {
+			treeLabels = append(treeLabels, n.Path)
+			if _, ok := tester.Find("tree-dir:" + n.Path); !ok {
+				t.Errorf("expected left directory tree node tree-dir:%q visible", n.Path)
+			}
+		}
+	}
+	if len(treeLabels) != 2 {
+		t.Fatalf("expected 2 partitions in left directory tree, got %v", treeLabels)
+	}
+
+	// 4. Open Comprehensive GUI Benchmark modal and verify all categories and metrics render cleanly.
+	wb.OpenBenchModal()
+	tester.Frame()
+	benchRows := wb.BenchRows.Peek()
+	seenCats := map[engine.BenchCategory]int{}
+	for _, r := range benchRows {
+		seenCats[r.Category]++
+	}
+	for _, want := range []engine.BenchCategory{
+		engine.BenchCatCodec,
+		engine.BenchCatContainer,
+		engine.BenchCatFilesystem,
+		engine.BenchCatSecurity,
+		engine.BenchCatSIMD,
+	} {
+		if seenCats[want] == 0 {
+			t.Errorf("expected GUI benchmark rows for category %q", want)
+		}
+	}
+	pointerClickText(t, tester, i18n.T(i18n.LangEN, "modal.bench.cat_codec"))
+	tester.Frame()
+	if engine.NormalizeBenchCategory(wb.BenchCategory.Peek()) != engine.BenchCatCodec {
+		t.Fatalf("expected BenchCategory=codec after clicking Codecs filter")
+	}
+	pointerClickText(t, tester, i18n.T(i18n.LangEN, "modal.bench.copy_report"))
+	tester.Frame()
+
+	if bad := tester.OwnedWrites(); len(bad) > 0 {
+		t.Fatalf("unexpected off-thread signal writes: %v", bad)
+	}
+	if dm := tester.DisposedMemos(); len(dm) > 0 {
+		t.Fatalf("unexpected disposed memo accesses: %v", dm)
 	}
 }

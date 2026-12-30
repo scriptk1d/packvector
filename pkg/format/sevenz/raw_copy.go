@@ -58,6 +58,9 @@ type szParsedFolder struct {
 	unpackCRC      uint32
 	hasCRC         bool
 	numSubStreams  uint64
+	subSizes       []uint64
+	subCRCs        []uint32
+	subHasCRC      []bool
 	hasAES         bool
 	aesCycles      int
 	aesSalt        []byte
@@ -268,6 +271,11 @@ func parseStreamsInfoReader(r *bytes.Reader, packBase, streamLimit uint64) (*szP
 	} else {
 		for i := range si.folders {
 			si.folders[i].numSubStreams = 1
+			si.folders[i].subSizes = []uint64{si.folders[i].unpackSize}
+			if si.folders[i].hasCRC {
+				si.folders[i].subHasCRC = []bool{true}
+				si.folders[i].subCRCs = []uint32{si.folders[i].unpackCRC}
+			}
 		}
 	}
 	if id != szIDEnd {
@@ -623,14 +631,21 @@ func parse7zSubStreamsInfo(r *bytes.Reader, si *szParsedStreamsInfo) error {
 		return errors.New("sevenz: too many substreams")
 	}
 
+	for i := range si.folders {
+		if si.folders[i].numSubStreams == 1 {
+			si.folders[i].subSizes = []uint64{si.folders[i].unpackSize}
+		}
+	}
+
 	if id == szIDSize {
 		for i := range si.folders {
 			n := si.folders[i].numSubStreams
 			if n <= 1 {
 				continue
 			}
+			sizes := make([]uint64, int(n))
 			var sum uint64
-			for range n - 1 {
+			for k := range int(n - 1) {
 				sz, err := read7zVarUint64(r)
 				if err != nil {
 					return err
@@ -638,8 +653,11 @@ func parse7zSubStreamsInfo(r *bytes.Reader, si *szParsedStreamsInfo) error {
 				if sz > si.folders[i].unpackSize-sum {
 					return errors.New("sevenz: substream sizes exceed folder size")
 				}
+				sizes[k] = sz
 				sum += sz
 			}
+			sizes[int(n-1)] = si.folders[i].unpackSize - sum
+			si.folders[i].subSizes = sizes
 		}
 		id, err = r.ReadByte()
 		if err != nil {
@@ -650,8 +668,29 @@ func parse7zSubStreamsInfo(r *bytes.Reader, si *szParsedStreamsInfo) error {
 	if id == szIDCRC {
 		// Standard bodgit/PackVector emits CRC for totalSubs; official 7-Zip may emit only unknown CRC streams.
 		snapPos, _ := r.Seek(0, io.SeekCurrent)
-		_, _, errAll := read7zCRCList(r, int(totalSubs))
-		if errAll != nil {
+		defsAll, crcsAll, errAll := read7zCRCList(r, int(totalSubs))
+		var nextID byte
+		var nextErr error
+		if errAll == nil {
+			nextID, nextErr = r.ReadByte()
+		}
+		if errAll == nil && nextErr == nil && nextID == szIDEnd {
+			off := 0
+			for i := range si.folders {
+				n := int(si.folders[i].numSubStreams)
+				if n <= 0 || off+n > len(defsAll) || off+n > len(crcsAll) {
+					continue
+				}
+				si.folders[i].subHasCRC = slices.Clone(defsAll[off : off+n])
+				si.folders[i].subCRCs = slices.Clone(crcsAll[off : off+n])
+				if n == 1 && !si.folders[i].subHasCRC[0] && si.folders[i].hasCRC {
+					si.folders[i].subHasCRC[0] = true
+					si.folders[i].subCRCs[0] = si.folders[i].unpackCRC
+				}
+				off += n
+			}
+			id = nextID
+		} else {
 			var unknownCount int
 			for i := range si.folders {
 				if si.folders[i].numSubStreams != 1 || !si.folders[i].hasCRC {
@@ -662,15 +701,50 @@ func parse7zSubStreamsInfo(r *bytes.Reader, si *szParsedStreamsInfo) error {
 				return sErr
 			}
 			if unknownCount == 0 {
-				return errAll
+				if errAll != nil {
+					return errAll
+				}
+				if nextErr != nil {
+					return nextErr
+				}
+				return fmt.Errorf("sevenz: unexpected substreams tag 0x%02x", nextID)
 			}
-			if _, _, errUnk := read7zCRCList(r, unknownCount); errUnk != nil {
-				return errAll
+			defsUnk, crcsUnk, errUnk := read7zCRCList(r, unknownCount)
+			if errUnk != nil {
+				if errAll != nil {
+					return errAll
+				}
+				return errUnk
+			}
+			off := 0
+			for i := range si.folders {
+				n := int(si.folders[i].numSubStreams)
+				if n <= 0 {
+					continue
+				}
+				if n == 1 && si.folders[i].hasCRC {
+					si.folders[i].subHasCRC = []bool{true}
+					si.folders[i].subCRCs = []uint32{si.folders[i].unpackCRC}
+					continue
+				}
+				if off+n > len(defsUnk) || off+n > len(crcsUnk) {
+					return errors.New("sevenz: substream CRC count mismatch")
+				}
+				si.folders[i].subHasCRC = slices.Clone(defsUnk[off : off+n])
+				si.folders[i].subCRCs = slices.Clone(crcsUnk[off : off+n])
+				off += n
+			}
+			id, err = r.ReadByte()
+			if err != nil {
+				return err
 			}
 		}
-		id, err = r.ReadByte()
-		if err != nil {
-			return err
+	} else {
+		for i := range si.folders {
+			if si.folders[i].numSubStreams == 1 && si.folders[i].hasCRC {
+				si.folders[i].subHasCRC = []bool{true}
+				si.folders[i].subCRCs = []uint32{si.folders[i].unpackCRC}
+			}
 		}
 	}
 	if id != szIDEnd {
@@ -1101,9 +1175,9 @@ func (a *szAESDecryptReader) Close() error {
 	return nil
 }
 
-func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string, expectedCRC uint32, hasExpectedCRC bool) bool {
+func openParsedFolderVerifyReader(src io.ReaderAt, f szParsedFolder, password string) (io.ReadCloser, func(), bool) {
 	if len(f.coders) == 0 {
-		return false
+		return nil, func() {}, false
 	}
 	var totalIn, totalOut int
 	for _, c := range f.coders {
@@ -1124,7 +1198,6 @@ func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string
 			}
 		}
 	}
-	defer closeAll()
 
 	packOff := int64(f.packOffset)
 	for i, inIdx := range f.packedIndices {
@@ -1152,8 +1225,9 @@ func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string
 
 	var inCursor, outCursor int
 	for _, c := range f.coders {
-		if c.outStreams != 1 {
-			return false
+		if c.outStreams != 1 || len(c.unpackSizes) == 0 {
+			closeAll()
+			return nil, func() {}, false
 		}
 		for j := inCursor; j < inCursor+int(c.inStreams); j++ {
 			if inReaders[j] != nil {
@@ -1161,14 +1235,16 @@ func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string
 			}
 			bp := findInBP(uint64(j))
 			if bp == nil || outReaders[int(bp.out)] == nil {
-				return false
+				closeAll()
+				return nil, func() {}, false
 			}
 			inReaders[j] = outReaders[int(bp.out)]
 		}
 		cUnpack := c.unpackSizes[0]
 		decRC, err := openParsedCoderReader(c.id, c.properties, cUnpack, inReaders[inCursor:inCursor+int(c.inStreams)], password)
 		if err != nil {
-			return false
+			closeAll()
+			return nil, func() {}, false
 		}
 		outReaders[outCursor] = struct {
 			io.Reader
@@ -1185,14 +1261,25 @@ func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string
 	for i := range totalOut {
 		if findOutBP(uint64(i)) == nil {
 			if finalOut != nil {
-				return false
+				closeAll()
+				return nil, func() {}, false
 			}
 			finalOut = outReaders[i]
 		}
 	}
 	if finalOut == nil {
+		closeAll()
+		return nil, func() {}, false
+	}
+	return finalOut, closeAll, true
+}
+
+func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string, expectedCRC uint32, hasExpectedCRC bool) bool {
+	finalOut, closeAll, ok := openParsedFolderVerifyReader(src, f, password)
+	if !ok {
 		return false
 	}
+	defer closeAll()
 
 	buf := vfs.GetSmallBuf()
 	defer vfs.PutSmallBuf(buf)
@@ -1215,6 +1302,71 @@ func decodeParsedFolderVerify(src io.ReaderAt, f szParsedFolder, password string
 		return false
 	}
 	if hasExpectedCRC && crcSum != expectedCRC {
+		return false
+	}
+	return true
+}
+
+func decodeParsedFolderVerifySubstreams(src io.ReaderAt, f szParsedFolder, password string, entries []vfs.Entry, firstEntryIdx int) bool {
+	nSubs := int(f.numSubStreams)
+	if nSubs <= 0 || len(f.subSizes) != nSubs {
+		return false
+	}
+	finalOut, closeAll, ok := openParsedFolderVerifyReader(src, f, password)
+	if !ok {
+		return false
+	}
+	defer closeAll()
+
+	buf := vfs.GetSmallBuf()
+	defer vfs.PutSmallBuf(buf)
+
+	var total uint64
+	checkedCRC := false
+	for k := range nSubs {
+		wantSz := f.subSizes[k]
+		var got uint64
+		var subCRC uint32
+		for got < wantSz {
+			toRead := len(buf)
+			rem := wantSz - got
+			if rem < uint64(toRead) {
+				toRead = int(rem)
+			}
+			n, rErr := finalOut.Read(buf[:toRead])
+			if n > 0 {
+				subCRC = crc32.Update(subCRC, crc32.IEEETable, buf[:n])
+				got += uint64(n)
+				total += uint64(n)
+			}
+			if rErr != nil {
+				if rErr == io.EOF && got == wantSz {
+					break
+				}
+				return false
+			}
+		}
+		if k < len(f.subHasCRC) && f.subHasCRC[k] {
+			checkedCRC = true
+			if subCRC != f.subCRCs[k] {
+				return false
+			}
+		} else if k == 0 && firstEntryIdx >= 0 && firstEntryIdx < len(entries) && entries[firstEntryIdx].Flags&vfs.EntryFlagHasCRC32 != 0 {
+			checkedCRC = true
+			if subCRC != entries[firstEntryIdx].CRC32 {
+				return false
+			}
+		}
+	}
+
+	n, rErr := finalOut.Read(buf[:1])
+	if n != 0 || rErr != io.EOF {
+		return false
+	}
+	if total != f.unpackSize {
+		return false
+	}
+	if !checkedCRC && f.primaryCodecID == "store" {
 		return false
 	}
 	return true
@@ -1263,17 +1415,21 @@ func (r *archiveReader) verifyRawFolderPassword(entryIdx int, sf *szParsedFolder
 		}
 	}
 
-	var expCRC uint32
-	var hasExp bool
+	var verified bool
 	if sf.hasCRC {
-		expCRC = sf.unpackCRC
-		hasExp = true
-	} else if entryIdx >= 0 && entryIdx < len(r.entries) && r.entries[entryIdx].Flags&vfs.EntryFlagHasCRC32 != 0 {
-		expCRC = r.entries[entryIdx].CRC32
-		hasExp = true
+		verified = decodeParsedFolderVerify(r.src, *sf, candidatePwd, sf.unpackCRC, true)
+	} else if sf.numSubStreams <= 1 {
+		var expCRC uint32
+		var hasExp bool
+		if entryIdx >= 0 && entryIdx < len(r.entries) && r.entries[entryIdx].Flags&vfs.EntryFlagHasCRC32 != 0 {
+			expCRC = r.entries[entryIdx].CRC32
+			hasExp = true
+		}
+		verified = decodeParsedFolderVerify(r.src, *sf, candidatePwd, expCRC, hasExp)
+	} else {
+		verified = decodeParsedFolderVerifySubstreams(r.src, *sf, candidatePwd, r.entries, entryIdx)
 	}
 
-	verified := decodeParsedFolderVerify(r.src, *sf, candidatePwd, expCRC, hasExp)
 	if r.rawPwdCache == nil {
 		r.rawPwdCache = make(map[string]bool, 4)
 	}
@@ -1290,7 +1446,96 @@ func (r *archiveReader) verifyRawFolderPassword(entryIdx int, sf *szParsedFolder
 	return verified
 }
 
-var _ vfs.RawEntryCopier = (*archiveWriter)(nil)
+var (
+	_ vfs.RawEntryCopier    = (*archiveWriter)(nil)
+	_ vfs.SolidFolderCopier = (*archiveWriter)(nil)
+)
+
+func filterCompatibleWithWriter(aw *archiveWriter, sf *szParsedFolder) bool {
+	if aw.codecID == "store" {
+		return sf.filterKind == "" && !sf.filterUnknown
+	}
+	switch aw.filterMode {
+	case FilterNone:
+		return sf.filterKind == "" && !sf.filterUnknown
+	case FilterBCJ, FilterARM64, FilterDelta:
+		return !sf.filterUnknown && sf.filterKind == aw.filterMode
+	default:
+		return !sf.filterUnknown
+	}
+}
+
+func cloneSevenZipCoders(sf *szParsedFolder) []szCoderMeta {
+	coders := make([]szCoderMeta, len(sf.coders))
+	for i, c := range sf.coders {
+		var u0 uint64
+		if len(c.unpackSizes) > 0 {
+			u0 = c.unpackSizes[0]
+		}
+		coders[i] = szCoderMeta{
+			id:          slices.Clone(c.id),
+			properties:  slices.Clone(c.properties),
+			unpackSize:  u0,
+			inStreams:   c.inStreams,
+			outStreams:  c.outStreams,
+			unpackSizes: slices.Clone(c.unpackSizes),
+		}
+	}
+	return coders
+}
+
+func copySevenZipPackStreams(ctx context.Context, dst io.Writer, src io.ReaderAt, sf *szParsedFolder) error {
+	var buf []byte
+	if sf.totalPackSize >= 128<<10 {
+		buf = vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(buf)
+	} else {
+		buf = vfs.GetSmallBuf()
+		defer vfs.PutSmallBuf(buf)
+	}
+
+	packOff := int64(sf.packOffset)
+	for k, packSz := range sf.packSizes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sr := io.NewSectionReader(src, packOff, int64(packSz))
+		checkPackCRC := len(sf.packCRCDefined) == len(sf.packSizes) && sf.packCRCDefined[k]
+		var packCRC uint32
+		var copied uint64
+		for copied < packSz {
+			toRead := len(buf)
+			rem := packSz - copied
+			if rem < uint64(toRead) {
+				toRead = int(rem)
+			}
+			n, rErr := sr.Read(buf[:toRead])
+			if n > 0 {
+				if checkPackCRC {
+					packCRC = crc32.Update(packCRC, crc32.IEEETable, buf[:n])
+				}
+				if _, wErr := dst.Write(buf[:n]); wErr != nil {
+					return wErr
+				}
+				copied += uint64(n)
+			}
+			if rErr != nil {
+				if rErr == io.EOF && copied == packSz {
+					break
+				}
+				return rErr
+			}
+		}
+		if copied != packSz {
+			return io.ErrUnexpectedEOF
+		}
+		if checkPackCRC && packCRC != sf.packCRCs[k] {
+			return vfs.ErrCorruptArchive
+		}
+		packOff += int64(packSz)
+	}
+	return nil
+}
 
 func (aw *archiveWriter) prepareRawCopy(src vfs.ArchiveReader, srcID vfs.EntryID, newHdr vfs.EntryHeader, checkPassword bool) (bool, *archiveReader, *szParsedFolder, vfs.Entry, string) {
 	if aw == nil || aw.closed || aw.solid {
@@ -1347,17 +1592,8 @@ func (aw *archiveWriter) prepareRawCopy(src vfs.ArchiveReader, srcID vfs.EntryID
 	if sf.primaryCodecID == "" || sf.primaryCodecID != aw.codecID {
 		return false, nil, nil, vfs.Entry{}, ""
 	}
-	if aw.codecID != "store" {
-		switch aw.filterMode {
-		case FilterNone:
-			if sf.filterKind != "" || sf.filterUnknown {
-				return false, nil, nil, vfs.Entry{}, ""
-			}
-		case FilterBCJ, FilterARM64, FilterDelta:
-			if sf.filterUnknown || sf.filterKind != aw.filterMode {
-				return false, nil, nil, vfs.Entry{}, ""
-			}
-		}
+	if !filterCompatibleWithWriter(aw, sf) {
+		return false, nil, nil, vfs.Entry{}, ""
 	}
 	if sf.hasAES != aw.encrypt {
 		return false, nil, nil, vfs.Entry{}, ""
@@ -1424,71 +1660,11 @@ func (aw *archiveWriter) CopyEntryRaw(ctx context.Context, src vfs.ArchiveReader
 		return false, 0, nil
 	}
 
-	var buf []byte
-	if sf.totalPackSize >= 128<<10 {
-		buf = vfs.GetLargeBuf()
-		defer vfs.PutLargeBuf(buf)
-	} else {
-		buf = vfs.GetSmallBuf()
-		defer vfs.PutSmallBuf(buf)
+	if err := copySevenZipPackStreams(ctx, aw.dataSink, src7z.src, sf); err != nil {
+		return false, 0, err
 	}
 
-	packOff := int64(sf.packOffset)
-	for k, packSz := range sf.packSizes {
-		if err := ctx.Err(); err != nil {
-			return false, 0, err
-		}
-		sr := io.NewSectionReader(src7z.src, packOff, int64(packSz))
-		checkPackCRC := len(sf.packCRCDefined) == len(sf.packSizes) && sf.packCRCDefined[k]
-		var packCRC uint32
-		var copied uint64
-		for copied < packSz {
-			toRead := len(buf)
-			rem := packSz - copied
-			if rem < uint64(toRead) {
-				toRead = int(rem)
-			}
-			n, rErr := sr.Read(buf[:toRead])
-			if n > 0 {
-				if checkPackCRC {
-					packCRC = crc32.Update(packCRC, crc32.IEEETable, buf[:n])
-				}
-				if _, wErr := aw.dataSink.Write(buf[:n]); wErr != nil {
-					return false, 0, wErr
-				}
-				copied += uint64(n)
-			}
-			if rErr != nil {
-				if rErr == io.EOF && copied == packSz {
-					break
-				}
-				return false, 0, rErr
-			}
-		}
-		if copied != packSz {
-			return false, 0, io.ErrUnexpectedEOF
-		}
-		if checkPackCRC && packCRC != sf.packCRCs[k] {
-			return false, 0, vfs.ErrCorruptArchive
-		}
-		packOff += int64(packSz)
-	}
-
-	coders := make([]szCoderMeta, len(sf.coders))
-	for i, c := range sf.coders {
-		var u0 uint64
-		if len(c.unpackSizes) > 0 {
-			u0 = c.unpackSizes[0]
-		}
-		coders[i] = szCoderMeta{
-			id:          slices.Clone(c.id),
-			properties:  slices.Clone(c.properties),
-			unpackSize:  u0,
-			inStreams:   c.inStreams,
-			outStreams:  c.outStreams,
-			unpackSizes: slices.Clone(c.unpackSizes),
-		}
-	}
+	coders := cloneSevenZipCoders(sf)
 	hasCRC := sf.hasCRC
 	unpackCRC := sf.unpackCRC
 	if !hasCRC && ent.Flags&vfs.EntryFlagHasCRC32 != 0 {
@@ -1516,4 +1692,291 @@ func (aw *archiveWriter) CopyEntryRaw(ctx context.Context, src vfs.ArchiveReader
 	})
 	aw.totalPackBytes += sf.totalPackSize
 	return true, int64(sf.totalPackSize), nil
+}
+
+type solidFolderCopyPlan struct {
+	src7z        *archiveReader
+	sf           *szParsedFolder
+	records      []szFileRecord
+	subStreams   []szSubStreamMeta
+	folderCRC    uint32
+	hasFolderCRC bool
+	totalUncomp  int64
+}
+
+func (aw *archiveWriter) prepareSolidFolderCopy(src vfs.ArchiveReader, srcIDs []vfs.EntryID, newHdrs []vfs.EntryHeader, checkPassword bool) (bool, solidFolderCopyPlan) {
+	var zero solidFolderCopyPlan
+	if aw == nil || aw.closed || !aw.solid {
+		return false, zero
+	}
+	if len(srcIDs) == 0 || len(srcIDs) != len(newHdrs) {
+		return false, zero
+	}
+	src7z, ok := src.(*archiveReader)
+	if !ok || src7z == nil {
+		return false, zero
+	}
+	if src7z.headerCrypted {
+		if !aw.encrypt || string(aw.opts.Password) != src7z.activePwd {
+			return false, zero
+		}
+	}
+
+	seenIDs := make(map[vfs.EntryID]struct{}, len(srcIDs))
+	records := make([]szFileRecord, len(srcIDs))
+	nonEmptyPos := make([]int, 0, len(srcIDs))
+	nonEmptyIdxs := make([]int, 0, len(srcIDs))
+	nonEmptyEnts := make([]vfs.Entry, 0, len(srcIDs))
+	targetFolder := -1
+	var totalUncomp int64
+
+	for i, id := range srcIDs {
+		if _, dup := seenIDs[id]; dup {
+			return false, zero
+		}
+		seenIDs[id] = struct{}{}
+
+		idx := int(id)
+		if idx < 0 || idx >= len(src7z.entries) {
+			return false, zero
+		}
+		ent := src7z.entries[idx]
+		newHdr := newHdrs[i]
+
+		isDir := newHdr.Mode.IsDir()
+		if isDir != ent.IsDir() {
+			return false, zero
+		}
+		if (newHdr.Mode&fs.ModeSymlink != 0) != (ent.Mode&fs.ModeSymlink != 0) {
+			return false, zero
+		}
+		if newHdr.Mode&fs.ModeSymlink != 0 && newHdr.LinkTarget != "" && newHdr.LinkTarget != ent.LinkTarget {
+			return false, zero
+		}
+
+		cleanPath := cleanSevenZipEntryPath(newHdr.Path, isDir)
+		if cleanPath == "" {
+			return false, zero
+		}
+
+		if isDir {
+			records[i] = szFileRecord{
+				header:        newHdr,
+				cleanPath:     strings.TrimSuffix(cleanPath, "/"),
+				isDir:         true,
+				isEmptyStream: true,
+				isEmptyFile:   false,
+			}
+			continue
+		}
+		if newHdr.UncompressedSize > 0 && newHdr.UncompressedSize != ent.UncompressedSize {
+			return false, zero
+		}
+		if ent.UncompressedSize == 0 {
+			records[i] = szFileRecord{
+				header:        newHdr,
+				cleanPath:     cleanPath,
+				isEmptyStream: true,
+				isEmptyFile:   true,
+			}
+			continue
+		}
+		if ent.UncompressedSize < 0 {
+			return false, zero
+		}
+
+		if len(nonEmptyIdxs) > 0 && idx <= nonEmptyIdxs[len(nonEmptyIdxs)-1] {
+			return false, zero
+		}
+		folderIdx := int(ent.StreamID)
+		if folderIdx < 0 {
+			return false, zero
+		}
+		if targetFolder == -1 {
+			targetFolder = folderIdx
+		} else if folderIdx != targetFolder {
+			return false, zero
+		}
+
+		records[i] = szFileRecord{
+			header:    newHdr,
+			cleanPath: cleanPath,
+			size:      uint64(ent.UncompressedSize),
+		}
+		nonEmptyPos = append(nonEmptyPos, i)
+		nonEmptyIdxs = append(nonEmptyIdxs, idx)
+		nonEmptyEnts = append(nonEmptyEnts, ent)
+		totalUncomp += ent.UncompressedSize
+	}
+
+	if len(nonEmptyIdxs) == 0 {
+		return true, solidFolderCopyPlan{
+			src7z:   src7z,
+			records: records,
+		}
+	}
+
+	if src7z.rawMeta == nil || src7z.src == nil {
+		return false, zero
+	}
+	sf := src7z.rawMeta.folderAt(targetFolder)
+	if sf == nil || len(sf.coders) == 0 || len(sf.packSizes) == 0 || sf.totalPackSize == 0 {
+		return false, zero
+	}
+
+	folderNonEmptyCount := 0
+	for i := range src7z.entries {
+		e := &src7z.entries[i]
+		if !e.IsDir() && e.UncompressedSize > 0 && int(e.StreamID) == targetFolder {
+			folderNonEmptyCount++
+		}
+	}
+	n := len(nonEmptyIdxs)
+	if folderNonEmptyCount != n || sf.numSubStreams != uint64(n) || len(sf.subSizes) != n {
+		return false, zero
+	}
+
+	var sumUncomp uint64
+	for k, ent := range nonEmptyEnts {
+		u := uint64(ent.UncompressedSize)
+		if sf.subSizes[k] != u {
+			return false, zero
+		}
+		sumUncomp += u
+	}
+	if sumUncomp != sf.unpackSize {
+		return false, zero
+	}
+
+	if sf.primaryCodecID == "" || sf.primaryCodecID != aw.codecID {
+		return false, zero
+	}
+	if !filterCompatibleWithWriter(aw, sf) {
+		return false, zero
+	}
+	if sf.hasAES != aw.encrypt {
+		return false, zero
+	}
+	if sf.hasAES && checkPassword {
+		candPwd := string(aw.opts.Password)
+		if !src7z.verifyRawFolderPassword(nonEmptyIdxs[0], sf, candPwd) {
+			return false, zero
+		}
+	}
+
+	hasFolderCRC := sf.hasCRC
+	folderCRC := sf.unpackCRC
+	var subStreams []szSubStreamMeta
+
+	if n == 1 {
+		ent := nonEmptyEnts[0]
+		var subCRC uint32
+		var hasSubCRC bool
+		if len(sf.subHasCRC) == 1 && sf.subHasCRC[0] {
+			subCRC = sf.subCRCs[0]
+			hasSubCRC = true
+		}
+		if !hasFolderCRC {
+			if hasSubCRC {
+				hasFolderCRC = true
+				folderCRC = subCRC
+			} else if ent.Flags&vfs.EntryFlagHasCRC32 != 0 {
+				hasFolderCRC = true
+				folderCRC = ent.CRC32
+			}
+		}
+		recCRC := ent.CRC32
+		if hasFolderCRC && recCRC == 0 {
+			recCRC = folderCRC
+		}
+		records[nonEmptyPos[0]].crc = recCRC
+	} else {
+		subStreams = make([]szSubStreamMeta, n)
+		for k, ent := range nonEmptyEnts {
+			var subCRC uint32
+			var hasSubCRC bool
+			if k < len(sf.subHasCRC) && sf.subHasCRC[k] {
+				subCRC = sf.subCRCs[k]
+				hasSubCRC = true
+			} else if ent.Flags&vfs.EntryFlagHasCRC32 != 0 {
+				subCRC = ent.CRC32
+				hasSubCRC = true
+			}
+			if !hasSubCRC {
+				return false, zero
+			}
+			if ent.Flags&vfs.EntryFlagHasCRC32 != 0 && subCRC != ent.CRC32 {
+				return false, zero
+			}
+			records[nonEmptyPos[k]].crc = subCRC
+			subStreams[k] = szSubStreamMeta{
+				unpackSize: sf.subSizes[k],
+				crc:        subCRC,
+			}
+		}
+	}
+
+	return true, solidFolderCopyPlan{
+		src7z:        src7z,
+		sf:           sf,
+		records:      records,
+		subStreams:   subStreams,
+		folderCRC:    folderCRC,
+		hasFolderCRC: hasFolderCRC,
+		totalUncomp:  totalUncomp,
+	}
+}
+
+func (aw *archiveWriter) CanCopySolidGroup(src vfs.ArchiveReader, srcIDs []vfs.EntryID, newHdrs []vfs.EntryHeader) bool {
+	ok, _ := aw.prepareSolidFolderCopy(src, srcIDs, newHdrs, true)
+	return ok
+}
+
+func (aw *archiveWriter) CopySolidGroupRaw(ctx context.Context, src vfs.ArchiveReader, srcIDs []vfs.EntryID, newHdrs []vfs.EntryHeader) (bool, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	ok, plan := aw.prepareSolidFolderCopy(src, srcIDs, newHdrs, true)
+	if !ok {
+		return false, 0, nil
+	}
+
+	if plan.sf == nil {
+		aw.mu.Lock()
+		if aw.closed || !aw.solid {
+			aw.mu.Unlock()
+			return false, 0, nil
+		}
+		aw.files = append(aw.files, plan.records...)
+		aw.mu.Unlock()
+		return true, 0, nil
+	}
+
+	aw.mu.Lock()
+	defer aw.mu.Unlock()
+	if aw.closed || !aw.solid {
+		return false, 0, nil
+	}
+	if err := aw.closeSolidFolderLocked(); err != nil {
+		return false, 0, err
+	}
+
+	if err := copySevenZipPackStreams(ctx, aw.dataSink, plan.src7z.src, plan.sf); err != nil {
+		return false, 0, err
+	}
+
+	coders := cloneSevenZipCoders(plan.sf)
+	aw.files = append(aw.files, plan.records...)
+	aw.folders = append(aw.folders, szFolderMeta{
+		coders:        coders,
+		packSize:      plan.sf.totalPackSize,
+		packSizes:     slices.Clone(plan.sf.packSizes),
+		bindPairs:     slices.Clone(plan.sf.bindPairs),
+		packedIndices: slices.Clone(plan.sf.packedIndices),
+		unpackCRC:     plan.folderCRC,
+		hasCRC:        plan.hasFolderCRC,
+		subStreams:    slices.Clone(plan.subStreams),
+	})
+	aw.totalPackBytes += plan.sf.totalPackSize
+	return true, plan.totalUncomp, nil
 }

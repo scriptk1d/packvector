@@ -263,7 +263,7 @@ const (
 
 func thunarArchivePatterns() string {
 	patterns := []string{
-		"*.tar.zst", "*.tar.gz", "*.tar.xz", "*.tar.lzma", "*.tar.bz2", "*.tar.lz4",
+		"*.tar.zst", "*.tar.gz", "*.tar.xz", "*.tar.lz", "*.tar.lzma", "*.tar.bz2", "*.tar.lz4",
 	}
 	for _, ext := range supportedArchiveExtensions {
 		patterns = append(patterns, "*."+ext)

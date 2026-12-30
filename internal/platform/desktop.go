@@ -12,7 +12,7 @@ import (
 // and disk-image extensions (without leading dot) handled by PackVector.
 var supportedArchiveExtensions = []string{
 	"zip", "7z", "rar", "tar",
-	"zst", "tzst", "gz", "tgz", "xz", "txz", "lzma", "tlz",
+	"zst", "tzst", "gz", "tgz", "xz", "txz", "lz", "lzma", "tlz",
 	"bz2", "tbz2", "lz4", "br", "s2", "z",
 	"iso", "udf", "hfs", "dmg",
 	"vhd", "vhdx", "qcow2", "vmdk",
@@ -33,6 +33,7 @@ var supportedMIMETypes = []string{
 	"application/x-compressed-tar",
 	"application/x-zstd-compressed-tar",
 	"application/x-xz-compressed-tar",
+	"application/x-lzip-compressed-tar",
 	"application/x-lzma-compressed-tar",
 	"application/x-bzip-compressed-tar",
 	"application/x-lz4-compressed-tar",
@@ -42,6 +43,7 @@ var supportedMIMETypes = []string{
 	"application/zstd",
 	"application/gzip",
 	"application/x-xz",
+	"application/x-lzip",
 	"application/x-lzma",
 	"application/x-bzip2",
 	"application/x-lz4",

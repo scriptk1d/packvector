@@ -326,7 +326,8 @@ func (wb *Workbench) renderZeroPathPackModal() {
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
 										renderSquareSwitch(wb.PackCreateRecovery, ".pvrec", nil)
-										if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
+										curPackFmt := wb.PackPreset.Get()
+										if strings.HasPrefix(curPackFmt, "zip") || curPackFmt == "7z" {
 											renderSquareSwitch(wb.PackCreateSFX, "SFX", nil)
 										}
 									})
@@ -349,7 +350,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
 								curFmt := wb.PackPreset.Get()
-								if strings.HasPrefix(curFmt, "zip") && wb.PackCreateSFX.Get() {
+								if (strings.HasPrefix(curFmt, "zip") || curFmt == "7z") && wb.PackCreateSFX.Get() {
 									ui.Column().Style(
 										s.Width(s.Fill), s.Padding(8, 10), s.Gap(6),
 										s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
@@ -524,7 +525,7 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 		}
 	}
 
-	createSFX := strings.HasPrefix(preset, "zip") && wb.PackCreateSFX != nil && wb.PackCreateSFX.Peek()
+	createSFX := (strings.HasPrefix(preset, "zip") || is7z) && wb.PackCreateSFX != nil && wb.PackCreateSFX.Peek()
 	sfxTarget := "auto"
 	sfxBanner := ""
 	if wb.PackSFXTarget != nil {

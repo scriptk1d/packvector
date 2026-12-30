@@ -16,7 +16,6 @@ import (
 	"github.com/scriptk1d/nothing/table"
 
 	"github.com/scriptk1d/packvector/internal/engine"
-	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 // renderArchiveTabStrip renders the square-cornered 28px multi-archive tab bar + Grid & Dual-Pane switches.
@@ -260,30 +259,14 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 								applySquareMenuTheme(m)
 								wb.populateFileRowContextMenu(m, r)
 							}).
-							DragStartDistance(6).
-							DragDataFrom(func() mytransfer.Data {
-								return wb.DragDataForRow(r)
+							Draw(func(_ *ui.Painter, rect ui.Rect) {
+								if wb.Marquee != nil {
+									wb.Marquee.recordRowRect(r.Key, rect)
+								}
 							}).
-							OnClick(func() {
-								wb.SplitTree.ActivePaneID.Set(PaneFiles)
-								wb.SelectedRow.Set(r.Key)
-								if !isParentNav && r.HasEntryID && !r.IsDir {
-									wb.FocusedID.Set(int(r.ID))
-									if wb.IsPaneVisible(PanePreview) {
-										wb.LoadPreviewAsync(r.ID)
-									}
-								}
-								if wb.DblClick.RegisterClick("grid:" + r.Key) {
-									if isParentNav {
-										wb.NavigateUp()
-									} else if r.IsDir {
-										wb.NavigateToDir(r.FullPath)
-									} else if r.Flags&vfs.EntryFlagNestedHint != 0 && r.HasEntryID {
-										wb.drillIntoNestedAsync(r)
-									} else if r.HasEntryID {
-										wb.OpenPreviewForEntry(r.ID, false)
-									}
-								}
+							OnPointer(func(ev ui.PointerEvent) {
+								rCopy := r
+								wb.handleBrowserViewportPointer(ev, &rCopy, rows)
 							}).
 							Style(
 								s.Width(132),
@@ -303,6 +286,7 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 									if !isParentNav {
 										renderSquareCheck(selMap[r.Key], wb.tPeek("table.select_all"), func() {
 											table.ToggleRowKey(wb.SelectedRows, r.Key)
+											wb.SelectionAnchor.Set(r.Key)
 										})
 									} else {
 										ui.Box().Style(s.Width(12))
@@ -317,8 +301,8 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 									}
 								})
 
-								// Middle visual preview tile
-								ui.Box().Style(
+								// Middle visual preview tile (dragging the thumbnail extracts files out; dragging elsewhere selects with marquee)
+								thumbBox := ui.Box().Style(
 									s.Width(s.Fill),
 									s.Height(74),
 									s.Align(s.Center),
@@ -327,7 +311,14 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 									s.BorderWidth(1),
 									s.BorderColor(s.Palette.Border),
 									s.Overflow(s.Clip),
-								).Children(func() {
+								)
+								if !isParentNav {
+									rDrag := r
+									thumbBox.DragStartDistance(6).DragDataFrom(func() mytransfer.Data {
+										return wb.DragDataForRow(rDrag)
+									})
+								}
+								thumbBox.Children(func() {
 									if thumb != nil {
 										imgRef := thumb
 										ui.Image(func() ui.ImageSource { return imgRef }).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))

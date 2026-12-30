@@ -14,11 +14,13 @@ import (
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/bzip2"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lz4"
+	_ "github.com/scriptk1d/packvector/pkg/codec/lzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lzw"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
 	_ "github.com/scriptk1d/packvector/pkg/format/ar"
 	_ "github.com/scriptk1d/packvector/pkg/format/arj"
 	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
+	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
 	_ "github.com/scriptk1d/packvector/pkg/format/erofs"
 	_ "github.com/scriptk1d/packvector/pkg/format/exfat"
@@ -283,7 +285,7 @@ func TestAllNewlyWritableFormatsEnginePackEditAndConvert(t *testing.T) {
 		})
 	}
 
-	// Verify standalone rawstream .Z round-trip and ConvertOrEncryptActive across new formats.
+	// Verify standalone rawstream .Z & .lz plus compound .tar.lz / .cpio.lz round-trips and in-place mutation.
 	rawZ := filepath.Join(tmp, "single.txt.Z")
 	if res, err := engine.ExecutePack(ctx, engine.PackJob{
 		OutputPath:    rawZ,
@@ -291,6 +293,44 @@ func TestAllNewlyWritableFormatsEnginePackEditAndConvert(t *testing.T) {
 		TestAfterPack: true,
 	}); err != nil || !res.Verified {
 		t.Fatalf("ExecutePack standalone .Z failed: res=%+v err=%v", res, err)
+	}
+	rawLZ := filepath.Join(tmp, "single.txt.lz")
+	if res, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath:    rawLZ,
+		Inputs:        []string{keepSrc},
+		TestAfterPack: true,
+	}); err != nil || !res.Verified {
+		t.Fatalf("ExecutePack standalone .lz failed: res=%+v err=%v", res, err)
+	}
+	tarLZ := filepath.Join(tmp, "bundle.tar.lz")
+	if res, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath:    tarLZ,
+		Inputs:        []string{keepSrc, addSrc},
+		TestAfterPack: true,
+	}); err != nil || !res.Verified || res.EntriesCount != 2 {
+		t.Fatalf("ExecutePack .tar.lz failed: res=%+v err=%v", res, err)
+	}
+	cpioLZ := filepath.Join(tmp, "bundle.cpio.lz")
+	if res, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath:    cpioLZ,
+		Inputs:        []string{keepSrc},
+		TestAfterPack: true,
+	}); err != nil || !res.Verified {
+		t.Fatalf("ExecutePack .cpio.lz failed: res=%+v err=%v", res, err)
+	}
+	lzSess := engine.NewSession()
+	defer lzSess.Close()
+	if err := lzSess.OpenRootFile(ctx, tarLZ, nil); err != nil {
+		t.Fatalf("OpenRootFile .tar.lz: %v", err)
+	}
+	if renamed, err := lzSess.BatchRenamePathsInActive(ctx, engine.BatchRenameRule{
+		Paths:  []string{"keep.txt", "extra.txt"},
+		Prefix: "lz_",
+	}, nil, nil); err != nil || renamed != 2 {
+		t.Fatalf("BatchRenamePathsInActive on .tar.lz: renamed=%d err=%v", renamed, err)
+	}
+	if _, ok := lzSess.FindEntryByPath("lz_keep.txt"); !ok {
+		t.Fatal("expected lz_keep.txt inside .tar.lz after in-place batch rename")
 	}
 
 	convSess := engine.NewSession()

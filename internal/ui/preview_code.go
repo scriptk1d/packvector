@@ -300,7 +300,8 @@ func (wb *Workbench) populateCodePreviewContextMenu(m *ui.Menu) {
 		wb.CopyTextToClipboard(wb.tPeek("preview.mode.text"), wb.PreviewText.Peek())
 	})
 	if e, ok := wb.activePreviewEntry(); ok {
-		m.Item(wb.tPeek("ctx.preview.edit_file")).OnClick(func() {
+		writable, _, _ := wb.Session.CanMutateInPlace()
+		m.Item(wb.tPeek("ctx.preview.edit_file")).Disabled(!writable).OnClick(func() {
 			wb.LoadPreviewEditAsync(e.ID)
 		})
 	}
@@ -403,22 +404,31 @@ func (wb *Workbench) renderFullHeightEditPreview() {
 							})
 						}
 
+						saveDisabled := !writable || !dirty
 						saveBg := s.Palette.Accent
 						saveFg := s.Hex("#ffffff")
-						if !writable || !dirty {
+						saveBorder := s.Palette.Accent.Alpha(0.7)
+						saveCursor := s.CursorPointer
+						saveOpacity := float32(1)
+						if saveDisabled {
 							saveBg = s.Palette.Surface
 							saveFg = s.Palette.TextMuted
+							saveBorder = s.Palette.Border
+							saveCursor = s.CursorDefault
+							saveOpacity = 0.52
 						}
 						ui.ButtonBase().
 							Label("Preview Save To Archive").
 							Tooltip(wb.tPeek("preview.edit.save")+" (Ctrl+S)").
+							Disabled(saveDisabled).
 							OnClick(func() { wb.SavePreviewEditToArchive() }).
 							Style(
 								s.Height(20), s.Padding(0, 8), s.Gap(4), s.Radius(0),
 								s.Align(s.Center), s.Justify(s.Center),
 								s.Background(saveBg), s.TextColor(saveFg),
-								s.BorderWidth(1), s.BorderColor(s.Palette.Accent.Alpha(0.7)),
-								s.Cursor(s.CursorPointer), s.Shrink(0),
+								s.BorderWidth(1), s.BorderColor(saveBorder),
+								s.Opacity(saveOpacity),
+								s.Cursor(saveCursor), s.Shrink(0),
 							).
 							Children(func() {
 								ui.Icon(icons.Save).Style(s.Width(10), s.Height(10))
@@ -514,10 +524,11 @@ func (wb *Workbench) renderFullHeightMarkdownPreview() {
 			wb.CopyTextToClipboard("Markdown", wb.PreviewText.Peek())
 		})
 		if e, ok := wb.activePreviewEntry(); ok {
+			writable, _, _ := wb.Session.CanMutateInPlace()
 			m.Item(wb.tPeek("ctx.preview.view_source")).OnClick(func() {
 				wb.LoadPreviewSourceAsync(e.ID)
 			})
-			m.Item(wb.tPeek("ctx.preview.edit_file")).OnClick(func() {
+			m.Item(wb.tPeek("ctx.preview.edit_file")).Disabled(!writable).OnClick(func() {
 				wb.LoadPreviewEditAsync(e.ID)
 			})
 		}

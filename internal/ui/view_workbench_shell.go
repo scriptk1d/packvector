@@ -363,11 +363,15 @@ func (wb *Workbench) RenderRootView() {
 									m.Item(wb.tPeek("menu.extract_to")).Disabled(!hasArc).OnClick(func() { wb.TriggerExtractToFolder() })
 									m.Item(wb.tPeek("extract.title") + "...").Disabled(!hasArc).OnClick(func() { wb.OpenExtractOptionsModal(nil) })
 									m.Separator()
-									m.Item(wb.tPeek("menu.add_files")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) })
-									m.Item(wb.tPeek("menu.add_folder")).Disabled(!hasArc).OnClick(func() { wb.TriggerAddFolderToArchive(wb.CurrentDir.Peek()) })
+									m.Item(wb.tPeek("menu.add_files")).Disabled(!writable).OnClick(func() { wb.TriggerAddFilesToArchive(wb.CurrentDir.Peek()) })
+									m.Item(wb.tPeek("menu.add_folder")).Disabled(!writable).OnClick(func() { wb.TriggerAddFolderToArchive(wb.CurrentDir.Peek()) })
 									m.Item(wb.tPeek("menu.new_folder")).Disabled(!writable).OnClick(func() { wb.OpenNewFolderModal(wb.CurrentDir.Peek()) })
 									m.Item(wb.tPeek("menu.rename")).Disabled(!writable || wb.primarySelectedArchivePath() == "").OnClick(func() {
 										wb.OpenRenameModal(wb.primarySelectedArchivePath())
+									})
+									totalEntries, _, _, _ := wb.Session.ActiveStats()
+									m.Item(wb.tPeek("menu.batch_rename")).Disabled(!writable || totalEntries == 0).OnClick(func() {
+										wb.OpenBatchRenameModal(wb.activeSelectedArchivePaths())
 									})
 									m.Item(wb.tPeek("menu.delete")).Danger().Disabled(!writable || len(wb.activeSelectedArchivePaths()) == 0).OnClick(func() {
 										wb.RequestDeletePaths(wb.activeSelectedArchivePaths())

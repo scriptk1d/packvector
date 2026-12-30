@@ -10,6 +10,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/codec/deflate"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lz4"
+	_ "github.com/scriptk1d/packvector/pkg/codec/lzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lzw"
 	_ "github.com/scriptk1d/packvector/pkg/codec/pbzx"
 	_ "github.com/scriptk1d/packvector/pkg/codec/s2"

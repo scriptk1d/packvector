@@ -43,7 +43,7 @@ type PackJob struct {
 	OutputWriter        io.Writer // Optional destination writer (e.g. os.Stdout when CLI passes "-o -")
 	FormatID            string    // Optional override ("zip", "tar", "ar", "cpio", "rawstream")
 	ArchivePrefix       string    // Optional path prefix inside archive
-	CreateSFX           bool      // Prepend self-extracting ZIP stub (.sfx/.sh/.run/.exe)
+	CreateSFX           bool      // Prepend self-extracting ZIP or 7z stub (.sfx/.sh/.run/.exe)
 	SFXTarget           string    // "auto", "posix", or "windows" (PE32+ .exe)
 	SFXBanner           string    // Optional header banner printed when SFX executes
 	FlattenPaths        bool      // Store entries without source directory hierarchy
@@ -127,7 +127,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		if wOpts.SplitBytes > 0 {
 			return PackResult{}, fmt.Errorf("engine/pack: self-extracting (SFX) archives cannot be split across volumes")
 		}
-		if formatTarget != "zip" {
+		if formatTarget != "zip" && formatTarget != "7z" {
 			formatTarget = "zip"
 		}
 	}
@@ -181,7 +181,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 	}
 
 	if job.CreateSFX {
-		stub := BuildSFXStub(job.SFXTarget, job.OutputPath, job.SFXBanner)
+		stub := BuildSFXStubForFormat(formatTarget, job.SFXTarget, job.OutputPath, job.SFXBanner)
 		if _, sErr := rawOut.Write(stub); sErr != nil {
 			_ = rawOut.Close()
 			removePartial()
@@ -637,6 +637,7 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".tar.br", "tar", "brotli"},
 		{".tar.s2", "tar", "s2"},
 		{".tar.lzma", "tar", "lzma"},
+		{".tar.lz", "tar", "lzip"},
 		{".tlz", "tar", "lzma"},
 		{".tar.z", "tar", "compress"},
 		{".taz", "tar", "compress"},
@@ -648,9 +649,17 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".cpio.lz4", "cpio", "lz4"},
 		{".cpio.br", "cpio", "brotli"},
 		{".cpio.lzma", "cpio", "lzma"},
+		{".cpio.lz", "cpio", "lzip"},
 		{".cpio.s2", "cpio", "s2"},
 		{".cpio.z", "cpio", "compress"},
 		{".cpio", "cpio", ""},
+		{".7z.sh", "7z", out.CodecID},
+		{".7z.exe", "7z", out.CodecID},
+		{".7z.sfx", "7z", out.CodecID},
+		{".7z.run", "7z", out.CodecID},
+		{".zip.sh", "zip", out.CodecID},
+		{".zip.exe", "zip", out.CodecID},
+		{".zip.sfx", "zip", out.CodecID},
 		{".zip", "zip", out.CodecID},
 		{".7z", "7z", out.CodecID},
 		{".wim", "wim", out.CodecID},

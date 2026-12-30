@@ -14,7 +14,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -27,11 +26,15 @@ import (
 
 // ConvertArchiveJob configures converting or encrypting an open archive (in-place or to a new output file).
 type ConvertArchiveJob struct {
-	OutputPath string
-	InPlace    bool
-	FormatID   string
-	WriteOpts  vfs.WriteOptions
-	Comment    string
+	OutputPath     string
+	InPlace        bool
+	FormatID       string
+	WriteOpts      vfs.WriteOptions
+	Comment        string
+	CreateSFX      bool
+	SFXTarget      string
+	SFXBanner      string
+	CreateRecovery bool
 }
 
 // TestIntegrityResult summarizes a multi-core CRC-32 and stream decompression integrity test.
@@ -96,6 +99,10 @@ func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 		return "tar", vfs.WriteOptions{CodecID: "compress"}
 	case strings.HasSuffix(lowerDisk, ".tar.lzma") || strings.HasSuffix(lowerDisk, ".tlz"):
 		return "tar", vfs.WriteOptions{CodecID: "lzma", Level: 5}
+	case strings.HasSuffix(lowerDisk, ".tar.lz"):
+		return "tar", vfs.WriteOptions{CodecID: "lzip"}
+	case strings.HasSuffix(lowerDisk, ".cpio.lz"):
+		return "cpio", vfs.WriteOptions{CodecID: "lzip"}
 	case fid == "zip":
 		codec := sniffRewriteCodec(entries, 64, "deflate", func(m string, _ *vfs.Entry) string {
 			switch {
@@ -386,6 +393,9 @@ func (s *Session) ConvertOrEncryptActive(
 	onProg LoadProgressFunc,
 ) (PackResult, error) {
 	if job.InPlace {
+		if job.CreateSFX {
+			return PackResult{}, fmt.Errorf("engine/convert: self-extracting (SFX) output cannot be applied in-place")
+		}
 		writable, _, reason := s.CanMutateInPlace()
 		if !writable {
 			return PackResult{}, fmt.Errorf("cannot encrypt in-place: %s", reason)
@@ -415,207 +425,7 @@ func (s *Session) ConvertOrEncryptActive(
 		}, nil
 	}
 
-	if strings.TrimSpace(job.OutputPath) == "" {
-		return PackResult{}, fmt.Errorf("output archive path is required")
-	}
-
-	s.mu.RLock()
-	if len(s.layers) == 0 {
-		s.mu.RUnlock()
-		return PackResult{}, vfs.ErrEntryNotFound
-	}
-	cur := s.layers[len(s.layers)-1]
-	reader := cur.Reader
-	diskPath := cur.DiskPath
-	layerDepth := len(s.layers)
-	entries := slices.Clone(cur.Entries)
-	origComment := reader.Comment()
-	totalBytes := cur.Audit.TotalUncompressed
-	s.mu.RUnlock()
-
-	if pwd != nil && layerDepth == 1 && diskPath != "" {
-		hasEncrypted := false
-		for i := range entries {
-			if entries[i].Flags&vfs.EntryFlagEncrypted != 0 {
-				hasEncrypted = true
-				break
-			}
-		}
-		if hasEncrypted {
-			if src, sErr := vfs.OpenLocalArchiveSource(diskPath); sErr == nil {
-				var volOpener vfs.VolumeOpener
-				if src.VolumeCount <= 1 {
-					volOpener = vfs.OSVolumeOpener{Dir: filepath.Dir(diskPath)}
-				}
-				reAr, oErr := vfs.DefaultRegistry.Open(ctx, src.Reader, vfs.OpenOptions{
-					Name:     src.LogicalName,
-					Size:     src.TotalSize,
-					Password: pwd,
-					Volumes:  volOpener,
-				})
-				if oErr == nil {
-					defer reAr.Close()
-					defer src.Close()
-					reader = reAr
-					entries = slices.Clone(reAr.Entries())
-				} else {
-					_ = src.Close()
-				}
-			}
-		}
-	}
-
-	comment := job.Comment
-	if comment == "" {
-		comment = origComment
-	}
-
-	formatTarget, wOpts := normalizePackFormatAndCodec(job.OutputPath, job.FormatID, job.WriteOpts)
-	defer clear(wOpts.Password)
-	if wOpts.SizeHint <= 0 && totalBytes > 0 {
-		wOpts.SizeHint = totalBytes
-	}
-
-	if err := os.MkdirAll(filepath.Dir(job.OutputPath), 0o755); err != nil {
-		return PackResult{}, err
-	}
-
-	s.telemetry.BeginTask(max(totalBytes, 1), int64(len(entries)))
-	defer s.telemetry.EndTask()
-
-	var (
-		rawOut     io.WriteCloser
-		outputList []string
-		splitW     *vfs.SplitVolumeWriter
-	)
-	removePartial := func() {
-		if splitW != nil {
-			for _, vp := range splitW.CreatedVolumes() {
-				_ = os.Remove(vp)
-			}
-			return
-		}
-		_ = os.Remove(job.OutputPath)
-	}
-	if wOpts.SplitBytes > 0 {
-		sw, err := vfs.NewSplitVolumeWriter(job.OutputPath, wOpts.SplitBytes)
-		if err != nil {
-			return PackResult{}, err
-		}
-		splitW = sw
-		rawOut = sw
-	} else {
-		f, err := os.OpenFile(job.OutputPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-		if err != nil {
-			return PackResult{}, err
-		}
-		if formatTarget == "zip" {
-			rawOut = f
-		} else {
-			rawOut = newBufferedFileWriteCloser(f, 1<<20)
-		}
-		outputList = []string{job.OutputPath}
-	}
-
-	aw, err := vfs.DefaultRegistry.Create(ctx, formatTarget, rawOut, wOpts)
-	if err != nil {
-		_ = rawOut.Close()
-		removePartial()
-		return PackResult{}, err
-	}
-	if comment != "" {
-		_ = aw.SetComment(comment)
-	}
-
-	allIDs := make([]vfs.EntryID, len(entries))
-	hdrByID := make(map[vfs.EntryID]vfs.EntryHeader, len(entries))
-	for i := range entries {
-		allIDs[i] = entries[i].ID
-		hdrByID[entries[i].ID] = entryToHeader(&entries[i])
-	}
-
-	sink := &streamRewriteSink{
-		aw:         aw,
-		hdrByID:    hdrByID,
-		archName:   filepath.Base(job.OutputPath),
-		totalBytes: max(totalBytes, 1),
-		totalItems: len(entries),
-		tel:        s.telemetry,
-		onProg:     onProg,
-	}
-	if bw, ok := aw.(vfs.BatchArchiveWriter); ok && reader.Caps().Topology == vfs.TopologyRandomAccess {
-		batchCh := make(chan vfs.BatchItem, min(len(entries), 128))
-		go func() {
-			defer close(batchCh)
-			for i := range entries {
-				eCopy := entries[i]
-				hdr := hdrByID[eCopy.ID]
-				var openFn func(context.Context) (io.ReadCloser, error)
-				if eCopy.Mode.IsRegular() {
-					openFn = func(c context.Context) (io.ReadCloser, error) {
-						return reader.OpenEntry(c, eCopy.ID)
-					}
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case batchCh <- vfs.BatchItem{Header: hdr, Open: openFn}:
-				}
-			}
-		}()
-		var writtenRaw atomic.Int64
-		if err := bw.WriteBatch(ctx, batchCh, func(rawDelta, _ int64) {
-			writtenRaw.Add(rawDelta)
-			sink.addProgress(rawDelta, 1, "Compressing across CPU cores...")
-		}); err != nil {
-			_ = aw.Close()
-			_ = rawOut.Close()
-			removePartial()
-			return PackResult{}, err
-		}
-		if err := aw.Close(); err != nil {
-			_ = rawOut.Close()
-			removePartial()
-			return PackResult{}, err
-		}
-		if err := rawOut.Close(); err != nil {
-			removePartial()
-			return PackResult{}, err
-		}
-		if splitW != nil {
-			outputList = splitW.CreatedVolumes()
-		}
-		return PackResult{
-			OutputFiles:  outputList,
-			EntriesCount: len(entries),
-			RawBytes:     writtenRaw.Load(),
-		}, nil
-	}
-
-	if err := reader.ExtractBatch(ctx, allIDs, sink); err != nil {
-		_ = aw.Close()
-		_ = rawOut.Close()
-		removePartial()
-		return PackResult{}, err
-	}
-	if err := aw.Close(); err != nil {
-		_ = rawOut.Close()
-		removePartial()
-		return PackResult{}, err
-	}
-	if err := rawOut.Close(); err != nil {
-		removePartial()
-		return PackResult{}, err
-	}
-	if splitW != nil {
-		outputList = splitW.CreatedVolumes()
-	}
-
-	return PackResult{
-		OutputFiles:  outputList,
-		EntriesCount: len(entries),
-		RawBytes:     sink.writtenBytes.Load(),
-	}, nil
+	return s.convertActiveToFile(ctx, job, pwd, onProg)
 }
 
 func (s *Session) rewriteActiveInPlace(

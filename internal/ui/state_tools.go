@@ -62,9 +62,12 @@ type ToolsState struct {
 	salvageMu       sync.Mutex
 	salvageCancel   context.CancelFunc
 
-	BenchModal   *ui.Signal[bool]
-	BenchRunning *ui.Signal[bool]
-	BenchRows    *ui.Signal[[]BenchRow]
+	BenchModal      *ui.Signal[bool]
+	BenchRunning    *ui.Signal[bool]
+	BenchCategory   *ui.Signal[string]
+	BenchProgress   *ui.Signal[string]
+	BenchLastReport *ui.Signal[engine.BenchSuiteReport]
+	BenchRows       *ui.Signal[[]BenchRow]
 
 	AboutModal *ui.Signal[bool]
 	Updater    *UpdaterUIState
@@ -113,6 +116,9 @@ func newToolsState() ToolsState {
 		SalvageSelected:      ui.NewSignalFunc(map[vfs.EntryID]bool{}, nil),
 		BenchModal:           ui.NewSignal(false),
 		BenchRunning:         ui.NewSignal(false),
+		BenchCategory:        ui.NewSignal("all"),
+		BenchProgress:        ui.NewSignal(""),
+		BenchLastReport:      ui.NewSignalFunc(engine.BenchSuiteReport{}, nil),
 		BenchRows:            ui.NewSignalFunc([]BenchRow(nil), nil),
 		AboutModal:           ui.NewSignal(false),
 		Updater:              newUpdaterUIState(),

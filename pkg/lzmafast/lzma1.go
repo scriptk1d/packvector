@@ -4,9 +4,12 @@
 package lzmafast
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
+	"slices"
 	"sync"
 )
 
@@ -322,11 +325,14 @@ func NewLZMA1ReaderRaw(r io.Reader, props [5]byte, uncompSize int64) (*LZMA1Read
 	if int64(dictSize) > MaxDictCap {
 		return nil, ErrInvalidDictCap
 	}
-	effDict := max(int(dictSize), MinDictCap)
-	if uncompSize >= 0 && uncompSize < int64(effDict) {
-		effDict = max(int(uncompSize), MinDictCap)
+	effDict64 := max(int64(dictSize), int64(MinDictCap))
+	if uncompSize >= 0 && uncompSize < effDict64 {
+		effDict64 = max(uncompSize, int64(MinDictCap))
 	}
-	return newLZMA1ReaderCore(r, p, effDict, uncompSize)
+	if effDict64 > int64(math.MaxInt) {
+		return nil, ErrInvalidDictCap
+	}
+	return newLZMA1ReaderCore(r, p, int(effDict64), uncompSize)
 }
 
 func newLZMA1ReaderCore(r io.Reader, p Properties, dictCap int, size int64) (*LZMA1Reader, error) {
@@ -361,6 +367,60 @@ func (r *LZMA1Reader) release() {
 		putChunk64K(r.inBufPtr)
 		r.inBufPtr = nil
 	}
+	r.rd.buf = nil
+	r.rd.r = nil
+	r.rd.pos = 0
+	r.rd.end = 0
+}
+
+// EOSMarker reports whether the decoder observed an explicit LZMA end-of-stream marker.
+func (r *LZMA1Reader) EOSMarker() bool {
+	return r != nil && r.eosMarker
+}
+
+// DrainBuffered snapshots and consumes any unread lookahead bytes buffered in the
+// range decoder after decoding completes and before Close is called.
+func (r *LZMA1Reader) DrainBuffered() ([]byte, error) {
+	if r == nil || r.closed {
+		return nil, nil
+	}
+	var tail []byte
+	if r.rd.pos < r.rd.end && r.rd.end <= len(r.rd.buf) {
+		tail = slices.Clone(r.rd.buf[r.rd.pos:r.rd.end])
+		r.rd.pos = r.rd.end
+	}
+	return tail, r.rd.err
+}
+
+type lzmaErrReader struct {
+	err error
+}
+
+func (e lzmaErrReader) Read([]byte) (int, error) {
+	return 0, e.err
+}
+
+// RemainderReader returns an io.Reader yielding any unread bytes buffered in the
+// range decoder followed by the underlying reader. It should be called after
+// Read returns io.EOF and before Close.
+func (r *LZMA1Reader) RemainderReader() io.Reader {
+	if r == nil || r.closed {
+		return bytes.NewReader(nil)
+	}
+	tail, rdErr := r.DrainBuffered()
+	if rdErr != nil {
+		if len(tail) == 0 {
+			return lzmaErrReader{err: rdErr}
+		}
+		return io.MultiReader(bytes.NewReader(tail), lzmaErrReader{err: rdErr})
+	}
+	if r.rd.r == nil || r.rd.eof {
+		return bytes.NewReader(tail)
+	}
+	if len(tail) == 0 {
+		return r.rd.r
+	}
+	return io.MultiReader(bytes.NewReader(tail), r.rd.r)
 }
 
 func (r *LZMA1Reader) Close() error {

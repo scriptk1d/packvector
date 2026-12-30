@@ -159,6 +159,8 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 			return ".tar.s2"
 		case "lzma":
 			return ".tar.lzma"
+		case "lzip", "lz":
+			return ".tar.lz"
 		case "compress", "lzw", "z":
 			return ".tar.Z"
 		default:

@@ -25,14 +25,18 @@ func (wb *Workbench) populateWinRARToolsMenu(m *ui.Menu) {
 	m.Item(wb.tPeek("extract.title") + "...").Disabled(!hasArc).OnClick(func() {
 		wb.OpenExtractOptionsModal(nil)
 	})
-	m.Item(wb.tPeek("menu.add_files")).Disabled(!hasArc).OnClick(func() {
+	m.Item(wb.tPeek("menu.add_files")).Disabled(!writable).OnClick(func() {
 		wb.TriggerAddFilesToArchive(curDir)
 	})
-	m.Item(wb.tPeek("menu.add_folder")).Disabled(!hasArc).OnClick(func() {
+	m.Item(wb.tPeek("menu.add_folder")).Disabled(!writable).OnClick(func() {
 		wb.TriggerAddFolderToArchive(curDir)
 	})
 	m.Item(wb.tPeek("menu.new_folder")).Disabled(!writable).OnClick(func() {
 		wb.OpenNewFolderModal(curDir)
+	})
+	totalEntries, _, _, _ := wb.Session.ActiveStats()
+	m.Item(wb.tPeek("menu.batch_rename")).Disabled(!writable || totalEntries == 0).OnClick(func() {
+		wb.OpenBatchRenameModal(wb.activeSelectedArchivePaths())
 	})
 	m.Separator()
 	m.Item(wb.tPeek("menu.encrypt_convert")).Disabled(!hasArc).OnClick(func() {
@@ -78,8 +82,16 @@ func (wb *Workbench) populateWinRARToolsMenu(m *ui.Menu) {
 				wb.OpenRenameModal(selPaths[0])
 			})
 		}
+		m.Item(wb.tPeek("menu.batch_rename")).Disabled(!writable).OnClick(func() {
+			wb.OpenBatchRenameModal(selPaths)
+		})
 		m.Item(wb.tPeek("menu.delete")).Danger().Disabled(!writable).OnClick(func() {
 			wb.RequestDeletePaths(selPaths)
+		})
+	} else {
+		m.Separator()
+		m.Item(wb.tPeek("menu.batch_rename")).Disabled(!writable).OnClick(func() {
+			wb.OpenBatchRenameModal(nil)
 		})
 	}
 	m.Separator()
@@ -163,17 +175,17 @@ func (wb *Workbench) populateFileRowContextMenu(m *ui.Menu, r engine.EntryRow) {
 	if r.IsDir {
 		targetAddDir = r.FullPath
 		cleanDir := strings.TrimSuffix(r.Name, "/")
-		m.Item(wb.tPeek("ctx.add_files_into", cleanDir)).OnClick(func() {
+		m.Item(wb.tPeek("ctx.add_files_into", cleanDir)).Disabled(!writable).OnClick(func() {
 			wb.TriggerAddFilesToArchive(targetAddDir)
 		})
-		m.Item(wb.tPeek("ctx.add_folder_into", cleanDir)).OnClick(func() {
+		m.Item(wb.tPeek("ctx.add_folder_into", cleanDir)).Disabled(!writable).OnClick(func() {
 			wb.TriggerAddFolderToArchive(targetAddDir)
 		})
 	} else {
-		m.Item(wb.tPeek("ctx.add_files_cur")).OnClick(func() {
+		m.Item(wb.tPeek("ctx.add_files_cur")).Disabled(!writable).OnClick(func() {
 			wb.TriggerAddFilesToArchive(targetAddDir)
 		})
-		m.Item(wb.tPeek("ctx.add_folder_cur")).OnClick(func() {
+		m.Item(wb.tPeek("ctx.add_folder_cur")).Disabled(!writable).OnClick(func() {
 			wb.TriggerAddFolderToArchive(targetAddDir)
 		})
 	}
@@ -187,6 +199,13 @@ func (wb *Workbench) populateFileRowContextMenu(m *ui.Menu, r engine.EntryRow) {
 	m.Separator()
 	m.Item(wb.tPeek("ctx.rename")).Disabled(!writable).OnClick(func() {
 		wb.OpenRenameModal(r.FullPath)
+	})
+	m.Item(wb.tPeek("menu.batch_rename")).Disabled(!writable).OnClick(func() {
+		targets := []string{r.FullPath}
+		if sel := wb.activeSelectedArchivePaths(); len(sel) > 1 {
+			targets = sel
+		}
+		wb.OpenBatchRenameModal(targets)
 	})
 	delLabel := wb.tPeek("ctx.delete")
 	if len(selPaths) > 1 {
@@ -231,9 +250,11 @@ func (wb *Workbench) populateEmptyBrowserContextMenu(m *ui.Menu) {
 		m.Separator()
 	}
 
-	m.Item(wb.tPeek("ctx.add_files_cur")).OnClick(func() { wb.TriggerAddFilesToArchive(curDir) })
-	m.Item(wb.tPeek("ctx.add_folder_cur")).OnClick(func() { wb.TriggerAddFolderToArchive(curDir) })
+	m.Item(wb.tPeek("ctx.add_files_cur")).Disabled(!writable).OnClick(func() { wb.TriggerAddFilesToArchive(curDir) })
+	m.Item(wb.tPeek("ctx.add_folder_cur")).Disabled(!writable).OnClick(func() { wb.TriggerAddFolderToArchive(curDir) })
 	m.Item(wb.tPeek("ctx.new_folder")).Disabled(!writable).OnClick(func() { wb.OpenNewFolderModal(curDir) })
+	totalEntries, _, _, _ := wb.Session.ActiveStats()
+	m.Item(wb.tPeek("menu.batch_rename")).Disabled(!writable || totalEntries == 0).OnClick(func() { wb.OpenBatchRenameModal(nil) })
 	m.Separator()
 	m.Item(wb.tPeek("ctx.extract_all_here")).OnClick(func() { wb.TriggerExtractHere() })
 	m.Item(wb.tPeek("ctx.extract_all_to")).OnClick(func() { wb.TriggerExtractToFolder() })
@@ -292,10 +313,10 @@ func (wb *Workbench) populateDirTreeContextMenu(m *ui.Menu, n engine.DirTreeNode
 		})
 	}
 	m.Separator()
-	m.Item(wb.tPeek("ctx.add_files_cur")).OnClick(func() {
+	m.Item(wb.tPeek("ctx.add_files_cur")).Disabled(!writable).OnClick(func() {
 		wb.TriggerAddFilesToArchive(n.Path)
 	})
-	m.Item(wb.tPeek("ctx.add_folder_cur")).OnClick(func() {
+	m.Item(wb.tPeek("ctx.add_folder_cur")).Disabled(!writable).OnClick(func() {
 		wb.TriggerAddFolderToArchive(n.Path)
 	})
 	m.Item(wb.tPeek("ctx.new_subfolder")).Disabled(!writable).OnClick(func() {

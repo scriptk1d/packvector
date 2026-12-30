@@ -463,9 +463,10 @@ func (wb *Workbench) renderFullHeightJSONPreview() {
 										openSig.Set(jsonOpenState{raw: d.raw, open: map[string]bool{"$": true}})
 									})
 									if e, ok := wb.activePreviewEntry(); ok {
+										writable, _, _ := wb.Session.CanMutateInPlace()
 										m.Separator()
 										m.Item(wb.tPeek("ctx.preview.view_source")).OnClick(func() { wb.LoadPreviewSourceAsync(e.ID) })
-										m.Item(wb.tPeek("ctx.preview.edit_file")).OnClick(func() { wb.LoadPreviewEditAsync(e.ID) })
+										m.Item(wb.tPeek("ctx.preview.edit_file")).Disabled(!writable).OnClick(func() { wb.LoadPreviewEditAsync(e.ID) })
 									}
 									wb.appendCommonPreviewFileMenuItems(m, true)
 								}).
@@ -517,9 +518,10 @@ func (wb *Workbench) renderFullHeightJSONPreview() {
 									wb.CopyTextToClipboard("JSON", wb.PreviewText.Peek())
 								})
 								if e, ok := wb.activePreviewEntry(); ok {
+									writable, _, _ := wb.Session.CanMutateInPlace()
 									m.Separator()
 									m.Item(wb.tPeek("ctx.preview.view_source")).OnClick(func() { wb.LoadPreviewSourceAsync(e.ID) })
-									m.Item(wb.tPeek("ctx.preview.edit_file")).OnClick(func() { wb.LoadPreviewEditAsync(e.ID) })
+									m.Item(wb.tPeek("ctx.preview.edit_file")).Disabled(!writable).OnClick(func() { wb.LoadPreviewEditAsync(e.ID) })
 								}
 								wb.appendCommonPreviewFileMenuItems(m, true)
 							}).
@@ -554,8 +556,9 @@ func (wb *Workbench) renderFullHeightJSONPreview() {
 							wb.CopyTextToClipboard("JSON", wb.PreviewText.Peek())
 						})
 						if e, ok := wb.activePreviewEntry(); ok {
+							writable, _, _ := wb.Session.CanMutateInPlace()
 							m.Item(wb.tPeek("ctx.preview.view_source")).OnClick(func() { wb.LoadPreviewSourceAsync(e.ID) })
-							m.Item(wb.tPeek("ctx.preview.edit_file")).OnClick(func() { wb.LoadPreviewEditAsync(e.ID) })
+							m.Item(wb.tPeek("ctx.preview.edit_file")).Disabled(!writable).OnClick(func() { wb.LoadPreviewEditAsync(e.ID) })
 						}
 						wb.appendCommonPreviewFileMenuItems(m, true)
 					}).
@@ -720,6 +723,9 @@ func (wb *Workbench) renderFullHeightHexPreview() {
 			).Children(func() {
 				ui.Dynamic(func() {
 					_ = wb.Language.Get()
+					_ = wb.ArchiveEpoch.Get()
+					writable, _, reason := wb.Session.CanMutateInPlace()
+					hasData := wb.HexState != nil && len(wb.HexState.Data.Get()) > 0
 					editing := wb.PreviewHexEditMode.Get()
 					dirtyCount := len(wb.PreviewHexDirty.Get())
 					ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
@@ -732,26 +738,41 @@ func (wb *Workbench) renderFullHeightHexPreview() {
 					})
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Wrap(true)).Children(func() {
+						hexEditDisabled := !writable || !hasData
+						editTip := wb.tPeek("preview.hex.edit_bytes") + " (0-9 / A-F)"
+						if !writable && reason != "" {
+							editTip = reason
+						}
 						editBg := s.Palette.Background
 						editFg := s.Palette.Text
 						editBd := s.Palette.BorderStrong
 						editLbl := wb.tPeek("preview.hex.edit_bytes")
-						if editing {
+						editCursor := s.CursorPointer
+						editOpacity := float32(1)
+						if editing && !hexEditDisabled {
 							editBg = s.Hex("#f59e0b").Alpha(0.20)
 							editFg = s.Hex("#fbbf24")
 							editBd = s.Hex("#f59e0b")
 							editLbl = wb.tPeek("preview.hex.editing")
+						} else if hexEditDisabled {
+							editBg = s.Palette.Surface
+							editFg = s.Palette.TextMuted
+							editBd = s.Palette.Border
+							editCursor = s.CursorDefault
+							editOpacity = 0.45
 						}
 						ui.ButtonBase().
 							Label("Hex Edit Mode Toggle").
-							Tooltip(wb.tPeek("preview.hex.edit_bytes")+" (0-9 / A-F)").
+							Tooltip(editTip).
+							Disabled(hexEditDisabled).
 							OnClick(func() { wb.ToggleHexEditMode() }).
 							Style(
 								s.Height(20), s.Padding(0, 6), s.Gap(4), s.Radius(0),
 								s.Align(s.Center), s.Justify(s.Center),
 								s.Background(editBg), s.TextColor(editFg),
 								s.BorderWidth(1), s.BorderColor(editBd),
-								s.Cursor(s.CursorPointer), s.Shrink(0),
+								s.Opacity(editOpacity),
+								s.Cursor(editCursor), s.Shrink(0),
 							).
 							Children(func() {
 								ui.Icon(icons.Edit).Style(s.Width(10), s.Height(10))

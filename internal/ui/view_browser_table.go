@@ -359,16 +359,36 @@ func (wb *Workbench) renderEntryTablePane() {
 				})
 			})
 
-		// Virtualized O(visible) Row Viewport (with empty-space Right-Click Context Menu)
+		// Virtualized O(visible) Row Viewport (with empty-space Right-Click Context Menu & Marquee Box Selection)
 		ui.Box().
 			PopoverMenu(func(m *ui.Menu) {
 				applySquareMenuTheme(m)
 				wb.populateEmptyBrowserContextMenu(m)
 			}).
-			Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).
+			OnPointer(func(ev ui.PointerEvent) {
+				wb.handleBrowserViewportPointer(ev, nil, sortedRowsMemo.Get())
+			}).
+			DrawOver(func(p *ui.Painter, rect ui.Rect) {
+				wb.drawMarqueeOverlay(p, rect)
+			}).
+			Style(
+				s.Width(s.Fill),
+				s.Height(0),
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Dynamic(func() s.Attr {
+					if wb.Marquee != nil {
+						_ = wb.Marquee.Overlay.Get()
+					}
+					return s.Of()
+				}),
+			).
 			Children(func() {
 				ui.Dynamic(func() {
 					rows := sortedRowsMemo.Get()
+					if wb.Marquee != nil {
+						wb.Marquee.resetGeometry()
+					}
 					if len(rows) == 0 {
 						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							ui.Text(func() string { return wb.t("table.empty") }).
@@ -385,7 +405,7 @@ func (wb *Workbench) renderEntryTablePane() {
 						sortedRowsMemo.Get,
 						func(r engine.EntryRow) string { return r.Key },
 						func(r engine.EntryRow, _ ui.ListRow) {
-							wb.renderVirtualFileRow(r, tableCols)
+							wb.renderVirtualFileRow(r, tableCols, sortedRowsMemo.Get())
 						},
 					).RowHeight(30).Style(
 						s.Width(s.Fill),
@@ -426,8 +446,9 @@ func (wb *Workbench) renderEntryTablePane() {
 	})
 }
 
-func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column[engine.EntryRow]) {
+func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column[engine.EntryRow], visibleRows []engine.EntryRow) {
 	isParentNav := r.Key == ParentNavRowKey
+	rCopy := r
 
 	colDef := func(id string) float32 {
 		for _, c := range cols {
@@ -441,40 +462,15 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 	ui.Row().
 		PopoverMenu(func(m *ui.Menu) {
 			applySquareMenuTheme(m)
-			wb.populateFileRowContextMenu(m, r)
+			wb.populateFileRowContextMenu(m, rCopy)
 		}).
-		DragStartDistance(6).
-		DragDataFrom(func() mytransfer.Data {
-			return wb.DragDataForRow(r)
+		Draw(func(_ *ui.Painter, rect ui.Rect) {
+			if wb.Marquee != nil {
+				wb.Marquee.recordRowRect(rCopy.Key, rect)
+			}
 		}).
-		OnClick(func() {
-			wb.SplitTree.ActivePaneID.Set(PaneFiles)
-			wb.SelectedRow.Set(r.Key)
-			isDouble := wb.DblClick.RegisterClick(r.Key)
-			if isDouble {
-				if isParentNav {
-					wb.NavigateUp()
-					return
-				}
-				if r.IsDir {
-					wb.NavigateToDir(r.FullPath)
-					return
-				}
-				if r.Flags&vfs.EntryFlagNestedHint != 0 && r.HasEntryID {
-					wb.drillIntoNestedAsync(r)
-					return
-				}
-				if r.HasEntryID {
-					wb.OpenPreviewForEntry(r.ID, false)
-					return
-				}
-			}
-			if !r.IsDir && r.HasEntryID {
-				wb.FocusedID.Set(int(r.ID))
-				if wb.IsPaneVisible(PanePreview) {
-					wb.LoadPreviewAsync(r.ID)
-				}
-			}
+		OnPointer(func(ev ui.PointerEvent) {
+			wb.handleBrowserViewportPointer(ev, &rCopy, visibleRows)
 		}).
 		Style(
 			s.Width(s.Fill),
@@ -489,8 +485,8 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 			s.Cursor(s.CursorPointer),
 			s.Overflow(s.Clip),
 			s.Dynamic(func() s.Attr {
-				checked := !isParentNav && wb.SelectedRows.Get()[r.Key]
-				focused := wb.SelectedRow.Get() == r.Key
+				checked := !isParentNav && wb.SelectedRows.Get()[rCopy.Key]
+				focused := wb.SelectedRow.Get() == rCopy.Key
 				if checked || focused {
 					return s.Background(s.Palette.Accent.Alpha(0.15))
 				}
@@ -506,9 +502,10 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 					})
 				} else {
 					ui.Dynamic(func() {
-						checked := wb.SelectedRows.Get()[r.Key]
-						renderSquareCheck(checked, "Select "+r.Name, func() {
-							table.ToggleRowKey(wb.SelectedRows, r.Key)
+						checked := wb.SelectedRows.Get()[rCopy.Key]
+						renderSquareCheck(checked, "Select "+rCopy.Name, func() {
+							table.ToggleRowKey(wb.SelectedRows, rCopy.Key)
+							wb.SelectionAnchor.Set(rCopy.Key)
 						})
 					})
 				}
@@ -549,26 +546,34 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 						case isParentNav:
 							ic = icons.FolderOpen
 							icCol = s.Palette.Accent
-						case r.IsDir:
+						case rCopy.IsDir:
 							ic = icons.Folder
 							icCol = s.Palette.Accent
-						case r.Flags&vfs.EntryFlagThreatFlagged != 0:
+						case rCopy.Flags&vfs.EntryFlagThreatFlagged != 0:
 							ic = icons.Shield
 							icCol = s.Palette.Danger
-						case r.Flags&vfs.EntryFlagNestedHint != 0:
+						case rCopy.Flags&vfs.EntryFlagNestedHint != 0:
 							ic = icons.ArchiveZip
 							icCol = s.Hex("#f59e0b")
-						case r.Flags&vfs.EntryFlagEncrypted != 0:
+						case rCopy.Flags&vfs.EntryFlagEncrypted != 0:
 							ic = icons.Lock
 							icCol = s.Hex("#f59e0b")
-						case r.LinkTarget != "":
+						case rCopy.LinkTarget != "":
 							ic = icons.Link
 							icCol = s.Hex("#38bdf8")
 						}
-						ui.Icon(ic).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.Shrink(0))
-						label := r.Name
-						if r.LinkTarget != "" {
-							label += " -> " + r.LinkTarget
+						iconBox := ui.Box().Style(s.Width(16), s.Height(20), s.Align(s.Center), s.Justify(s.Center), s.Shrink(0))
+						if !isParentNav {
+							iconBox.DragStartDistance(6).DragDataFrom(func() mytransfer.Data {
+								return wb.DragDataForRow(rCopy)
+							})
+						}
+						iconBox.Children(func() {
+							ui.Icon(ic).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.Shrink(0))
+						})
+						label := rCopy.Name
+						if rCopy.LinkTarget != "" {
+							label += " -> " + rCopy.LinkTarget
 						}
 						weight := s.Regular
 						if isParentNav {

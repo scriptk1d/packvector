@@ -27,8 +27,8 @@
 
 | Workflow | Highlights |
 | :--- | :--- |
-| **Browse & Preview Before Extracting** | Open single archives, split volumes (`.001/.002/...`, `.z01/.zip`, `.part1.rar`), self-extracting archives, and nested archives directly; preview syntax-highlighted code, formatted Markdown, structured JSON, images, or hex bytes in place; edit text/hex entries inside writable archives without round-tripping manually |
-| **Create, Encrypt, Split & Convert** | Create `.zip`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, and `.tar.bz2` archives; protect sensitive archives with strong AES-256 encryption and encrypted file headers; split large backups across fixed volume sizes; and convert between formats in one step |
+| **Browse & Preview Before Extracting** | Open single archives, split volumes (`.001/.002/...`, `.z01/.zip`, `.part1.rar`), self-extracting archives, and nested archives directly; preview syntax-highlighted code, formatted Markdown, structured JSON, images, or hex bytes in place; edit text/hex entries or batch-rename files inside writable archives without round-tripping manually |
+| **Create, Encrypt, Split & Convert** | Create `.zip`, `.7z`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz`, `.tar.lz4`, `.tar.bz2`, and self-extracting (`.zip` / `.7z`) installers; protect archives with strong AES-256 encryption, encrypted headers, and `.pvrec` recovery records; split large backups across fixed volume sizes; and convert between formats in one step |
 | **Search, Compare & Clean Up Space** | Find matching file paths (`Ctrl+F`) or search text inside compressed files across the entire archive; inspect visual diffs (`Ctrl+D`) between two archive versions (added, removed, changed); locate exact duplicate files wasting space; and strip unwanted OS clutter (`.DS_Store`, `Thumbs.db`) |
 | **Protect & Repair Damaged Archives** | Generate `.pvrec` recovery records (`Protect & Repair`) to verify archive health and repair corrupted or truncated files byte-for-byte; salvage recoverable files even from broken ZIP archives missing directory headers |
 | **Safe Extraction & Security Screening** | Prevent files from scattering across your folder with Smart Folder extraction; guard against disguised executables and unsafe paths; preserve download origin warnings across platforms; and run built-in or custom security rules (compatible with Sigma and Nuclei rules) before trusting an archive |
@@ -41,11 +41,11 @@
 | Category | Formats | Open / Preview / Extract | Create / Edit / Convert |
 | :--- | :--- | :--- | :--- |
 | **Universal Archives** | `ZIP` / `ZIP64` (`.zip`, `.jar`, `.whl`, `.apk`, `.ipa`, `.xpi`, `.nupkg`), `LZH` (`.lzh`, `.lha`), `ARJ` (`.arj`) | Yes (encryption, multi-volume sets & damaged ZIP salvage) | Yes (create, convert, split & edit; AES-256 / ZipCrypto & SFX for ZIP) |
-| **Unix Archives** | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, `.tar.bz2`, `.tar.br`, `.tar.s2`, `.tar.lzma`, `.tar.Z` | Yes (including symlinks, hardlinks & permissions) | Yes (create, convert, split & edit across all codecs) |
-| **High-Ratio & Enterprise** | `7-Zip` (`.7z`, `.7z.001`, SFX), `CAB` (`.cab`), `WIM` (`.wim`), `RAR4` / `RAR5` (`.rar`, `.part1.rar`) | Yes (encrypted headers & multi-volume sets) | `7z`, `CAB` & `WIM` support create, convert & edit; `RAR` is read-only (convert to writable formats) |
-| **Packages & Containers** | `.deb` / `.ipk`, `.rpm`, `.xar` / `.pkg`, `.cpio`, `.ar`, `.cfb` / `.ole` / `.msi` | Browse, inspect & extract payloads | `.deb`, `.rpm`, `.xar`, `.cpio`, `.ar` & `.cfb` support create, convert & edit |
+| **Unix Archives** | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz`, `.tar.lz4`, `.tar.bz2`, `.tar.br`, `.tar.s2`, `.tar.lzma`, `.tar.Z` | Yes (including symlinks, hardlinks & permissions) | Yes (create, convert, split & edit across all codecs) |
+| **High-Ratio & Enterprise** | `7-Zip` (`.7z`, `.7z.001`, SFX), `CAB` (`.cab`), `WIM` (`.wim`), `RAR4` / `RAR5` (`.rar`, `.part1.rar`) | Yes (encrypted headers & multi-volume sets) | `7z` (with SFX & fast block editing), `CAB` & `WIM` support create, convert & edit; `RAR` is read-only (convert to writable formats) |
+| **Packages & Containers** | `.deb` / `.ipk`, `.rpm`, `.xar` / `.pkg`, `.cpio` (including `.cpio.lz`), `.ar`, `.cfb` / `.ole` / `.msi` | Browse, inspect & extract payloads | `.deb`, `.rpm`, `.xar`, `.cpio`, `.ar` & `.cfb` support create, convert & edit |
 | **Disk & Filesystem Images** | `.iso`, `.udf`, `.squashfs`/`.sqfs`/`.snap`, `.erofs`, `.ext4`/`.ext3`/`.ext2`, `.fat`/`.vfat`, `.exfat`, `.hfs`/`.hfsx`, `.ntfs`; wrapped `.vhd`, `.vhdx`, `.qcow2`, `.vmdk`, `.dmg`, `.simg`, `.AppImage` | Browse, preview, scan & extract files directly | Standalone `.iso`, `.udf`, `.squashfs`, `.erofs`, `.ext4`, `.fat`, `.exfat`, `.hfs` & `.ntfs` support create, convert & edit; wrapped disk/app containers stay read-only |
-| **Single-File Streams** | `.zst`, `.gz`, `.xz`, `.lzma`, `.lz4`, `.bz2`, `.br`, `.s2` / `.sz`, `.Z` | Inspect & decompress directly | All supported codecs (including `.Z`) |
+| **Single-File Streams** | `.zst`, `.gz`, `.xz`, `.lz`, `.lzma`, `.lz4`, `.bz2`, `.br`, `.s2` / `.sz`, `.Z` | Inspect & decompress directly | All supported codecs (including `.lz` & `.Z`) |
 
 ---
 
