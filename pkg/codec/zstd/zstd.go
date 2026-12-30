@@ -22,8 +22,9 @@ var (
 )
 
 type zstdEncPoolKey struct {
-	level       kpzstd.EncoderLevel
-	concurrency int
+	level            kpzstd.EncoderLevel
+	concurrency      int
+	concurrentBlocks bool
 }
 
 func init() {
@@ -160,7 +161,8 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 	}
 	workers := normalizeZstdWorkers(opts.Concurrency)
 	lvl := normalizeZstdLevel(opts.Level)
-	key := zstdEncPoolKey{level: lvl, concurrency: workers}
+	concurrentBlocks := workers > 1 && opts.SizeHint >= 64<<20
+	key := zstdEncPoolKey{level: lvl, concurrency: workers, concurrentBlocks: concurrentBlocks}
 	pool := getZstdEncPool(key)
 
 	if pooled, _ := pool.Get().(*kpzstd.Encoder); pooled != nil {
@@ -172,7 +174,9 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 		kpzstd.WithEncoderLevel(lvl),
 		kpzstd.WithEncoderConcurrency(workers),
 	}
-	if workers > 1 {
+	// WithConcurrentBlocks allocates a multi-megabyte ring buffer per streaming Reset;
+	// keep standard concurrent window encoding unless the caller hints a very large stream.
+	if concurrentBlocks {
 		encOpts = append(encOpts, kpzstd.WithConcurrentBlocks(true))
 	}
 	enc, err := kpzstd.NewWriter(w, encOpts...)

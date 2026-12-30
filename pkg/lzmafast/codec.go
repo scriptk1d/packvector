@@ -346,7 +346,7 @@ func encodeLit8Fast(re *rangeEncoder, probs *[litProbsPerState]uint16, cur, nr u
 // encodeLitBurst0 encodes src[pos:burstEnd] assuming s.state == 0, s.lc == 3, s.lpMask == 0, s.litExtra == nil, and pos > 0.
 //
 //go:noinline
-func encodeLitBurst0(re *rangeEncoder, s *lzmaState, src []byte, pos, burstEnd, posBias int) {
+func encodeLitBurst0Scalar(re *rangeEncoder, s *lzmaState, src []byte, pos, burstEnd, posBias int) {
 	src = src[:burstEnd]
 	nr := re.nrange
 	lw := re.low
@@ -988,7 +988,7 @@ func decodeLitUnmatchedFast(probs *[litProbsPerState]uint16, nr, cd uint32, b64 
 }
 
 //go:noinline
-func decodeLZMA1LitBurst0(
+func decodeLZMA1LitBurst0Scalar(
 	s *lzmaState,
 	dst []byte,
 	outPos, endPos int,

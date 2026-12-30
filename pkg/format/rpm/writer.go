@@ -129,7 +129,7 @@ var (
 	}
 	rpmBufioPool = sync.Pool{
 		New: func() any {
-			return bufio.NewWriterSize(io.Discard, 64<<10)
+			return bufio.NewWriterSize(io.Discard, 256<<10)
 		},
 	}
 	rpmSHA256Pool = sync.Pool{
@@ -137,7 +137,39 @@ var (
 			return sha256.New()
 		},
 	}
+	rpmMD5Pool = sync.Pool{
+		New: func() any {
+			return md5.New()
+		},
+	}
 )
+
+func acquireMD5() hash.Hash {
+	h := rpmMD5Pool.Get().(hash.Hash)
+	h.Reset()
+	return h
+}
+
+func releaseMD5(h hash.Hash) {
+	if h == nil {
+		return
+	}
+	h.Reset()
+	rpmMD5Pool.Put(h)
+}
+
+type rpmPayloadTee struct {
+	spool *rpmHybridSpool
+	h     hash.Hash
+}
+
+func (t rpmPayloadTee) Write(p []byte) (int, error) {
+	n, err := t.spool.Write(p)
+	if n > 0 {
+		_, _ = t.h.Write(p[:n])
+	}
+	return n, err
+}
 
 func acquireSHA256() hash.Hash {
 	h := rpmSHA256Pool.Get().(hash.Hash)
@@ -247,6 +279,86 @@ func (s *rpmHybridSpool) Write(p []byte) (int, error) {
 		s.size += int64(copied)
 	}
 	return written, nil
+}
+
+var errRPMFileTooLarge = errors.New("rpm: file exceeds 4 GiB newc CPIO limit")
+
+// readFromAndHash streams r directly into pooled 512 KiB slabs (spilling to a temp file
+// only when maxMemBytes is exceeded) while updating h in place, avoiding an extra copy buffer.
+func (s *rpmHybridSpool) readFromAndHash(ctx context.Context, r io.Reader, h hash.Hash, maxBytes int64) (int64, error) {
+	limit := s.maxMemBytes()
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		if !s.spilled {
+			slabIdx := int(s.size / rpmSpoolSlabSize)
+			slabOff := int(s.size % rpmSpoolSlabSize)
+			if s.size >= limit || slabIdx >= len(s.slabs) {
+				if err := s.spillToFile(); err != nil {
+					return total, err
+				}
+			} else {
+				ptr := s.slabs[slabIdx]
+				if ptr == nil {
+					ptr = rpmSlabPool.Get().(*[]byte)
+					s.slabs[slabIdx] = ptr
+					s.numSlabs = slabIdx + 1
+				}
+				avail := int64(rpmSpoolSlabSize - slabOff)
+				if rem := limit - s.size; rem < avail {
+					avail = rem
+				}
+				n, rErr := r.Read((*ptr)[slabOff : slabOff+int(avail)])
+				if n > 0 {
+					if total+int64(n) > maxBytes {
+						return total, errRPMFileTooLarge
+					}
+					chunk := (*ptr)[slabOff : slabOff+n]
+					_, _ = h.Write(chunk)
+					s.size += int64(n)
+					total += int64(n)
+				}
+				if rErr != nil {
+					if rErr == io.EOF {
+						return total, nil
+					}
+					return total, rErr
+				}
+				continue
+			}
+		}
+		// Spilled to temp file: stream with a pooled 64 KiB buffer.
+		buf := vfs.GetSmallBuf()
+		for {
+			if err := ctx.Err(); err != nil {
+				vfs.PutSmallBuf(buf)
+				return total, err
+			}
+			n, rErr := r.Read(buf)
+			if n > 0 {
+				if total+int64(n) > maxBytes {
+					vfs.PutSmallBuf(buf)
+					return total, errRPMFileTooLarge
+				}
+				if _, wErr := s.tmp.Write(buf[:n]); wErr != nil {
+					vfs.PutSmallBuf(buf)
+					return total, wErr
+				}
+				_, _ = h.Write(buf[:n])
+				s.size += int64(n)
+				total += int64(n)
+			}
+			if rErr != nil {
+				vfs.PutSmallBuf(buf)
+				if rErr == io.EOF {
+					return total, nil
+				}
+				return total, rErr
+			}
+		}
+	}
 }
 
 func (s *rpmHybridSpool) copyTo(dst io.Writer) error {
@@ -451,7 +563,7 @@ func newRPMWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.
 		seenPaths:   make(map[string]int),
 	}
 
-	dest := io.MultiWriter(&rw.payloadSpool, rw.payloadHash)
+	dest := rpmPayloadTee{spool: &rw.payloadSpool, h: rw.payloadHash}
 	var cpioDst io.Writer = dest
 	if codecName != "none" {
 		if sc, ok := codec.DefaultRegistry.Get(codecName); ok {
@@ -1232,38 +1344,16 @@ func (rw *rpmWriter) processBatchTask(ctx context.Context, it vfs.BatchItem, cle
 	sha := acquireSHA256()
 	defer releaseSHA256(sha)
 
-	copyBuf := vfs.GetSmallBuf()
-	defer vfs.PutSmallBuf(copyBuf)
-
-	for {
-		if err := ctx.Err(); err != nil {
-			res.cleanup()
-			res.err = err
-			return res
-		}
-		n, rErr := rc.Read(copyBuf)
-		if n > 0 {
-			if res.rawSize+int64(n) > rpmCPIOMaxSize {
-				res.cleanup()
-				res.err = fmt.Errorf("rpm: file %q exceeds 4 GiB newc CPIO limit", cleanPath)
-				return res
-			}
-			if _, wErr := res.spool.Write(copyBuf[:n]); wErr != nil {
-				res.cleanup()
-				res.err = wErr
-				return res
-			}
-			_, _ = sha.Write(copyBuf[:n])
-			res.rawSize += int64(n)
-		}
-		if rErr != nil {
-			if rErr == io.EOF {
-				break
-			}
-			res.cleanup()
+	n, rErr := res.spool.readFromAndHash(ctx, rc, sha, rpmCPIOMaxSize)
+	res.rawSize = n
+	if rErr != nil {
+		res.cleanup()
+		if errors.Is(rErr, errRPMFileTooLarge) {
+			res.err = fmt.Errorf("rpm: file %q exceeds 4 GiB newc CPIO limit", cleanPath)
+		} else {
 			res.err = rErr
-			return res
 		}
+		return res
 	}
 
 	var sumBuf [sha256.Size]byte
@@ -1646,23 +1736,24 @@ func (rw *rpmWriter) Close() error {
 
 	mainHdrBytes := rw.buildMainHeader(payloadDigestHex)
 
-	md := md5.New()
+	md := acquireMD5()
 	_, _ = md.Write(mainHdrBytes)
 	if err := rw.payloadSpool.copyTo(md); err != nil {
+		releaseMD5(md)
 		return err
 	}
-	md5Sum := md.Sum(nil)
+	var md5Arr [md5.Size]byte
+	md5Sum := md.Sum(md5Arr[:0])
+	releaseMD5(md)
 
 	sigHdrBytes := rw.buildSignatureHeader(mainHdrBytes, md5Sum)
 	lead := buildRPMLead(rw.meta)
 
-	if _, err := rw.out.Write(lead[:]); err != nil {
-		return err
-	}
-	if _, err := rw.out.Write(sigHdrBytes); err != nil {
-		return err
-	}
-	if _, err := rw.out.Write(mainHdrBytes); err != nil {
+	headerBlob := make([]byte, 0, len(lead)+len(sigHdrBytes)+len(mainHdrBytes))
+	headerBlob = append(headerBlob, lead[:]...)
+	headerBlob = append(headerBlob, sigHdrBytes...)
+	headerBlob = append(headerBlob, mainHdrBytes...)
+	if _, err := rw.out.Write(headerBlob); err != nil {
 		return err
 	}
 	return rw.payloadSpool.copyTo(rw.out)

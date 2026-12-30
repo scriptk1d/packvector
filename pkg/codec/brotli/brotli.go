@@ -139,6 +139,7 @@ func (p *pooledBrotliWriter) Close() error {
 	}
 	err := w.Close()
 	if err == nil && !failed && pool != nil {
+		w.Reset(io.Discard)
 		pool.Put(w)
 	}
 	return err

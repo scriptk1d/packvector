@@ -119,7 +119,7 @@ func putBZ2RawChunk(p *[]byte) {
 func getBZ2CompBuf(rawLen int) *bytes.Buffer {
 	buf := bz2CompChunkPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	if want := max(rawLen/3, 128); buf.Cap() < want {
+	if want := max(rawLen/2+1024, 512); buf.Cap() < want {
 		buf.Grow(want)
 	}
 	return buf
@@ -203,7 +203,10 @@ type bz2WorkTask struct {
 
 type parallelBzip2Writer struct {
 	dst        io.Writer
+	workers    int
+	level      int
 	blockSize  int
+	started    bool
 	curPtr     *[]byte
 	tasks      chan bz2WorkTask
 	results    chan (<-chan bz2ChunkResult)
@@ -233,23 +236,42 @@ func (p *parallelBzip2Writer) getErr() error {
 	return err
 }
 
-func newParallelBzip2Writer(dst io.Writer, workers, level int) *parallelBzip2Writer {
-	window := min(max(workers*2, 4), maxParallelBzip2Window)
-	pw := &parallelBzip2Writer{
-		dst:        dst,
-		blockSize:  pbzip2BlockSize,
-		curPtr:     getBZ2RawChunk(),
-		tasks:      make(chan bz2WorkTask, window),
-		results:    make(chan (<-chan bz2ChunkResult), window),
-		writerDone: make(chan error, 1),
+func bzip2LevelBlockSize(level int) int {
+	if level < dsbz2.BestSpeed || level > dsbz2.BestCompression {
+		return pbzip2BlockSize
 	}
+	// Match dsnet/compress internal BWT block size (level * 100,000 bytes) so every
+	// worker task encodes exactly one BWT block without intra-worker serialization.
+	return level * 100000
+}
 
-	pw.workerWG.Add(workers)
-	for range workers {
+func newParallelBzip2Writer(dst io.Writer, workers, level int) *parallelBzip2Writer {
+	return &parallelBzip2Writer{
+		dst:       dst,
+		workers:   workers,
+		level:     level,
+		blockSize: bzip2LevelBlockSize(level),
+		curPtr:    getBZ2RawChunk(),
+	}
+}
+
+func (p *parallelBzip2Writer) ensureStarted() {
+	if p.started {
+		return
+	}
+	p.started = true
+	window := min(max(p.workers*2, 4), maxParallelBzip2Window)
+	p.tasks = make(chan bz2WorkTask, window)
+	p.results = make(chan (<-chan bz2ChunkResult), window)
+	p.writerDone = make(chan error, 1)
+	level := p.level
+
+	p.workerWG.Add(p.workers)
+	for range p.workers {
 		go func() {
-			defer pw.workerWG.Done()
-			for t := range pw.tasks {
-				if prevErr := pw.getErr(); prevErr != nil {
+			defer p.workerWG.Done()
+			for t := range p.tasks {
+				if prevErr := p.getErr(); prevErr != nil {
 					putBZ2RawChunk(t.rawPtr)
 					t.resCh <- bz2ChunkResult{err: prevErr}
 					continue
@@ -268,7 +290,7 @@ func newParallelBzip2Writer(dst io.Writer, workers, level int) *parallelBzip2Wri
 				}
 				putBZ2RawChunk(t.rawPtr)
 				if err != nil {
-					pw.setErr(err)
+					p.setErr(err)
 					putBZ2CompBuf(out)
 					out = nil
 				}
@@ -279,7 +301,7 @@ func newParallelBzip2Writer(dst io.Writer, workers, level int) *parallelBzip2Wri
 
 	go func() {
 		var firstErr error
-		for resCh := range pw.results {
+		for resCh := range p.results {
 			res := <-resCh
 			if firstErr != nil {
 				putBZ2CompBuf(res.buf)
@@ -287,23 +309,22 @@ func newParallelBzip2Writer(dst io.Writer, workers, level int) *parallelBzip2Wri
 			}
 			if res.err != nil {
 				firstErr = res.err
-				pw.setErr(firstErr)
+				p.setErr(firstErr)
 				putBZ2CompBuf(res.buf)
 				continue
 			}
-			if _, wErr := pw.dst.Write(res.buf.Bytes()); wErr != nil {
+			if _, wErr := p.dst.Write(res.buf.Bytes()); wErr != nil {
 				firstErr = wErr
-				pw.setErr(firstErr)
+				p.setErr(firstErr)
 			}
 			putBZ2CompBuf(res.buf)
 		}
-		pw.writerDone <- firstErr
+		p.writerDone <- firstErr
 	}()
-
-	return pw
 }
 
 func (p *parallelBzip2Writer) submitChunk(rawPtr *[]byte) {
+	p.ensureStarted()
 	p.wroteAny = true
 	resCh := make(chan bz2ChunkResult, 1)
 	p.results <- resCh
@@ -343,6 +364,29 @@ func (p *parallelBzip2Writer) Close() error {
 		return nil
 	}
 	p.closed = true
+	if !p.started {
+		// Fast path for single-block streams: compress inline without spinning up workers.
+		chunkPtr := p.curPtr
+		p.curPtr = nil
+		if chunkPtr == nil {
+			return nil
+		}
+		defer putBZ2RawChunk(chunkPtr)
+		bw, err := getDSBzip2Writer(p.dst, p.level)
+		if err != nil {
+			return err
+		}
+		if len(*chunkPtr) > 0 {
+			_, err = bw.Write(*chunkPtr)
+		}
+		if cErr := bw.Close(); err == nil {
+			err = cErr
+		}
+		if err == nil {
+			putDSBzip2Writer(bw, p.level)
+		}
+		return err
+	}
 	if p.curPtr != nil {
 		if p.getErr() == nil && (len(*p.curPtr) > 0 || !p.wroteAny) {
 			chunkPtr := p.curPtr
