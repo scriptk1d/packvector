@@ -121,7 +121,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 								})
 							})
 
-							ui.Box().Style(
+							ui.Box().Label("Pack Source Drop Zone").Style(
 								s.Width(s.Fill),
 								s.Height(124),
 								s.Radius(0),
@@ -135,7 +135,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 									items := wb.PackSources.Get()
 									if len(items) == 0 {
 										ui.Column().Style(
-											s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+											s.Width(s.Fill), s.Height(122), s.Align(s.Center), s.Justify(s.Center), s.Gap(6),
 										).Children(func() {
 											ui.Icon(icons.ArchiveZip).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.TextMuted))
 											ui.Text(wb.tPeek("pack.drop_hint")).

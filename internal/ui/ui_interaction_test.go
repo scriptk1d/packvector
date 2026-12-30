@@ -2726,3 +2726,42 @@ func TestPackAndEncryptModalExtendedFormatsStayWithinBounds(t *testing.T) {
 		t.Fatalf("unexpected off-thread signal writes: %v", bad)
 	}
 }
+
+func TestPackModalEmptyDropZoneVerticallyCentered(t *testing.T) {
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+
+	wb.Language.Set(i18n.LangZHCN)
+	wb.PackSources.Set(nil)
+	wb.PackModal.Set(true)
+
+	tester := ui.NewTester(wb.RenderRootView, 1200, 820)
+	defer tester.Close()
+	tester.Frame()
+
+	zoneRect, ok := tester.Find("Pack Source Drop Zone")
+	if !ok {
+		t.Fatalf("missing Pack Source Drop Zone container")
+	}
+	hintText := i18n.T(i18n.LangZHCN, "pack.drop_hint")
+	hintRect, ok := tester.Find(hintText)
+	if !ok {
+		t.Fatalf("missing drop hint text %q", hintText)
+	}
+
+	// The hint sits just below the 20px icon (+6px gap) inside the 124px box, so its
+	// center should be slightly below the box midpoint (not pinned near the top edge).
+	zoneMidY := zoneRect.Y + zoneRect.H/2
+	hintMidY := hintRect.Y + hintRect.H/2
+	if hintMidY < zoneMidY-6 || hintMidY > zoneMidY+28 {
+		t.Fatalf("drop hint not vertically centered in drop zone: zone=[Y=%.1f..%.1f mid=%.1f] hint=[Y=%.1f..%.1f mid=%.1f]",
+			zoneRect.Y, zoneRect.Y+zoneRect.H, zoneMidY, hintRect.Y, hintRect.Y+hintRect.H, hintMidY)
+	}
+	// Also ensure horizontal centering inside the drop zone.
+	zoneMidX := zoneRect.X + zoneRect.W/2
+	hintMidX := hintRect.X + hintRect.W/2
+	if hintMidX < zoneMidX-8 || hintMidX > zoneMidX+8 {
+		t.Fatalf("drop hint not horizontally centered in drop zone: zoneMidX=%.1f hintMidX=%.1f", zoneMidX, hintMidX)
+	}
+}
