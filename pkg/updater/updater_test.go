@@ -581,3 +581,78 @@ func TestExpectedUpdateBinaryName(t *testing.T) {
 		}
 	}
 }
+
+func TestUnifiedReleaseAssetNamingClassification(t *testing.T) {
+	cases := []struct {
+		name     string
+		wantOS   string
+		wantArch string
+		wantFmt  PackageFormat
+		wantUniv bool
+	}{
+		{"packvector-v0.8.3-linux-amd64.deb", "linux", "amd64", FormatDEB, false},
+		{"packvector-v0.8.3-linux-amd64.rpm", "linux", "amd64", FormatRPM, false},
+		{"packvector-v0.8.3-linux-amd64.tar.gz", "linux", "amd64", FormatPortableTar, false},
+		{"packvector-v0.8.3-linux-arm64.deb", "linux", "arm64", FormatDEB, false},
+		{"packvector-v0.8.3-linux-arm64.rpm", "linux", "arm64", FormatRPM, false},
+		{"packvector-v0.8.3-linux-arm64.tar.gz", "linux", "arm64", FormatPortableTar, false},
+		{"packvector-v0.8.3-linux-386.tar.gz", "linux", "386", FormatPortableTar, false},
+		{"packvector-v0.8.3-linux-riscv64.tar.gz", "linux", "riscv64", FormatPortableTar, false},
+		{"packvector-v0.8.3-linux-loong64.tar.gz", "linux", "loong64", FormatPortableTar, false},
+		{"packvector-v0.8.3-macos-arm64.dmg", "darwin", "arm64", FormatDMG, false},
+		{"packvector-v0.8.3-macos-arm64.app.zip", "darwin", "arm64", FormatMacAppZip, false},
+		{"packvector-v0.8.3-macos-arm64.tar.gz", "darwin", "arm64", FormatPortableTar, false},
+		{"packvector-v0.8.3-macos-amd64.dmg", "darwin", "amd64", FormatDMG, false},
+		{"packvector-v0.8.3-macos-amd64.app.zip", "darwin", "amd64", FormatMacAppZip, false},
+		{"packvector-v0.8.3-macos-amd64.tar.gz", "darwin", "amd64", FormatPortableTar, false},
+		{"packvector-v0.8.3-macos-universal.dmg", "darwin", "universal", FormatDMG, true},
+		{"packvector-v0.8.3-macos-universal.app.zip", "darwin", "universal", FormatMacAppZip, true},
+		{"packvector-v0.8.3-windows-amd64-setup.exe", "windows", "amd64", FormatWinSetup, false},
+		{"packvector-v0.8.3-windows-amd64-portable.zip", "windows", "amd64", FormatPortableZip, false},
+		{"packvector-v0.8.3-windows-arm64-setup.exe", "windows", "arm64", FormatWinSetup, false},
+		{"packvector-v0.8.3-windows-arm64-portable.zip", "windows", "arm64", FormatPortableZip, false},
+		{"packvector-v0.8.3-windows-386-portable.zip", "windows", "386", FormatPortableZip, false},
+	}
+
+	var allAssets []ReleaseAsset
+	for _, tc := range cases {
+		gotOS, gotFmt, gotArch, gotUniv := ClassifyAssetFormat(tc.name)
+		if gotOS != tc.wantOS || gotArch != tc.wantArch || gotFmt != tc.wantFmt || gotUniv != tc.wantUniv {
+			t.Errorf("ClassifyAssetFormat(%q) = (%q, %q, %q, %v), want (%q, %q, %q, %v)",
+				tc.name, gotOS, gotFmt, gotArch, gotUniv, tc.wantOS, tc.wantFmt, tc.wantArch, tc.wantUniv)
+		}
+		allAssets = append(allAssets, ReleaseAsset{
+			Name:        tc.name,
+			DownloadURL: "https://example.test/" + tc.name,
+			Size:        1024,
+		})
+	}
+	allAssets = append(allAssets,
+		ReleaseAsset{Name: "packvector-v0.8.3-linux-amd64-PKGBUILD", DownloadURL: "https://example.test/pkgbuild-amd64"},
+		ReleaseAsset{Name: "packvector-v0.8.3-linux-arm64-PKGBUILD", DownloadURL: "https://example.test/pkgbuild-arm64"},
+		ReleaseAsset{Name: "SHA256SUMS.txt", DownloadURL: "https://example.test/SHA256SUMS.txt"},
+	)
+
+	// Verify best asset selection per platform/install method
+	picks := []struct {
+		env  RuntimeEnv
+		want string
+	}{
+		{RuntimeEnv{GOOS: "linux", GOARCH: "amd64", Method: InstallDEB}, "packvector-v0.8.3-linux-amd64.deb"},
+		{RuntimeEnv{GOOS: "linux", GOARCH: "arm64", Method: InstallRPM}, "packvector-v0.8.3-linux-arm64.rpm"},
+		{RuntimeEnv{GOOS: "linux", GOARCH: "riscv64", Method: InstallPortable}, "packvector-v0.8.3-linux-riscv64.tar.gz"},
+		{RuntimeEnv{GOOS: "darwin", GOARCH: "arm64", Method: InstallMacApp}, "packvector-v0.8.3-macos-arm64.app.zip"},
+		{RuntimeEnv{GOOS: "windows", GOARCH: "amd64", Method: InstallWinSetup}, "packvector-v0.8.3-windows-amd64-setup.exe"},
+		{RuntimeEnv{GOOS: "windows", GOARCH: "arm64", Method: InstallPortable}, "packvector-v0.8.3-windows-arm64-portable.zip"},
+	}
+	for _, p := range picks {
+		best := SelectBestAssetForEnv(allAssets, p.env)
+		if best == nil || best.Name != p.want {
+			got := "<nil>"
+			if best != nil {
+				got = best.Name
+			}
+			t.Errorf("SelectBestAssetForEnv(%+v) = %q, want %q", p.env, got, p.want)
+		}
+	}
+}

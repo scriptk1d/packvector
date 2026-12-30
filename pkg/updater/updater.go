@@ -162,7 +162,18 @@ func ClassifyAssetFormat(name string) (goos string, format PackageFormat, arch s
 			return "", FormatTarZst, arch, isUniversal
 		}
 	}
-	return nupdater.ClassifyAssetFormat(name)
+	goos, format, arch, isUniversal = nupdater.ClassifyAssetFormat(name)
+	if arch == "" && !isUniversal {
+		switch {
+		case strings.Contains(low, "riscv64"):
+			arch = "riscv64"
+		case strings.Contains(low, "loong64"):
+			arch = "loong64"
+		case strings.Contains(low, "-386") || strings.Contains(low, "_386") || strings.Contains(low, "i686"):
+			arch = "386"
+		}
+	}
+	return goos, format, arch, isUniversal
 }
 
 // RankCandidateAssets ranks compatible release artifacts for env using nothing/updater
@@ -178,6 +189,17 @@ func RankCandidateAssets(assets []ReleaseAsset, env RuntimeEnv) (candidates []Ca
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
+
+	// Filter out architecture-mismatched candidates (e.g. riscv64/loong64/386) that upstream left unclassified.
+	filtered := make([]CandidateAsset, 0, len(cands))
+	for _, c := range cands {
+		_, _, cArch, cUni := ClassifyAssetFormat(c.Asset.Name)
+		if cArch != "" && !cUni && cArch != goarch {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	cands = filtered
 
 	seen := make(map[string]bool, len(cands))
 	for _, c := range cands {

@@ -89,6 +89,7 @@ jobs:
           CGO_ENABLED: "0"
           GOEXPERIMENT: "simd"
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           sed -i "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" pkg/updater/updater.go
@@ -98,10 +99,13 @@ jobs:
             -o dist
 
           mkdir -p release-assets
-          cp "dist/linux-${MATRIX_ARCH}"/*.deb release-assets/
-          cp "dist/linux-${MATRIX_ARCH}"/*.rpm release-assets/
-          cp "dist/linux-${MATRIX_ARCH}"/*.tar.gz release-assets/
-          cp "dist/linux-${MATRIX_ARCH}/PKGBUILD" "release-assets/PKGBUILD-linux-${MATRIX_ARCH}"
+          DEB_SRC="$(ls "dist/linux-${MATRIX_ARCH}"/*.deb | head -n1)"
+          RPM_SRC="$(ls "dist/linux-${MATRIX_ARCH}"/*.rpm | head -n1)"
+          TGZ_SRC="$(ls "dist/linux-${MATRIX_ARCH}"/*.tar.gz | head -n1)"
+          cp "$DEB_SRC" "release-assets/packvector-${PREP_TAG}-linux-${MATRIX_ARCH}.deb"
+          cp "$RPM_SRC" "release-assets/packvector-${PREP_TAG}-linux-${MATRIX_ARCH}.rpm"
+          cp "$TGZ_SRC" "release-assets/packvector-${PREP_TAG}-linux-${MATRIX_ARCH}.tar.gz"
+          cp "dist/linux-${MATRIX_ARCH}/PKGBUILD" "release-assets/packvector-${PREP_TAG}-linux-${MATRIX_ARCH}-PKGBUILD"
           ls -lh release-assets/
 
       - name: Upload Linux release assets
@@ -146,9 +150,13 @@ jobs:
             if [ "$GOOS_T" = "windows" ]; then
               LDFLAGS="${LDFLAGS} -H=windowsgui"
             fi
-            STAGE="stage/packvector-${PREP_TAG}-${GOOS_T}-${GOARCH_T}"
+            OS_LABEL="${GOOS_T}"
+            if [ "$GOOS_T" = "darwin" ]; then
+              OS_LABEL="macos"
+            fi
+            STAGE="stage/packvector-${PREP_TAG}-${OS_LABEL}-${GOARCH_T}"
             mkdir -p "$STAGE"
-            echo "=== Building standalone ${GOOS_T}/${GOARCH_T} ==="
+            echo "=== Building standalone ${GOOS_T}/${GOARCH_T} (asset os=${OS_LABEL}) ==="
             GOOS="${GOOS_T}" GOARCH="${GOARCH_T}" go build \
               -trimpath \
               -ldflags="${LDFLAGS}" \
@@ -156,9 +164,9 @@ jobs:
               ./cmd/packvector
             cp LICENSE README.md "$STAGE/"
             if [ "$ARCHIVE" = "zip" ]; then
-              (cd stage && zip -q -r "../release-assets/packvector-${PREP_TAG}-${GOOS_T}-${GOARCH_T}-portable.zip" "packvector-${PREP_TAG}-${GOOS_T}-${GOARCH_T}")
+              (cd stage && zip -q -r "../release-assets/packvector-${PREP_TAG}-${OS_LABEL}-${GOARCH_T}-portable.zip" "packvector-${PREP_TAG}-${OS_LABEL}-${GOARCH_T}")
             else
-              tar -C stage -czf "release-assets/packvector-${PREP_TAG}-${GOOS_T}-${GOARCH_T}.tar.gz" "packvector-${PREP_TAG}-${GOOS_T}-${GOARCH_T}"
+              tar -C stage -czf "release-assets/packvector-${PREP_TAG}-${OS_LABEL}-${GOARCH_T}.tar.gz" "packvector-${PREP_TAG}-${OS_LABEL}-${GOARCH_T}"
             fi
           done
           ls -lh release-assets/
@@ -213,8 +221,9 @@ jobs:
               Write-Host "Verified $($exeFile.Name) ($arch) PE Subsystem = 2 (WINDOWS_GUI)"
             }
 
-            Get-ChildItem -Path $outDir -Filter "*setup*.exe" | ForEach-Object {
-              Copy-Item $_.FullName -Destination "release-assets/$($_.Name)"
+            $setupExe = Get-ChildItem -Path $outDir -Filter "*setup*.exe" | Select-Object -First 1
+            if ($setupExe) {
+              Copy-Item $setupExe.FullName -Destination "release-assets/packvector-$tag-windows-$arch-setup.exe"
             }
 
             $stageDir = "portable-stage/packvector-$tag-windows-$arch"
@@ -253,6 +262,7 @@ jobs:
           CGO_ENABLED: "0"
           GOEXPERIMENT: "simd"
           PREP_VERSION: ${{ needs.prepare.outputs.version }}
+          PREP_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           sed -i '' "s/^var AppVersion = \".*\"/var AppVersion = \"${PREP_VERSION}\"/" pkg/updater/updater.go
           mkdir -p release-assets
@@ -267,20 +277,15 @@ jobs:
               -o dist
 
             OUT_DIR="dist/darwin-${ARCH}"
-            for dmg in "${OUT_DIR}"/*.dmg; do
-              [ -e "$dmg" ] || continue
-              base="$(basename "$dmg")"
-              if [ "$ARCH" = "universal" ] && [[ "$base" != *universal* ]]; then
-                cp "$dmg" "release-assets/packvector-${PREP_VERSION}-macos-universal.dmg"
-              else
-                cp "$dmg" "release-assets/$base"
-              fi
-            done
+            DMG_SRC="$(ls "${OUT_DIR}"/*.dmg 2>/dev/null | head -n1 || true)"
+            if [ -n "$DMG_SRC" ] && [ -e "$DMG_SRC" ]; then
+              cp "$DMG_SRC" "release-assets/packvector-${PREP_TAG}-macos-${ARCH}.dmg"
+            fi
 
             if [ -d "${OUT_DIR}/PackVector.app" ]; then
               ditto -c -k --sequesterRsrc --keepParent \
                 "${OUT_DIR}/PackVector.app" \
-                "release-assets/packvector-${PREP_VERSION}-macos-${ARCH}.app.zip"
+                "release-assets/packvector-${PREP_TAG}-macos-${ARCH}.app.zip"
             fi
           done
           ls -lh release-assets/

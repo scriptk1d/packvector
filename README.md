@@ -55,7 +55,7 @@
 
 Download the package for your operating system from **[GitHub Releases](https://github.com/scriptk1d/packvector/releases)**:
 
-- **Windows**: Run `packvector-setup-*-amd64.exe` (or `arm64.exe`), or unzip the portable `.zip` package.
+- **Windows**: Run `packvector-v*-windows-amd64-setup.exe` (or `arm64-setup.exe`), or unzip the `*-windows-*-portable.zip` package.
 - **macOS**: Open the `.dmg` disk image or `.app.zip` bundle and drag **PackVector.app** into **Applications**.
 - **Linux**: Install the `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/RHEL) package, or unpack the `.tar.gz` bundle.
 - **In-App Updates**: Open **Help -> Check for Updates** inside the desktop app (or run `packvector update -apply`) to download verified updates, pick packages, and upgrade cleanly across user and system folders.
