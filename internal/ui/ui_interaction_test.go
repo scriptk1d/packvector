@@ -2053,10 +2053,11 @@ func TestUI7zSFXConvertRecoveryAndBatchRenameModal(t *testing.T) {
 	wb.PackCreateSFX.Set(false)
 	wb.PackModal.Set(true)
 	tester.Frame()
-	if _, ok := tester.Find("SFX"); !ok {
+	sfxLbl := i18n.T(i18n.LangEN, "pack.create_sfx")
+	if _, ok := tester.Find(sfxLbl); !ok {
 		t.Fatal("expected SFX switch visible in Pack modal when 7z format is selected")
 	}
-	if err := tester.Click("SFX"); err != nil {
+	if err := tester.Click(sfxLbl); err != nil {
 		t.Fatalf("click Pack SFX switch: %v", err)
 	}
 	tester.Frame()
@@ -2086,22 +2087,22 @@ func TestUI7zSFXConvertRecoveryAndBatchRenameModal(t *testing.T) {
 	}
 	wb.EncryptFormat.Set("tar.zst")
 	tester.Frame()
-	if _, ok := tester.Find("SFX"); ok {
+	if _, ok := tester.Find(sfxLbl); ok {
 		t.Fatal("expected SFX switch hidden for tar.zst in Convert modal")
 	}
 
 	wb.EncryptFormat.Set("zip")
 	tester.Frame()
-	if _, ok := tester.Find("SFX"); !ok {
+	if _, ok := tester.Find(sfxLbl); !ok {
 		t.Fatalf("expected SFX switch visible for zip in Convert modal (fmt=%q split=%q texts=%v)", wb.EncryptFormat.Peek(), wb.EncryptSplitSize.Peek(), tester.Texts())
 	}
 
 	wb.EncryptFormat.Set("7z")
 	tester.Frame()
-	if _, ok := tester.Find("SFX"); !ok {
+	if _, ok := tester.Find(sfxLbl); !ok {
 		t.Fatal("expected SFX switch visible for 7z in Convert modal")
 	}
-	if err := tester.Click("SFX"); err != nil {
+	if err := tester.Click(sfxLbl); err != nil {
 		t.Fatalf("click Convert SFX switch: %v", err)
 	}
 	tester.Frame()
@@ -2763,5 +2764,48 @@ func TestPackModalEmptyDropZoneVerticallyCentered(t *testing.T) {
 	hintMidX := hintRect.X + hintRect.W/2
 	if hintMidX < zoneMidX-8 || hintMidX > zoneMidX+8 {
 		t.Fatalf("drop hint not horizontally centered in drop zone: zoneMidX=%.1f hintMidX=%.1f", zoneMidX, hintMidX)
+	}
+}
+
+func TestGridViewClickAndDoubleClickEntersFolder(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := buildDemoArchive(t, tmp)
+
+	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
+	wb.Language.Set(i18n.LangEN)
+	wb.OpenArchivePathAsync(zipPath)
+	wb.CurrentDir.Set("")
+	wb.BrowserViewMode.Set("grid")
+
+	tester := ui.NewTester(wb.RenderRootView, 1280, 820)
+	defer tester.Close()
+	tester.Frame()
+
+	// Table column headers must be hidden in Grid view.
+	if _, ok := tester.Find("Column Header: raw_size"); ok {
+		t.Fatal("table column headers should be hidden in Grid view")
+	}
+
+	cardRect, ok := tester.Find("grid-card:docs/")
+	if !ok {
+		t.Fatal("missing grid-card:docs/ in Grid view")
+	}
+	center := ui.Point{X: cardRect.X + cardRect.W/2, Y: cardRect.Y + cardRect.H/2}
+
+	// Single-click directly on the thumbnail center must select the card.
+	tester.ClickAt(center)
+	tester.Frame()
+	if !wb.SelectedRows.Peek()["dir:docs"] && !wb.SelectedRows.Peek()["docs/"] && len(wb.SelectedRows.Peek()) == 0 {
+		t.Fatalf("expected single-click on grid card center to select docs/, SelectedRows=%v SelectedRow=%q",
+			wb.SelectedRows.Peek(), wb.SelectedRow.Peek())
+	}
+
+	// Double-click directly on the thumbnail center must enter the folder.
+	tester.ClickCount(center, 2)
+	tester.Frame()
+	if got := wb.CurrentDir.Peek(); got != "docs" {
+		t.Fatalf("expected double-click on grid card center to enter docs/, got CurrentDir=%q", got)
 	}
 }

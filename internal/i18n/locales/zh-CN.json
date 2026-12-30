@@ -852,7 +852,7 @@
   "pack.comment_placeholder": "输入可选的压缩包说明或发布备注...",
   "pack.split_label": "分卷拆分",
   "pack.split.custom_mb": "自定义 (MB)",
-  "pack.create_sfx": "创建自解压压缩包 (SFX)",
+  "pack.create_sfx": "生成自解压程序 (SFX)",
   "pack.create_pvrec": "同时生成恢复记录 (.pvrec)",
   "ctx.entry_properties": "条目属性与哈希校验... (Alt+Enter)",
   "entryprop.title": "文件条目属性与加密哈希校验",
@@ -1024,5 +1024,9 @@
   "modal.bench.cat_security": "安全加密",
   "modal.bench.cat_simd": "硬件向量",
   "modal.bench.copy_report": "复制报告",
-  "modal.bench.summary_fmt": "已完成 %d 项基准测试 (%d MiB 样本 · 耗时 %.1f ms)"
+  "modal.bench.summary_fmt": "已完成 %d 项基准测试 (%d MiB 样本 · 耗时 %.1f ms)",
+  "pack.pwd_confirm_placeholder": "再次输入密码以确认",
+  "search.chip.content": "搜索内容",
+  "search.chip.case": "区分大小写",
+  "table.grid_hint": "单击选中 · 双击打开 · 拖动框选"
 }

@@ -852,7 +852,7 @@
   "pack.comment_placeholder": "任意のアーカイブメモやリリース説明を入力...",
   "pack.split_label": "ボリューム分割",
   "pack.split.custom_mb": "カスタム (MB)",
-  "pack.create_sfx": "自己解凍アーカイブ (SFX) を作成",
+  "pack.create_sfx": "自己解凍実行ファイルを作成 (SFX)",
   "pack.create_pvrec": "リカバリレコード (.pvrec) を作成",
   "ctx.entry_properties": "プロパティとハッシュ... (Alt+Enter)",
   "entryprop.title": "エントリのプロパティと暗号学的ハッシュ",
@@ -1024,5 +1024,9 @@
   "modal.bench.cat_security": "セキュリティ",
   "modal.bench.cat_simd": "SIMD",
   "modal.bench.copy_report": "レポートをコピー",
-  "modal.bench.summary_fmt": "%d 項目の計測完了 (%d MiB コーパス · %.1f ms)"
+  "modal.bench.summary_fmt": "%d 項目の計測完了 (%d MiB コーパス · %.1f ms)",
+  "pack.pwd_confirm_placeholder": "確認用パスワードを再入力",
+  "search.chip.content": "内容を検索",
+  "search.chip.case": "大文字小文字を区別",
+  "table.grid_hint": "クリックで選択 · ダブルクリックで開く · ドラッグで範囲選択"
 }

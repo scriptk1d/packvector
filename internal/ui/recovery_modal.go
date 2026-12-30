@@ -556,7 +556,7 @@ func (wb *Workbench) renderRecoveryModal() {
 								if caps.VectorBits <= 64 {
 									tone = badge.ToneNeutral
 								}
-								badge.Pill(fmt.Sprintf("SIMD: %s", caps.PrimarySIMD), tone)
+								badge.Pill(fmt.Sprintf("SIMD: %s", strings.TrimSuffix(caps.PrimarySIMD, " (Goasm)")), tone)
 							})
 
 							// Redundancy selector + PAR 2.0 mode toggle
@@ -582,7 +582,10 @@ func (wb *Workbench) renderRecoveryModal() {
 							// Live verification / status box
 							ui.Dynamic(func() {
 								st := wb.RecoveryStatus.Get()
-								summary := wb.RecoverySummary.Get()
+								summary := strings.TrimSpace(wb.RecoverySummary.Get())
+								if summary == "" {
+									return
+								}
 								borderCol := s.Palette.Border
 								txtCol := s.Palette.TextMuted
 								switch st {

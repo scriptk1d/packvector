@@ -223,7 +223,7 @@ func (wb *Workbench) renderBenchModal() {
 								if caps.VectorBits <= 64 {
 									tone = badge.ToneNeutral
 								}
-								badge.Pill(caps.PrimarySIMD, tone)
+								badge.Pill(strings.TrimSuffix(caps.PrimarySIMD, " (Goasm)"), tone)
 							})
 
 							renderSquareSegmented([]input.SegmentOption{
@@ -246,7 +246,7 @@ func (wb *Workbench) renderBenchModal() {
 								ui.Text(wb.tPeek("modal.bench.col_pack")).Style(s.Width(96), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 								ui.Text(wb.tPeek("modal.bench.col_extract")).Style(s.Width(92), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 								ui.Text(wb.tPeek("modal.bench.col_ratio")).Style(s.Width(58), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-								ui.Text(wb.tPeek("modal.bench.col_files_s")).Style(s.Width(68), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.Text(wb.tPeek("modal.bench.col_files_s")).Style(s.Width(88), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 								ui.Text(wb.tPeek("modal.bench.col_alloc")).Style(s.Width(72), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 								ui.Text(wb.tPeek("modal.bench.col_time")).Style(s.Width(68), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 							})
@@ -278,12 +278,12 @@ func (wb *Workbench) renderBenchModal() {
 														ui.Text(string(r.Category)+" · "+r.Detail).Style(s.Font("monospace"), s.FontSize(9), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 													}
 												})
-												ui.Text(r.PackStr).Style(s.Width(96), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent))
-												ui.Text(r.ExtractStr).Style(s.Width(92), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Text))
-												ui.Text(r.RatioStr).Style(s.Width(58), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
-												ui.Text(r.RateStr).Style(s.Width(68), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
-												ui.Text(r.AllocStr).Style(s.Width(72), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
-												ui.Text(r.ElapsedStr).Style(s.Width(68), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+												ui.Text(r.PackStr).Style(s.Width(96), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent), s.SingleLine(true))
+												ui.Text(r.ExtractStr).Style(s.Width(92), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Text), s.SingleLine(true))
+												ui.Text(r.RatioStr).Style(s.Width(58), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+												ui.Text(r.RateStr).Style(s.Width(88), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+												ui.Text(r.AllocStr).Style(s.Width(72), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+												ui.Text(r.ElapsedStr).Style(s.Width(68), s.TextAlign(s.End), s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 											})
 										}
 									})

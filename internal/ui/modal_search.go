@@ -192,9 +192,9 @@ func (wb *Workbench) renderGlobalSearchModal() {
 									_ = wb.Language.Get()
 									contentMode := wb.SearchContentMode.Get()
 									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-										renderSquareFilterChip("Grep Contents", wb.SearchContentMode)
+										renderSquareFilterChip(wb.tPeek("search.chip.content"), wb.SearchContentMode)
 										if contentMode {
-											renderSquareFilterChip("Aa Case", wb.SearchContentCase)
+											renderSquareFilterChip(wb.tPeek("search.chip.case"), wb.SearchContentCase)
 											renderSquareFilterChip(wb.tPeek("search.chip.regex"), wb.SearchContentRegex)
 											renderSquareToolbarButton("Grep", "Search archive file contents", icons.Search, true, func() {
 												wb.RunContentSearchActive()

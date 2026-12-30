@@ -135,229 +135,231 @@ func (wb *Workbench) renderEntryTablePane() {
 		// Sticky Sortable & Drag-Resizable Header Bar (Right-click to toggle columns or reset widths)
 		// NOTE: Never subscribe to wb.ColWidths inside an outer ui.Dynamic that recreates resize handles,
 		// so dragging a divider stays mounted and tracks the pointer smoothly at 120 FPS!
-		ui.Row().
-			PopoverMenu(func(m *ui.Menu) {
-				applySquareMenuTheme(m)
-				hidden := wb.ColHidden.Peek()
-				for _, col := range tableCols {
-					if col.ID == "name" {
-						continue
-					}
-					cCopy := col
-					prefix := "[x] "
-					if hidden[cCopy.ID] {
-						prefix = "[ ] "
-					}
-					m.Item(prefix + wb.localizedColTitle(cCopy.ID, cCopy.Title)).OnClick(func() {
-						wb.ToggleFileColVisible(cCopy.ID)
-					})
-				}
-				m.Separator()
-				m.Item(wb.tPeek("col.reset")).OnClick(func() {
-					wb.ResetFileColumns()
-				})
-			}).
-			Style(
-				s.Width(s.Fill),
-				s.Height(28),
-				s.Shrink(0),
-				s.Padding(0, 10),
-				s.Gap(0),
-				s.Align(s.Center),
-				s.Background(s.Palette.Background),
-				s.BorderWidth(0, 0, 1, 0),
-				s.BorderColor(s.Palette.Border),
-				s.Overflow(s.Clip),
-			).
-			Children(func() {
-				// Select-All checkbox (isolated reactive scope so column resize handles never unmount)
-				ui.Box().Style(s.Width(23), s.Shrink(0), s.Align(s.Start), s.Justify(s.Center)).Children(func() {
-					ui.Dynamic(func() {
-						rows := sortedRowsMemo.Get()
-						selMap := wb.SelectedRows.Get()
-						var selectableKeys []string
-						for i := range rows {
-							if rows[i].Key != ParentNavRowKey {
-								selectableKeys = append(selectableKeys, rows[i].Key)
-							}
+		ui.Show(func() bool { return wb.BrowserViewMode.Get() != "grid" }, func() {
+			ui.Row().
+				PopoverMenu(func(m *ui.Menu) {
+					applySquareMenuTheme(m)
+					hidden := wb.ColHidden.Peek()
+					for _, col := range tableCols {
+						if col.ID == "name" {
+							continue
 						}
-						allChecked := len(selectableKeys) > 0 && len(selMap) >= len(selectableKeys)
-						if allChecked {
-							for i := 0; i < min(len(selectableKeys), 256); i++ {
-								if !selMap[selectableKeys[i]] {
-									allChecked = false
-									break
+						cCopy := col
+						prefix := "[x] "
+						if hidden[cCopy.ID] {
+							prefix = "[ ] "
+						}
+						m.Item(prefix + wb.localizedColTitle(cCopy.ID, cCopy.Title)).OnClick(func() {
+							wb.ToggleFileColVisible(cCopy.ID)
+						})
+					}
+					m.Separator()
+					m.Item(wb.tPeek("col.reset")).OnClick(func() {
+						wb.ResetFileColumns()
+					})
+				}).
+				Style(
+					s.Width(s.Fill),
+					s.Height(28),
+					s.Shrink(0),
+					s.Padding(0, 10),
+					s.Gap(0),
+					s.Align(s.Center),
+					s.Background(s.Palette.Background),
+					s.BorderWidth(0, 0, 1, 0),
+					s.BorderColor(s.Palette.Border),
+					s.Overflow(s.Clip),
+				).
+				Children(func() {
+					// Select-All checkbox (isolated reactive scope so column resize handles never unmount)
+					ui.Box().Style(s.Width(23), s.Shrink(0), s.Align(s.Start), s.Justify(s.Center)).Children(func() {
+						ui.Dynamic(func() {
+							rows := sortedRowsMemo.Get()
+							selMap := wb.SelectedRows.Get()
+							var selectableKeys []string
+							for i := range rows {
+								if rows[i].Key != ParentNavRowKey {
+									selectableKeys = append(selectableKeys, rows[i].Key)
 								}
 							}
-						}
-						renderSquareCheck(allChecked, wb.tPeek("table.select_all"), func() {
-							table.SetAllRowKeys(wb.SelectedRows, selectableKeys, !allChecked)
+							allChecked := len(selectableKeys) > 0 && len(selMap) >= len(selectableKeys)
+							if allChecked {
+								for i := 0; i < min(len(selectableKeys), 256); i++ {
+									if !selMap[selectableKeys[i]] {
+										allChecked = false
+										break
+									}
+								}
+							}
+							renderSquareCheck(allChecked, wb.tPeek("table.select_all"), func() {
+								table.SetAllRowKeys(wb.SelectedRows, selectableKeys, !allChecked)
+							})
+						})
+					})
+
+					ui.Dynamic(func() {
+						hidden := wb.ColHidden.Get()
+						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Gap(0)).Children(func() {
+							for _, item := range tableCols {
+								if hidden[item.ID] {
+									continue
+								}
+								c := item
+								minW := c.MinWidth
+								if minW <= 0 {
+									minW = 48
+								}
+
+								var hdrCell ui.Element
+								justify := s.Start
+								if c.AlignEnd {
+									justify = s.End
+								}
+
+								if c.ID == "name" {
+									hdrCell = ui.ButtonBase().
+										Label("Column Header: "+c.ID).
+										Tooltip(wb.tPeek("table.col_sort.tip", wb.localizedColTitle(c.ID, c.Title))).
+										OnClick(func() {
+											table.CycleSort(wb.SortBy, wb.SortDesc, c.ID, c.DefaultDesc)
+										}).
+										Draw(func(_ *ui.Painter, r ui.Rect) {
+											if r.W > 0 {
+												nameRenderedW = r.W
+											}
+										}).
+										Style(
+											s.Height(s.Fill),
+											s.Padding(0, 4),
+											s.Align(s.Center),
+											s.Justify(justify),
+											s.Radius(0),
+											s.Hover(s.Background(s.Palette.SurfaceHover)),
+											s.Cursor(s.CursorPointer),
+											s.Overflow(s.Clip),
+											s.Dynamic(func() s.Attr {
+												if w, ok := wb.ColWidths.Get()["name"]; ok && w > 0 {
+													return s.Width(w)
+												}
+												return s.MinWidth(minW)
+											}),
+											s.Dynamic(func() s.Attr {
+												if w, ok := wb.ColWidths.Get()["name"]; ok && w > 0 {
+													return s.Grow(0)
+												}
+												return s.Grow(1)
+											}),
+											s.Dynamic(func() s.Attr {
+												if w, ok := wb.ColWidths.Get()["name"]; ok && w > 0 {
+													return s.Shrink(0)
+												}
+												return s.Shrink(1)
+											}),
+										)
+								} else {
+									hdrCell = ui.ButtonBase().
+										Label("Column Header: "+c.ID).
+										Tooltip(wb.tPeek("table.col_sort.tip", wb.localizedColTitle(c.ID, c.Title))).
+										OnClick(func() {
+											table.CycleSort(wb.SortBy, wb.SortDesc, c.ID, c.DefaultDesc)
+										}).
+										Style(
+											s.Height(s.Fill),
+											s.Padding(0, 4),
+											s.Align(s.Center),
+											s.Justify(justify),
+											s.Radius(0),
+											s.Shrink(0),
+											s.Hover(s.Background(s.Palette.SurfaceHover)),
+											s.Cursor(s.CursorPointer),
+											s.Overflow(s.Clip),
+											s.Dynamic(func() s.Attr {
+												return s.Width(wb.fileColWidth(c.ID, c.Width))
+											}),
+										)
+								}
+
+								hdrCell.Children(func() {
+									ui.Text(func() string {
+										_ = wb.Language.Get()
+										lbl := wb.localizedColTitle(c.ID, c.Title)
+										if wb.SortBy.Get() == c.ID {
+											if wb.SortDesc.Get() {
+												return lbl + " v"
+											}
+											return lbl + " ^"
+										}
+										return lbl
+									}).Style(
+										s.Font("monospace"),
+										s.FontSize(10.5),
+										s.FontWeight(s.Semibold),
+										s.SingleLine(true),
+										s.Dynamic(func() s.Attr {
+											if wb.SortBy.Get() == c.ID {
+												return s.TextColor(s.Palette.Accent)
+											}
+											return s.TextColor(s.Palette.TextMuted)
+										}),
+									)
+								})
+
+								// Persistent square column resize drag handle (never unmounts mid-drag!)
+								var (
+									dragging bool
+									startX   float32
+									origW    float32
+								)
+								ui.Box().
+									Label("Resize column "+c.ID).
+									Tooltip(wb.tPeek("table.col_resize.tip", wb.localizedColTitle(c.ID, c.Title))).
+									OnPointer(func(ev ui.PointerEvent) {
+										switch ev.Kind {
+										case ui.PointerPress:
+											if ev.Button == 0 {
+												if wb.DblClick.RegisterClick("col-reset:" + c.ID) {
+													wb.ClearFileColWidth(c.ID)
+													dragging = false
+													return
+												}
+												dragging = true
+												startX = ev.Window.X
+												if c.ID == "name" {
+													origW = wb.fileColWidthPeek("name", max(nameRenderedW, minW))
+												} else {
+													origW = wb.fileColWidthPeek(c.ID, c.Width)
+												}
+											}
+										case ui.PointerMove:
+											if dragging {
+												nw := max(minW, origW+(ev.Window.X-startX))
+												wb.SetFileColWidth(c.ID, nw)
+											}
+										case ui.PointerRelease, ui.PointerCancel:
+											dragging = false
+										}
+									}).
+									Style(
+										s.Width(7),
+										s.Height(s.Fill),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.Cursor(s.CursorResizeColumn),
+										s.Shrink(0),
+									).
+									Children(func() {
+										ui.Box().Style(
+											s.Width(1),
+											s.Height(14),
+											s.Background(s.Palette.BorderStrong),
+											s.Hover(s.Width(2), s.Background(s.Palette.Accent)),
+										)
+									})
+							}
 						})
 					})
 				})
-
-				ui.Dynamic(func() {
-					hidden := wb.ColHidden.Get()
-					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Gap(0)).Children(func() {
-						for _, item := range tableCols {
-							if hidden[item.ID] {
-								continue
-							}
-							c := item
-							minW := c.MinWidth
-							if minW <= 0 {
-								minW = 48
-							}
-
-							var hdrCell ui.Element
-							justify := s.Start
-							if c.AlignEnd {
-								justify = s.End
-							}
-
-							if c.ID == "name" {
-								hdrCell = ui.ButtonBase().
-									Label("Column Header: "+c.ID).
-									Tooltip(wb.tPeek("table.col_sort.tip", wb.localizedColTitle(c.ID, c.Title))).
-									OnClick(func() {
-										table.CycleSort(wb.SortBy, wb.SortDesc, c.ID, c.DefaultDesc)
-									}).
-									Draw(func(_ *ui.Painter, r ui.Rect) {
-										if r.W > 0 {
-											nameRenderedW = r.W
-										}
-									}).
-									Style(
-										s.Height(s.Fill),
-										s.Padding(0, 4),
-										s.Align(s.Center),
-										s.Justify(justify),
-										s.Radius(0),
-										s.Hover(s.Background(s.Palette.SurfaceHover)),
-										s.Cursor(s.CursorPointer),
-										s.Overflow(s.Clip),
-										s.Dynamic(func() s.Attr {
-											if w, ok := wb.ColWidths.Get()["name"]; ok && w > 0 {
-												return s.Width(w)
-											}
-											return s.MinWidth(minW)
-										}),
-										s.Dynamic(func() s.Attr {
-											if w, ok := wb.ColWidths.Get()["name"]; ok && w > 0 {
-												return s.Grow(0)
-											}
-											return s.Grow(1)
-										}),
-										s.Dynamic(func() s.Attr {
-											if w, ok := wb.ColWidths.Get()["name"]; ok && w > 0 {
-												return s.Shrink(0)
-											}
-											return s.Shrink(1)
-										}),
-									)
-							} else {
-								hdrCell = ui.ButtonBase().
-									Label("Column Header: "+c.ID).
-									Tooltip(wb.tPeek("table.col_sort.tip", wb.localizedColTitle(c.ID, c.Title))).
-									OnClick(func() {
-										table.CycleSort(wb.SortBy, wb.SortDesc, c.ID, c.DefaultDesc)
-									}).
-									Style(
-										s.Height(s.Fill),
-										s.Padding(0, 4),
-										s.Align(s.Center),
-										s.Justify(justify),
-										s.Radius(0),
-										s.Shrink(0),
-										s.Hover(s.Background(s.Palette.SurfaceHover)),
-										s.Cursor(s.CursorPointer),
-										s.Overflow(s.Clip),
-										s.Dynamic(func() s.Attr {
-											return s.Width(wb.fileColWidth(c.ID, c.Width))
-										}),
-									)
-							}
-
-							hdrCell.Children(func() {
-								ui.Text(func() string {
-									_ = wb.Language.Get()
-									lbl := wb.localizedColTitle(c.ID, c.Title)
-									if wb.SortBy.Get() == c.ID {
-										if wb.SortDesc.Get() {
-											return lbl + " v"
-										}
-										return lbl + " ^"
-									}
-									return lbl
-								}).Style(
-									s.Font("monospace"),
-									s.FontSize(10.5),
-									s.FontWeight(s.Semibold),
-									s.SingleLine(true),
-									s.Dynamic(func() s.Attr {
-										if wb.SortBy.Get() == c.ID {
-											return s.TextColor(s.Palette.Accent)
-										}
-										return s.TextColor(s.Palette.TextMuted)
-									}),
-								)
-							})
-
-							// Persistent square column resize drag handle (never unmounts mid-drag!)
-							var (
-								dragging bool
-								startX   float32
-								origW    float32
-							)
-							ui.Box().
-								Label("Resize column "+c.ID).
-								Tooltip(wb.tPeek("table.col_resize.tip", wb.localizedColTitle(c.ID, c.Title))).
-								OnPointer(func(ev ui.PointerEvent) {
-									switch ev.Kind {
-									case ui.PointerPress:
-										if ev.Button == 0 {
-											if wb.DblClick.RegisterClick("col-reset:" + c.ID) {
-												wb.ClearFileColWidth(c.ID)
-												dragging = false
-												return
-											}
-											dragging = true
-											startX = ev.Window.X
-											if c.ID == "name" {
-												origW = wb.fileColWidthPeek("name", max(nameRenderedW, minW))
-											} else {
-												origW = wb.fileColWidthPeek(c.ID, c.Width)
-											}
-										}
-									case ui.PointerMove:
-										if dragging {
-											nw := max(minW, origW+(ev.Window.X-startX))
-											wb.SetFileColWidth(c.ID, nw)
-										}
-									case ui.PointerRelease, ui.PointerCancel:
-										dragging = false
-									}
-								}).
-								Style(
-									s.Width(7),
-									s.Height(s.Fill),
-									s.Align(s.Center),
-									s.Justify(s.Center),
-									s.Cursor(s.CursorResizeColumn),
-									s.Shrink(0),
-								).
-								Children(func() {
-									ui.Box().Style(
-										s.Width(1),
-										s.Height(14),
-										s.Background(s.Palette.BorderStrong),
-										s.Hover(s.Width(2), s.Background(s.Palette.Accent)),
-									)
-								})
-						}
-					})
-				})
-			})
+		})
 
 		// Virtualized O(visible) Row Viewport (with empty-space Right-Click Context Menu & Marquee Box Selection)
 		ui.Box().
@@ -440,7 +442,12 @@ func (wb *Workbench) renderEntryTablePane() {
 				return wb.tPeek("table.items", n)
 			}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 
-			ui.Text(func() string { return wb.t("table.hint") }).
+			ui.Text(func() string {
+				if wb.BrowserViewMode.Get() == "grid" {
+					return wb.t("table.grid_hint")
+				}
+				return wb.t("table.hint")
+			}).
 				Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 		})
 	})

@@ -204,7 +204,7 @@ func (wb *Workbench) renderAboutModalBody() {
 								}
 							})
 						})
-						ui.Text(fmt.Sprintf("%s/%s · %s", runtime.GOOS, runtime.GOARCH, caps.PrimarySIMD)).
+						ui.Text(fmt.Sprintf("%s/%s · %s", runtime.GOOS, runtime.GOARCH, strings.TrimSuffix(caps.PrimarySIMD, " (Goasm)"))).
 							Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 					})
 				})

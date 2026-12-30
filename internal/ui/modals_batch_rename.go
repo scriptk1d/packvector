@@ -46,7 +46,7 @@ func (wb *Workbench) renderEncryptConvertSFXAndRecoverySection() {
 				renderSquareSwitch(wb.EncryptCreateRecovery, wb.tPeek("pack.create_pvrec"), nil)
 			}
 			if allowSFX && wb.EncryptCreateSFX != nil {
-				renderSquareSwitch(wb.EncryptCreateSFX, "SFX", nil)
+				renderSquareSwitch(wb.EncryptCreateSFX, wb.tPeek("pack.create_sfx"), nil)
 				if wb.EncryptCreateSFX.Get() {
 					ui.Column().Style(
 						s.Width(s.Fill),

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	s "github.com/egoist/mygo/style"
-	mytransfer "github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/icons"
@@ -228,8 +227,6 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 			ui.Dynamic(func() {
 				_ = wb.ThumbEpoch.Get()
 				_ = wb.Language.Get()
-				selRow := wb.SelectedRow.Get()
-				selMap := wb.SelectedRows.Get()
 				ui.Row().Style(
 					s.Width(s.Fill),
 					s.Wrap(true),
@@ -240,13 +237,6 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 					for _, item := range rows {
 						r := item
 						isParentNav := r.Key == ParentNavRowKey
-						isSelected := r.Key == selRow || selMap[r.Key]
-						bg := s.Palette.Surface
-						bd := s.Palette.Border
-						if isSelected {
-							bg = s.Palette.Accent.Alpha(0.14)
-							bd = s.Palette.Accent
-						}
 
 						var thumb ui.ImageSource
 						if !r.IsDir && r.HasEntryID {
@@ -255,6 +245,7 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 
 						ui.Column().
 							Key("grid:"+r.Key).
+							Label("grid-card:"+r.Name).
 							PopoverMenu(func(m *ui.Menu) {
 								applySquareMenuTheme(m)
 								wb.populateFileRowContextMenu(m, r)
@@ -274,19 +265,32 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 								s.Padding(6),
 								s.Gap(5),
 								s.Radius(0),
-								s.Background(bg),
 								s.BorderWidth(1),
-								s.BorderColor(bd),
 								s.Hover(s.Background(s.Palette.SurfaceHover)),
 								s.Cursor(s.CursorPointer),
+								s.Dynamic(func() s.Attr {
+									if r.Key == wb.SelectedRow.Get() || wb.SelectedRows.Get()[r.Key] {
+										return s.Background(s.Palette.Accent.Alpha(0.14))
+									}
+									return s.Background(s.Palette.Surface)
+								}),
+								s.Dynamic(func() s.Attr {
+									if r.Key == wb.SelectedRow.Get() || wb.SelectedRows.Get()[r.Key] {
+										return s.BorderColor(s.Palette.Accent)
+									}
+									return s.BorderColor(s.Palette.Border)
+								}),
 							).
 							Children(func() {
-								// Top row: select checkbox + codec pill
+								// Top row: select checkbox + size badge
 								ui.Row().Style(s.Width(s.Fill), s.Height(16), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 									if !isParentNav {
-										renderSquareCheck(selMap[r.Key], wb.tPeek("table.select_all"), func() {
-											table.ToggleRowKey(wb.SelectedRows, r.Key)
-											wb.SelectionAnchor.Set(r.Key)
+										ui.Dynamic(func() {
+											checked := wb.SelectedRows.Get()[r.Key]
+											renderSquareCheck(checked, "Select "+r.Name, func() {
+												table.ToggleRowKey(wb.SelectedRows, r.Key)
+												wb.SelectionAnchor.Set(r.Key)
+											})
 										})
 									} else {
 										ui.Box().Style(s.Width(12))
@@ -301,8 +305,8 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 									}
 								})
 
-								// Middle visual preview tile (dragging the thumbnail extracts files out; dragging elsewhere selects with marquee)
-								thumbBox := ui.Box().Style(
+								// Middle visual preview tile (clicks pass directly to the card pointer handler)
+								ui.Box().Style(
 									s.Width(s.Fill),
 									s.Height(74),
 									s.Align(s.Center),
@@ -311,14 +315,7 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 									s.BorderWidth(1),
 									s.BorderColor(s.Palette.Border),
 									s.Overflow(s.Clip),
-								)
-								if !isParentNav {
-									rDrag := r
-									thumbBox.DragStartDistance(6).DragDataFrom(func() mytransfer.Data {
-										return wb.DragDataForRow(rDrag)
-									})
-								}
-								thumbBox.Children(func() {
+								).Children(func() {
 									if thumb != nil {
 										imgRef := thumb
 										ui.Image(func() ui.ImageSource { return imgRef }).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))

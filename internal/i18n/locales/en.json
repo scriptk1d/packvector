@@ -852,7 +852,7 @@
   "pack.comment_placeholder": "Enter optional archive notes or release banner...",
   "pack.split_label": "Split into Volumes",
   "pack.split.custom_mb": "Custom (MB)",
-  "pack.create_sfx": "Create Self-Extracting Archive (SFX)",
+  "pack.create_sfx": "Self-extracting executable (SFX)",
   "pack.create_pvrec": "Create Recovery Record (.pvrec)",
   "ctx.entry_properties": "Properties & Hashes... (Alt+Enter)",
   "entryprop.title": "Entry Properties & Cryptographic Hashes",
@@ -1024,5 +1024,9 @@
   "modal.bench.cat_security": "Security",
   "modal.bench.cat_simd": "SIMD",
   "modal.bench.copy_report": "Copy Report",
-  "modal.bench.summary_fmt": "%d workloads measured across %d MiB corpus in %.1f ms"
+  "modal.bench.summary_fmt": "%d workloads measured across %d MiB corpus in %.1f ms",
+  "pack.pwd_confirm_placeholder": "Confirm AES-256 password",
+  "search.chip.content": "Search Contents",
+  "search.chip.case": "Match Case",
+  "table.grid_hint": "Click to select · Double-click to open · Drag to box-select"
 }

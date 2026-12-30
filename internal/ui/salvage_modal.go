@@ -471,7 +471,10 @@ func (wb *Workbench) renderSalvageModal() {
 
 							// Status banner
 							ui.Dynamic(func() {
-								st := wb.SalvageStatus.Get()
+								st := strings.TrimSpace(wb.SalvageStatus.Get())
+								if st == "" {
+									return
+								}
 								ui.Box().Style(
 									s.Width(s.Fill), s.Padding(8, 10),
 									s.Background(s.Palette.Background),
@@ -491,7 +494,7 @@ func (wb *Workbench) renderSalvageModal() {
 									entries := wb.SalvageEntries.Get()
 									sel := wb.SalvageSelected.Get()
 									if len(entries) == 0 {
-										ui.Box().Style(s.Width(s.Fill), s.Height(180), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+										ui.Box().Style(s.Width(s.Fill), s.Height(258), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 											ui.Text(wb.tPeek("salvage.empty")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										return

@@ -271,7 +271,7 @@ func (wb *Workbench) renderEncryptConvertModal() {
 												})
 												ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 													input.Password(wb.EncryptPasswordConfirm, input.PasswordOptions{
-														Placeholder: wb.tPeek("enc.pwd_placeholder") + " (Confirm)",
+														Placeholder: wb.tPeek("pack.pwd_confirm_placeholder"),
 														OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 														OnSubmit: func() {
 															wb.ExecuteEncryptConvertWithOptions()

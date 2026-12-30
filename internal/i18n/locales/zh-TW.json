@@ -852,7 +852,7 @@
   "pack.comment_placeholder": "輸入選填的壓縮檔說明或發布備註...",
   "pack.split_label": "分卷拆分",
   "pack.split.custom_mb": "自訂 (MB)",
-  "pack.create_sfx": "建立自解壓縮檔 (SFX)",
+  "pack.create_sfx": "產生自解壓程式 (SFX)",
   "pack.create_pvrec": "同時建立復原記錄 (.pvrec)",
   "ctx.entry_properties": "項目屬性與雜湊校驗... (Alt+Enter)",
   "entryprop.title": "檔案項目屬性與加密雜湊校驗",
@@ -1024,5 +1024,9 @@
   "modal.bench.cat_security": "安全加密",
   "modal.bench.cat_simd": "硬體向量",
   "modal.bench.copy_report": "複製報告",
-  "modal.bench.summary_fmt": "已完成 %d 項基準測試 (%d MiB 樣本 · 耗時 %.1f ms)"
+  "modal.bench.summary_fmt": "已完成 %d 項基準測試 (%d MiB 樣本 · 耗時 %.1f ms)",
+  "pack.pwd_confirm_placeholder": "再次輸入密碼以確認",
+  "search.chip.content": "搜尋內容",
+  "search.chip.case": "區分大小寫",
+  "table.grid_hint": "單擊選取 · 雙擊開啟 · 拖曳框選"
 }

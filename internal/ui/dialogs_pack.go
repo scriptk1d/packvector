@@ -304,37 +304,33 @@ func (wb *Workbench) renderZeroPathPackModal() {
 
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
-								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-										ui.Text(wb.tPeek("enc.split")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-										renderSquareSegmented([]input.SegmentOption{
-											{Key: "0", Label: wb.tPeek("settings.split.single")},
-											{Key: "100M", Label: "100M"},
-											{Key: "700M", Label: "700M"},
-											{Key: "2G", Label: "2G"},
-											{Key: "4092M", Label: "4092M"},
-											{Key: "4480M", Label: "4480M"},
-											{Key: "custom", Label: wb.tPeek("pack.split.custom_mb")},
-										}, wb.PackSplitSize, nil)
-										if wb.PackSplitSize.Get() == "custom" && wb.PackSplitCustomMB != nil {
-											ui.Box().Style(s.Width(116)).Children(func() {
-												input.Text(wb.PackSplitCustomMB, input.TextOptions{
-													Placeholder: wb.tPeek("pack.custom_mb_ph"),
-													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
-												})
+								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text(wb.tPeek("enc.split")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "0", Label: wb.tPeek("settings.split.single")},
+										{Key: "100M", Label: "100M"},
+										{Key: "700M", Label: "700M"},
+										{Key: "2G", Label: "2G"},
+										{Key: "4092M", Label: "4092M"},
+										{Key: "4480M", Label: "4480M"},
+										{Key: "custom", Label: wb.tPeek("pack.split.custom_mb")},
+									}, wb.PackSplitSize, nil)
+									if wb.PackSplitSize.Get() == "custom" && wb.PackSplitCustomMB != nil {
+										ui.Box().Style(s.Width(116)).Children(func() {
+											input.Text(wb.PackSplitCustomMB, input.TextOptions{
+												Placeholder: wb.tPeek("pack.custom_mb_ph"),
+												OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 											})
-										}
-									})
-									ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-										renderSquareSwitch(wb.PackCreateRecovery, ".pvrec", nil)
-										curPackFmt := wb.PackPreset.Get()
-										if strings.HasPrefix(curPackFmt, "zip") || curPackFmt == "7z" {
-											renderSquareSwitch(wb.PackCreateSFX, "SFX", nil)
-										}
-									})
+										})
+									}
 								})
-								if wb.PackSeparate != nil {
-									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(10)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(10)).Children(func() {
+									renderSquareSwitch(wb.PackCreateRecovery, wb.tPeek("pack.create_pvrec"), nil)
+									curPackFmt := wb.PackPreset.Get()
+									if strings.HasPrefix(curPackFmt, "zip") || curPackFmt == "7z" {
+										renderSquareSwitch(wb.PackCreateSFX, wb.tPeek("pack.create_sfx"), nil)
+									}
+									if wb.PackSeparate != nil {
 										renderSquareSwitch(wb.PackSeparate, wb.tPeek("pack.separate_archives"), nil)
 										renderSquareSwitch(wb.PackFlatten, wb.tPeek("pack.flatten_paths"), nil)
 										renderSquareSwitch(wb.PackFollowLinks, wb.tPeek("pack.follow_symlinks"), nil)
@@ -344,8 +340,8 @@ func (wb *Workbench) renderZeroPathPackModal() {
 												wb.PackTestAfter.Set(true)
 											}
 										})
-									})
-								}
+									}
+								})
 							})
 
 							ui.Dynamic(func() {
@@ -386,7 +382,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 											})
 											ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 												input.Password(wb.PackPasswordConfirm, input.PasswordOptions{
-													Placeholder: wb.tPeek("pack.pwd_placeholder") + " (Confirm)",
+													Placeholder: wb.tPeek("pack.pwd_confirm_placeholder"),
 													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
 												})
 											})
