@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -20,7 +19,6 @@ import (
 	"github.com/scriptk1d/nothing/feedback"
 
 	"github.com/scriptk1d/packvector/internal/engine"
-	"github.com/scriptk1d/packvector/internal/security"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -65,13 +63,23 @@ type TransferModalState struct {
 	PackModal           *ui.Signal[bool]
 	PackSources         *ui.Signal[[]PackSourceItem]
 	PackPreset          *ui.Signal[string]
+	PackCodec           *ui.Signal[string]
 	PackSpeed           *ui.Signal[string]
 	PackSolid           *ui.Signal[bool]
+	PackFilter          *ui.Signal[string]
+	PackExclude         *ui.Signal[string]
+	PackAddMode         *ui.Signal[string]
+	PackSeparate        *ui.Signal[bool]
+	PackFlatten         *ui.Signal[bool]
+	PackFollowLinks     *ui.Signal[bool]
+	PackTestAfter       *ui.Signal[bool]
+	PackDeleteSource    *ui.Signal[bool]
 	PackEncryptAES      *ui.Signal[bool]
 	PackEncryptHeaders  *ui.Signal[bool]
 	PackPassword        *ui.Signal[string]
 	PackPasswordConfirm *ui.Signal[string]
 	PackSplitSize       *ui.Signal[string]
+	PackSplitCustomMB   *ui.Signal[string]
 	PackComment         *ui.Signal[string]
 	PackCreateRecovery  *ui.Signal[bool]
 	PackCreateSFX       *ui.Signal[bool]
@@ -79,11 +87,14 @@ type TransferModalState struct {
 	PackSFXBanner       *ui.Signal[string]
 
 	ExtractSmartRoot    *ui.Signal[bool]
+	ExtractUnwrapNested *ui.Signal[bool]
 	ExtractModal        *ui.Signal[bool]
 	ExtractDestDir      *ui.Signal[string]
 	ExtractPolicy       *ui.Signal[string]
 	ExtractPathMode     *ui.Signal[string]
 	ExtractStripText    *ui.Signal[string]
+	ExtractInclude      *ui.Signal[string]
+	ExtractExclude      *ui.Signal[string]
 	ExtractKeepBroken   *ui.Signal[bool]
 	ExtractDeleteSource *ui.Signal[bool]
 	extractExplicitKeys []string
@@ -104,13 +115,16 @@ type TransferModalState struct {
 	EncryptModal           *ui.Signal[bool]
 	EncryptInPlace         *ui.Signal[bool]
 	EncryptFormat          *ui.Signal[string]
+	EncryptCodec           *ui.Signal[string]
 	EncryptSpeed           *ui.Signal[string]
 	EncryptSolid           *ui.Signal[bool]
+	EncryptFilter          *ui.Signal[string]
 	EncryptEnablePwd       *ui.Signal[bool]
 	EncryptHeaders         *ui.Signal[bool]
 	EncryptPassword        *ui.Signal[string]
 	EncryptPasswordConfirm *ui.Signal[string]
 	EncryptSplitSize       *ui.Signal[string]
+	EncryptSplitCustomMB   *ui.Signal[string]
 
 	NamePromptModal    *ui.Signal[bool]
 	NamePromptMode     *ui.Signal[string]
@@ -158,24 +172,37 @@ func newTransferModalState(initialArchivePath string, defCfg UserSettings) Trans
 		PackModal:              ui.NewSignal(false),
 		PackSources:            ui.NewSignalFunc([]PackSourceItem(nil), nil),
 		PackPreset:             ui.NewSignal(defCfg.DefaultFormat),
+		PackCodec:              ui.NewSignal(""),
 		PackSpeed:              ui.NewSignal(defCfg.DefaultSpeed),
 		PackSolid:              ui.NewSignal(true),
+		PackFilter:             ui.NewSignal("auto"),
+		PackExclude:            ui.NewSignal(""),
+		PackAddMode:            ui.NewSignal("replace"),
+		PackSeparate:           ui.NewSignal(false),
+		PackFlatten:            ui.NewSignal(false),
+		PackFollowLinks:        ui.NewSignal(false),
+		PackTestAfter:          ui.NewSignal(false),
+		PackDeleteSource:       ui.NewSignal(false),
 		PackEncryptAES:         ui.NewSignal(false),
 		PackEncryptHeaders:     ui.NewSignal(true),
 		PackPassword:           ui.NewSignal(""),
 		PackPasswordConfirm:    ui.NewSignal(""),
 		PackSplitSize:          ui.NewSignal(defCfg.DefaultSplit),
+		PackSplitCustomMB:      ui.NewSignal("100"),
 		PackComment:            ui.NewSignal(""),
 		PackCreateRecovery:     ui.NewSignal(false),
 		PackCreateSFX:          ui.NewSignal(false),
 		PackSFXTarget:          ui.NewSignal("auto"),
 		PackSFXBanner:          ui.NewSignal(""),
 		ExtractSmartRoot:       ui.NewSignal(defCfg.SmartRoot),
+		ExtractUnwrapNested:    ui.NewSignal(false),
 		ExtractModal:           ui.NewSignal(false),
 		ExtractDestDir:         ui.NewSignal(""),
 		ExtractPolicy:          ui.NewSignal(defCfg.ConflictPolicy),
 		ExtractPathMode:        ui.NewSignal("full"),
 		ExtractStripText:       ui.NewSignal("0"),
+		ExtractInclude:         ui.NewSignal(""),
+		ExtractExclude:         ui.NewSignal(""),
 		ExtractKeepBroken:      ui.NewSignal(false),
 		ExtractDeleteSource:    ui.NewSignal(false),
 		PasswordModal:          ui.NewSignal(false),
@@ -188,13 +215,16 @@ func newTransferModalState(initialArchivePath string, defCfg UserSettings) Trans
 		EncryptModal:           ui.NewSignal(false),
 		EncryptInPlace:         ui.NewSignal(false),
 		EncryptFormat:          ui.NewSignal("zip"),
+		EncryptCodec:           ui.NewSignal(""),
 		EncryptSpeed:           ui.NewSignal("balanced"),
 		EncryptSolid:           ui.NewSignal(true),
+		EncryptFilter:          ui.NewSignal("auto"),
 		EncryptEnablePwd:       ui.NewSignal(true),
 		EncryptHeaders:         ui.NewSignal(true),
 		EncryptPassword:        ui.NewSignal(""),
 		EncryptPasswordConfirm: ui.NewSignal(""),
 		EncryptSplitSize:       ui.NewSignal("0"),
+		EncryptSplitCustomMB:   ui.NewSignal("100"),
 		NamePromptModal:        ui.NewSignal(false),
 		NamePromptMode:         ui.NewSignal("rename"),
 		NamePromptTarget:       ui.NewSignal(""),
@@ -861,131 +891,4 @@ func (wb *Workbench) SubmitPasswordModal(canceled bool) {
 		default:
 		}
 	}
-}
-
-type conflictPromptReply struct {
-	Action   security.ConflictAction
-	ApplyAll bool
-}
-
-// OpenExtractOptionsModal opens the commercial extraction options dialog with optional selected row keys.
-func (wb *Workbench) OpenExtractOptionsModal(explicitKeys []string) {
-	if !wb.Session.HasActive() {
-		wb.ToastMgr.Push(wb.tPeek("toast.no_archive.title"), wb.tPeek("toast.no_archive.msg"), feedback.ToneWarning)
-		return
-	}
-	wb.extractExplicitKeys = slices.Clone(explicitKeys)
-	dest := wb.getLastDir()
-	if diskPath := wb.Session.ActiveDiskPath(); diskPath != "" {
-		dest = filepath.Dir(diskPath)
-	}
-	if dest == "" {
-		dest, _ = os.Getwd()
-	}
-	wb.ExtractDestDir.Set(dest)
-	if pol := wb.SettingConflictPolicy.Peek(); pol != "" {
-		wb.ExtractPolicy.Set(pol)
-	} else {
-		wb.ExtractPolicy.Set("overwrite")
-	}
-	wb.ExtractPathMode.Set("full")
-	wb.ExtractStripText.Set("0")
-	wb.ExtractKeepBroken.Set(false)
-	wb.ExtractDeleteSource.Set(false)
-	wb.ExtractModal.Set(true)
-}
-
-// ExecuteExtractOptionsModal validates extraction settings and launches extraction off the UI thread.
-func (wb *Workbench) ExecuteExtractOptionsModal() {
-	dest := strings.TrimSpace(wb.ExtractDestDir.Peek())
-	if dest == "" {
-		return
-	}
-	wb.setLastDir(dest)
-	wb.ExtractModal.Set(false)
-
-	mode := wb.ExtractPathMode.Peek()
-	flat := mode == "flat"
-	trimPrefix := ""
-	strip := 0
-	if mode == "relative" {
-		trimPrefix = strings.Trim(wb.CurrentDir.Peek(), "/")
-	} else if sVal, err := strconv.Atoi(strings.TrimSpace(wb.ExtractStripText.Peek())); err == nil && sVal > 0 {
-		strip = sVal
-	}
-	wb.runWorkbenchExtractWithOptions(
-		dest,
-		slices.Clone(wb.extractExplicitKeys),
-		wb.ExtractPolicy.Peek(),
-		flat,
-		strip,
-		trimPrefix,
-		wb.ExtractKeepBroken.Peek(),
-		wb.ExtractDeleteSource.Peek(),
-	)
-}
-
-// ResolveConflictPrompt unblocks a waiting RootWriter OnConflictInfo prompt with the user's decision.
-func (wb *Workbench) ResolveConflictPrompt(action security.ConflictAction) {
-	applyAll := wb.ConflictApplyAll.Peek()
-	wb.ConflictModal.Set(false)
-
-	wb.conflictMu.Lock()
-	ch := wb.conflictRespCh
-	wb.conflictRespCh = nil
-	wb.conflictMu.Unlock()
-
-	if ch != nil {
-		select {
-		case ch <- conflictPromptReply{Action: action, ApplyAll: applyAll}:
-		default:
-		}
-	}
-}
-
-func (wb *Workbench) buildRichConflictResolver(policyStr string) (security.ConflictPolicy, func(context.Context, security.ConflictInfo) (security.ConflictAction, error)) {
-	pol := security.ParseConflictPolicy(policyStr)
-	if pol == security.ConflictPolicyDefault {
-		pol = security.ConflictPolicyOverwriteAll
-	}
-	if pol != security.ConflictPolicyAsk {
-		return pol, nil
-	}
-	var stickyMu sync.Mutex
-	var stickyAction security.ConflictAction
-	promptFn := func(ctx context.Context, info security.ConflictInfo) (security.ConflictAction, error) {
-		stickyMu.Lock()
-		cached := stickyAction
-		stickyMu.Unlock()
-		if cached != 0 {
-			return cached, nil
-		}
-
-		wb.conflictMu.Lock()
-		ch := make(chan conflictPromptReply, 1)
-		wb.conflictRespCh = ch
-		wb.conflictMu.Unlock()
-
-		wb.postUI(func() {
-			wb.ConflictPromptPath.Set(info.RelPath)
-			wb.ConflictApplyAll.Set(false)
-			wb.ConflictModal.Set(true)
-		})
-
-		select {
-		case <-ctx.Done():
-			return security.ConflictAbort, ctx.Err()
-		case rep := <-ch:
-			if rep.ApplyAll && rep.Action != 0 {
-				stickyMu.Lock()
-				stickyAction = rep.Action
-				stickyMu.Unlock()
-			}
-			if rep.Action == 0 {
-				return security.ConflictSkip, nil
-			}
-			return rep.Action, nil
-		}
-	}
-	return security.ConflictPolicyAsk, promptFn
 }

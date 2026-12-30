@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
+	"github.com/scriptk1d/packvector/pkg/lzmafast"
 	uxz "github.com/ulikunitz/xz"
 	"github.com/ulikunitz/xz/lzma"
 )
@@ -49,36 +50,96 @@ func (XZDriver) MatchMagic(header []byte) bool {
 	return len(header) >= 6 && bytes.Equal(header[:6], xzMagic)
 }
 
-func (XZDriver) NewReader(r io.Reader, _ int) (io.ReadCloser, error) {
-	if _, ok := r.(io.ByteReader); !ok {
-		r = bufio.NewReaderSize(r, 256<<10)
+// Pooled block buffers for parallel XZ encoding & decoding (avoiding multi-MB GC churn).
+var (
+	xzPool64K  = sync.Pool{New: func() any { b := make([]byte, 64<<10); return &b }}
+	xzPool256K = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
+	xzPool512K = sync.Pool{New: func() any { b := make([]byte, 512<<10); return &b }}
+	xzPool1M   = sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
+	xzPool2M   = sync.Pool{New: func() any { b := make([]byte, 2<<20); return &b }}
+	xzPool4M   = sync.Pool{New: func() any { b := make([]byte, 4<<20); return &b }}
+)
+
+func getXZPoolBuf(need int) (*[]byte, int) {
+	switch {
+	case need <= 64<<10:
+		return xzPool64K.Get().(*[]byte), 64 << 10
+	case need <= 256<<10:
+		return xzPool256K.Get().(*[]byte), 256 << 10
+	case need <= 512<<10:
+		return xzPool512K.Get().(*[]byte), 512 << 10
+	case need <= 1<<20:
+		return xzPool1M.Get().(*[]byte), 1 << 20
+	case need <= 2<<20:
+		return xzPool2M.Get().(*[]byte), 2 << 20
+	case need <= 4<<20:
+		return xzPool4M.Get().(*[]byte), 4 << 20
+	default:
+		b := make([]byte, need)
+		return &b, 0
 	}
-	xr, err := uxz.NewReader(r)
-	if err != nil {
-		return nil, err
+}
+
+func putXZPoolBuf(p *[]byte, class int) {
+	if p == nil || class <= 0 {
+		return
 	}
-	return io.NopCloser(xr), nil
+	*p = (*p)[:cap(*p)]
+	switch class {
+	case 64 << 10:
+		xzPool64K.Put(p)
+	case 256 << 10:
+		xzPool256K.Put(p)
+	case 512 << 10:
+		xzPool512K.Put(p)
+	case 1 << 20:
+		xzPool1M.Put(p)
+	case 2 << 20:
+		xzPool2M.Put(p)
+	case 4 << 20:
+		xzPool4M.Put(p)
+	}
+}
+
+type bytesSizedReaderAt interface {
+	io.ReaderAt
+	Size() int64
+	Len() int
+}
+
+func (XZDriver) NewReader(r io.Reader, concurrency int) (io.ReadCloser, error) {
+	if br, ok := r.(bytesSizedReaderAt); ok {
+		rem := int64(br.Len())
+		off := br.Size() - rem
+		if off >= 0 && rem >= xzStreamHeaderLen+xzStreamFooterLen {
+			sec := io.NewSectionReader(br, off, rem)
+			if blocks, ok := parseXZBlockIndex(sec, rem); ok && len(blocks) >= 1 {
+				workers := concurrency
+				if workers <= 0 {
+					workers = max(runtime.GOMAXPROCS(0), 1)
+				}
+				return newParallelXZReader(sec, blocks, workers), nil
+			}
+		}
+	}
+	return newFastXZStreamReader(r)
 }
 
 // NewReaderAt parses XZ 1.0.4 Stream Footers and Indexes from the end of r in O(streams) time
 // and decodes independent blocks/streams concurrently across CPU cores.
-// Single-block or non-standard streams fall back seamlessly to buffered sequential decoding.
+// Non-standard streams fall back seamlessly to buffered sequential decoding.
 func (XZDriver) NewReaderAt(r io.ReaderAt, size int64, concurrency int) (io.ReadCloser, error) {
 	workers := concurrency
 	if workers <= 0 {
 		workers = max(runtime.GOMAXPROCS(0), 1)
 	}
-	if workers > 1 && size >= xzStreamHeaderLen+xzStreamFooterLen {
+	if size >= xzStreamHeaderLen+xzStreamFooterLen {
 		blocks, ok := parseXZBlockIndex(r, size)
-		if ok && len(blocks) > 1 {
+		if ok && len(blocks) >= 1 {
 			return newParallelXZReader(r, blocks, workers), nil
 		}
 	}
-	xr, err := uxz.NewReader(bufio.NewReaderSize(io.NewSectionReader(r, 0, size), 256<<10))
-	if err != nil {
-		return nil, err
-	}
-	return io.NopCloser(xr), nil
+	return newFastXZStreamReader(io.NewSectionReader(r, 0, size))
 }
 
 func xzLevelParams(level int) (blockSize int, cfg uxz.WriterConfig) {
@@ -108,11 +169,396 @@ func (XZDriver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, erro
 	if workers <= 0 {
 		workers = max(runtime.GOMAXPROCS(0), 1)
 	}
-	blockSize, cfg := xzLevelParams(opts.Level)
-	if workers <= 1 {
-		return cfg.NewWriter(w)
+	if opts.Level >= 7 {
+		blockSize, cfg := xzLevelParams(opts.Level)
+		if workers <= 1 {
+			return cfg.NewWriter(w)
+		}
+		return newParallelXZWriter(w, workers, blockSize, cfg), nil
 	}
-	return newParallelXZWriter(w, workers, blockSize, cfg), nil
+	blockSize := 512 << 10
+	if opts.Level > 0 && opts.Level <= 3 {
+		blockSize = 256 << 10
+	}
+	return newFastXZWriter(w, workers, blockSize, blockSize, opts.Level), nil
+}
+
+type replayPrefixReader struct {
+	r         io.Reader
+	buf       []byte
+	recording bool
+}
+
+func (p *replayPrefixReader) Read(dst []byte) (int, error) {
+	n, err := p.r.Read(dst)
+	if p.recording && n > 0 {
+		if len(p.buf)+n <= 64<<10 {
+			p.buf = append(p.buf, dst[:n]...)
+		} else {
+			p.recording = false
+			p.buf = nil
+		}
+	}
+	return n, err
+}
+
+type fastXZStreamReader struct {
+	rawR     io.Reader
+	pr       *replayPrefixReader
+	fastR    *lzmafast.XZReader
+	fallback io.Reader
+	emitted  int64
+	closed   bool
+}
+
+func newFastXZStreamReader(r io.Reader) (io.ReadCloser, error) {
+	pr := &replayPrefixReader{
+		r:         r,
+		recording: true,
+	}
+	fr, err := lzmafast.NewXZReader(pr, 128<<20)
+	if err != nil {
+		if errors.Is(err, lzmafast.ErrUnsupportedXZ) {
+			replay := io.MultiReader(bytes.NewReader(pr.buf), r)
+			pr.recording = false
+			pr.buf = nil
+			xr, uErr := uxz.NewReader(bufio.NewReaderSize(replay, 256<<10))
+			if uErr != nil {
+				return nil, uErr
+			}
+			return io.NopCloser(xr), nil
+		}
+		return nil, err
+	}
+	return &fastXZStreamReader{
+		rawR:  r,
+		pr:    pr,
+		fastR: fr,
+	}, nil
+}
+
+func (f *fastXZStreamReader) Read(p []byte) (int, error) {
+	if f.fallback != nil {
+		return f.fallback.Read(p)
+	}
+	n, err := f.fastR.Read(p)
+	if n > 0 {
+		f.emitted += int64(n)
+		if f.pr.recording {
+			f.pr.recording = false
+			f.pr.buf = nil
+		}
+	}
+	if err != nil && errors.Is(err, lzmafast.ErrUnsupportedXZ) && f.emitted == 0 && f.pr.recording {
+		replay := io.MultiReader(bytes.NewReader(f.pr.buf), f.rawR)
+		f.pr.recording = false
+		f.pr.buf = nil
+		_ = f.fastR.Close()
+		f.fastR = nil
+		xr, uErr := uxz.NewReader(bufio.NewReaderSize(replay, 256<<10))
+		if uErr != nil {
+			return 0, uErr
+		}
+		f.fallback = xr
+		return xr.Read(p)
+	}
+	return n, err
+}
+
+func (f *fastXZStreamReader) Close() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+	if f.fastR != nil {
+		return f.fastR.Close()
+	}
+	return nil
+}
+
+type fastXZBlockRes struct {
+	inPtr    *[]byte
+	inClass  int
+	outPtr   *[]byte
+	outClass int
+	data     []byte
+	rec      lzmafast.XZIndexRecord
+	err      error
+}
+
+type fastXZBlockTask struct {
+	inPtr   *[]byte
+	inClass int
+	raw     []byte
+	resCh   chan fastXZBlockRes
+}
+
+type fastXZWriter struct {
+	dst        io.Writer
+	blockSize  int
+	dictCap    int
+	level      int
+	workers    int
+	curPtr     *[]byte
+	curClass   int
+	curBuf     []byte
+	tasks      chan fastXZBlockTask
+	results    chan (<-chan fastXZBlockRes)
+	workerWG   sync.WaitGroup
+	writerDone chan error
+	errMu      sync.Mutex
+	firstErr   error
+	recs       []lzmafast.XZIndexRecord
+	hdrWritten bool
+	closed     bool
+	closeErr   error
+}
+
+func newFastXZWriter(dst io.Writer, workers, blockSize, dictCap, level int) *fastXZWriter {
+	fw := &fastXZWriter{
+		dst:       dst,
+		blockSize: blockSize,
+		dictCap:   dictCap,
+		level:     level,
+		workers:   workers,
+	}
+	fw.curPtr, fw.curClass = getXZPoolBuf(blockSize)
+	fw.curBuf = (*fw.curPtr)[:0]
+
+	if workers <= 1 {
+		return fw
+	}
+
+	window := min(max(workers*2, 4), maxParallelXZWriteWindow)
+	fw.tasks = make(chan fastXZBlockTask, window)
+	fw.results = make(chan (<-chan fastXZBlockRes), window)
+	fw.writerDone = make(chan error, 1)
+
+	fw.workerWG.Add(workers)
+	for range workers {
+		go func() {
+			defer fw.workerWG.Done()
+			for t := range fw.tasks {
+				if prev := fw.getErr(); prev != nil {
+					t.resCh <- fastXZBlockRes{inPtr: t.inPtr, inClass: t.inClass, err: prev}
+					continue
+				}
+				outPtr, outClass := getXZPoolBuf(max(fw.blockSize/2+4096, 64<<10))
+				enc, rec := lzmafast.EncodeXZBlock((*outPtr)[:0], t.raw, fw.dictCap, fw.level, lzmafast.XZCheckCRC32)
+				if cap(enc) > cap(*outPtr) {
+					putXZPoolBuf(outPtr, outClass)
+					outPtr = nil
+					outClass = 0
+				}
+				t.resCh <- fastXZBlockRes{
+					inPtr:    t.inPtr,
+					inClass:  t.inClass,
+					outPtr:   outPtr,
+					outClass: outClass,
+					data:     enc,
+					rec:      rec,
+				}
+			}
+		}()
+	}
+
+	go func() {
+		var firstErr error
+		hdrWritten := false
+		recs := make([]lzmafast.XZIndexRecord, 0, 16)
+		for resCh := range fw.results {
+			res := <-resCh
+			if firstErr == nil {
+				if res.err != nil {
+					firstErr = res.err
+					fw.setErr(firstErr)
+				} else {
+					if !hdrWritten {
+						hdr := lzmafast.BuildXZStreamHeader(lzmafast.XZCheckCRC32)
+						if _, wErr := fw.dst.Write(hdr[:]); wErr != nil {
+							firstErr = wErr
+							fw.setErr(firstErr)
+						} else {
+							hdrWritten = true
+						}
+					}
+					if firstErr == nil && len(res.data) > 0 {
+						if _, wErr := fw.dst.Write(res.data); wErr != nil {
+							firstErr = wErr
+							fw.setErr(firstErr)
+						} else {
+							recs = append(recs, res.rec)
+						}
+					}
+				}
+			}
+			putXZPoolBuf(res.inPtr, res.inClass)
+			putXZPoolBuf(res.outPtr, res.outClass)
+		}
+		if firstErr == nil {
+			if !hdrWritten {
+				hdr := lzmafast.BuildXZStreamHeader(lzmafast.XZCheckCRC32)
+				_, firstErr = fw.dst.Write(hdr[:])
+			}
+			if firstErr == nil {
+				tail := lzmafast.AppendXZIndexAndFooter(nil, recs, lzmafast.XZCheckCRC32)
+				_, firstErr = fw.dst.Write(tail)
+			}
+		}
+		fw.writerDone <- firstErr
+	}()
+
+	return fw
+}
+
+func (f *fastXZWriter) setErr(err error) {
+	if err == nil {
+		return
+	}
+	f.errMu.Lock()
+	if f.firstErr == nil {
+		f.firstErr = err
+	}
+	f.errMu.Unlock()
+}
+
+func (f *fastXZWriter) getErr() error {
+	f.errMu.Lock()
+	err := f.firstErr
+	f.errMu.Unlock()
+	return err
+}
+
+func (f *fastXZWriter) flushSingleBlock(raw []byte) error {
+	if !f.hdrWritten {
+		hdr := lzmafast.BuildXZStreamHeader(lzmafast.XZCheckCRC32)
+		if _, err := f.dst.Write(hdr[:]); err != nil {
+			return err
+		}
+		f.hdrWritten = true
+	}
+	outPtr, outClass := getXZPoolBuf(max(f.blockSize/2+4096, 64<<10))
+	enc, rec := lzmafast.EncodeXZBlock((*outPtr)[:0], raw, f.dictCap, f.level, lzmafast.XZCheckCRC32)
+	_, err := f.dst.Write(enc)
+	putXZPoolBuf(outPtr, outClass)
+	if err != nil {
+		return err
+	}
+	f.recs = append(f.recs, rec)
+	return nil
+}
+
+func (f *fastXZWriter) submitBlock(inPtr *[]byte, inClass int, raw []byte) {
+	resCh := make(chan fastXZBlockRes, 1)
+	f.results <- resCh
+	f.tasks <- fastXZBlockTask{inPtr: inPtr, inClass: inClass, raw: raw, resCh: resCh}
+}
+
+func (f *fastXZWriter) Write(p []byte) (int, error) {
+	if f.closed {
+		return 0, errors.New("xz: write after close")
+	}
+	if f.workers > 1 {
+		if err := f.getErr(); err != nil {
+			return 0, err
+		}
+	}
+	written := 0
+	for len(p) > 0 {
+		if f.workers <= 1 {
+			if len(f.curBuf) == 0 && len(p) >= f.blockSize {
+				if err := f.flushSingleBlock(p[:f.blockSize]); err != nil {
+					f.firstErr = err
+					return written, err
+				}
+				p = p[f.blockSize:]
+				written += f.blockSize
+				continue
+			}
+			space := f.blockSize - len(f.curBuf)
+			take := min(space, len(p))
+			f.curBuf = append(f.curBuf, p[:take]...)
+			p = p[take:]
+			written += take
+			if len(f.curBuf) == f.blockSize {
+				if err := f.flushSingleBlock(f.curBuf); err != nil {
+					f.firstErr = err
+					return written, err
+				}
+				f.curBuf = f.curBuf[:0]
+			}
+			continue
+		}
+
+		if err := f.getErr(); err != nil {
+			return written, err
+		}
+		space := f.blockSize - len(f.curBuf)
+		take := min(space, len(p))
+		f.curBuf = append(f.curBuf, p[:take]...)
+		p = p[take:]
+		written += take
+		if len(f.curBuf) == f.blockSize {
+			ptr := f.curPtr
+			cls := f.curClass
+			raw := f.curBuf
+			f.curPtr, f.curClass = getXZPoolBuf(f.blockSize)
+			f.curBuf = (*f.curPtr)[:0]
+			f.submitBlock(ptr, cls, raw)
+		}
+	}
+	if f.workers > 1 {
+		return written, f.getErr()
+	}
+	return written, nil
+}
+
+func (f *fastXZWriter) Close() error {
+	if f.closed {
+		return f.closeErr
+	}
+	f.closed = true
+	if f.workers <= 1 {
+		err := f.firstErr
+		if err == nil && len(f.curBuf) > 0 {
+			err = f.flushSingleBlock(f.curBuf)
+		}
+		if err == nil && !f.hdrWritten {
+			hdr := lzmafast.BuildXZStreamHeader(lzmafast.XZCheckCRC32)
+			_, err = f.dst.Write(hdr[:])
+			f.hdrWritten = true
+		}
+		if err == nil {
+			tail := lzmafast.AppendXZIndexAndFooter(nil, f.recs, lzmafast.XZCheckCRC32)
+			_, err = f.dst.Write(tail)
+		}
+		putXZPoolBuf(f.curPtr, f.curClass)
+		f.curPtr = nil
+		f.curClass = 0
+		f.curBuf = nil
+		f.closeErr = err
+		return err
+	}
+
+	if f.getErr() == nil && len(f.curBuf) > 0 {
+		ptr := f.curPtr
+		cls := f.curClass
+		raw := f.curBuf
+		f.curPtr = nil
+		f.curClass = 0
+		f.curBuf = nil
+		f.submitBlock(ptr, cls, raw)
+	} else {
+		putXZPoolBuf(f.curPtr, f.curClass)
+		f.curPtr = nil
+		f.curClass = 0
+		f.curBuf = nil
+	}
+	close(f.tasks)
+	f.workerWG.Wait()
+	close(f.results)
+	f.closeErr = <-f.writerDone
+	return f.closeErr
 }
 
 type xzChunkResult struct {
@@ -529,6 +975,8 @@ func buildSingleBlockXZReader(r io.ReaderAt, span xzBlockSpan, bufferWhole bool)
 
 type decodedXZBlock struct {
 	data     []byte
+	outPtr   *[]byte
+	outClass int
 	budget   int64
 	streamRC io.Reader // non-nil for oversized blocks (> maxParallelXZBlockOut) streamed lazily
 	err      error
@@ -543,6 +991,8 @@ type parallelXZReader struct {
 	memCond      *sync.Cond
 	memUsed      int64
 	curData      []byte
+	curOutPtr    *[]byte
+	curOutClass  int
 	curBudget    int64
 	curStream    io.Reader
 	eof          bool
@@ -625,6 +1075,50 @@ func newParallelXZReader(r io.ReaderAt, blocks []xzBlockSpan, workers int) *para
 					close(t.resCh)
 					continue
 				}
+				if t.span.paddedSize > 0 && t.span.paddedSize <= maxParallelXZBlockOut {
+					compPtr, compClass := getXZPoolBuf(int(t.span.paddedSize))
+					compBuf := (*compPtr)[:t.span.paddedSize]
+					if _, rErr := io.ReadFull(io.NewSectionReader(r, t.span.blockOffset, t.span.paddedSize), compBuf); rErr != nil {
+						putXZPoolBuf(compPtr, compClass)
+						t.resCh <- decodedXZBlock{budget: t.budget, err: rErr}
+						continue
+					}
+					var outPtr *[]byte
+					var outClass int
+					var outSeed []byte
+					if t.span.uncompSize > 0 {
+						outPtr, outClass = getXZPoolBuf(int(t.span.uncompSize))
+						outSeed = (*outPtr)[:0]
+					}
+					out, gotUp, gotUc, dErr := lzmafast.DecodeXZBlockWithSizes(
+						outSeed,
+						compBuf,
+						t.span.streamFlags[1],
+						int64(t.span.unpaddedSize),
+						int64(t.span.uncompSize),
+					)
+					putXZPoolBuf(compPtr, compClass)
+					if dErr == nil {
+						if gotUp != int64(t.span.unpaddedSize) || gotUc != int64(t.span.uncompSize) {
+							putXZPoolBuf(outPtr, outClass)
+							t.resCh <- decodedXZBlock{budget: t.budget, err: errors.New("xz: block uncompressed size mismatch")}
+							continue
+						}
+						if outPtr != nil && cap(out) > cap(*outPtr) {
+							putXZPoolBuf(outPtr, outClass)
+							outPtr = nil
+							outClass = 0
+						}
+						t.resCh <- decodedXZBlock{data: out, outPtr: outPtr, outClass: outClass, budget: t.budget}
+						continue
+					}
+					putXZPoolBuf(outPtr, outClass)
+					if !errors.Is(dErr, lzmafast.ErrUnsupportedXZ) {
+						t.resCh <- decodedXZBlock{budget: t.budget, err: dErr}
+						continue
+					}
+				}
+
 				blkReader, bErr := buildSingleBlockXZReader(r, t.span, true)
 				if bErr != nil {
 					t.resCh <- decodedXZBlock{budget: t.budget, err: bErr}
@@ -635,12 +1129,14 @@ func newParallelXZReader(r io.ReaderAt, blocks []xzBlockSpan, workers int) *para
 					t.resCh <- decodedXZBlock{budget: t.budget, err: err}
 					continue
 				}
-				out := make([]byte, t.span.uncompSize)
+				outPtr, outClass := getXZPoolBuf(max(int(t.span.uncompSize), 1))
+				out := (*outPtr)[:t.span.uncompSize]
 				n, rErr := io.ReadFull(xr, out)
 				if errors.Is(rErr, io.EOF) || errors.Is(rErr, io.ErrUnexpectedEOF) {
 					rErr = nil
 				}
 				if rErr != nil {
+					putXZPoolBuf(outPtr, outClass)
 					t.resCh <- decodedXZBlock{budget: t.budget, err: rErr}
 					continue
 				}
@@ -650,10 +1146,11 @@ func newParallelXZReader(r io.ReaderAt, blocks []xzBlockSpan, workers int) *para
 					if eErr == nil {
 						eErr = errors.New("xz: block uncompressed size mismatch")
 					}
+					putXZPoolBuf(outPtr, outClass)
 					t.resCh <- decodedXZBlock{budget: t.budget, err: eErr}
 					continue
 				}
-				t.resCh <- decodedXZBlock{data: out[:n], budget: t.budget}
+				t.resCh <- decodedXZBlock{data: out[:n], outPtr: outPtr, outClass: outClass, budget: t.budget}
 			}
 		}()
 	}
@@ -692,9 +1189,16 @@ func (p *parallelXZReader) Read(dst []byte) (int, error) {
 		if len(p.curData) > 0 {
 			n := copy(dst, p.curData)
 			p.curData = p.curData[n:]
-			if len(p.curData) == 0 && p.curBudget > 0 {
-				p.releaseMem(p.curBudget)
-				p.curBudget = 0
+			if len(p.curData) == 0 {
+				if p.curOutPtr != nil {
+					putXZPoolBuf(p.curOutPtr, p.curOutClass)
+					p.curOutPtr = nil
+					p.curOutClass = 0
+				}
+				if p.curBudget > 0 {
+					p.releaseMem(p.curBudget)
+					p.curBudget = 0
+				}
 			}
 			return n, nil
 		}
@@ -735,6 +1239,7 @@ func (p *parallelXZReader) Read(dst []byte) (int, error) {
 			return 0, context.Canceled
 		}
 		if blk.err != nil {
+			putXZPoolBuf(blk.outPtr, blk.outClass)
 			p.releaseMem(blk.budget)
 			p.err = blk.err
 			p.cancel()
@@ -757,10 +1262,13 @@ func (p *parallelXZReader) Read(dst []byte) (int, error) {
 			continue
 		}
 		if len(blk.data) == 0 {
+			putXZPoolBuf(blk.outPtr, blk.outClass)
 			p.releaseMem(blk.budget)
 			continue
 		}
 		p.curData = blk.data
+		p.curOutPtr = blk.outPtr
+		p.curOutClass = blk.outClass
 		p.curBudget = blk.budget
 	}
 }
@@ -771,6 +1279,11 @@ func (p *parallelXZReader) Close() error {
 		p.memCond.L.Lock()
 		p.memCond.Broadcast()
 		p.memCond.L.Unlock()
+		if p.curOutPtr != nil {
+			putXZPoolBuf(p.curOutPtr, p.curOutClass)
+			p.curOutPtr = nil
+			p.curOutClass = 0
+		}
 		if p.curBudget > 0 {
 			p.releaseMem(p.curBudget)
 			p.curBudget = 0
@@ -779,6 +1292,11 @@ func (p *parallelXZReader) Close() error {
 		p.curStream = nil
 		<-p.producerDone
 		p.wg.Wait()
+		for resCh := range p.results {
+			if blk, ok := <-resCh; ok && blk.outPtr != nil {
+				putXZPoolBuf(blk.outPtr, blk.outClass)
+			}
+		}
 	})
 	return nil
 }
@@ -823,28 +1341,24 @@ func (LZMADriver) MatchMagic(header []byte) bool {
 }
 
 func (LZMADriver) NewReader(r io.Reader, _ int) (io.ReadCloser, error) {
-	if _, ok := r.(io.ByteReader); !ok {
-		r = bufio.NewReaderSize(r, 256<<10)
-	}
-	lr, err := lzma.ReaderConfig{DictCap: 128 << 20}.NewReader(r)
-	if err != nil {
-		return nil, err
-	}
-	return io.NopCloser(lr), nil
+	return lzmafast.NewLZMA1Reader(r, 128<<20)
 }
 
 func (LZMADriver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error) {
-	var dictCap int
-	switch {
-	case opts.Level > 0 && opts.Level <= 3:
-		dictCap = 1 << 20
-	case opts.Level >= 7:
-		dictCap = 16 << 20
-	default:
-		dictCap = 4 << 20
+	if opts.Level >= 7 {
+		return lzma.WriterConfig{
+			DictCap: 16 << 20,
+			Matcher: lzma.HashTable4,
+		}.NewWriter(w)
 	}
-	return lzma.WriterConfig{
-		DictCap: dictCap,
-		Matcher: lzma.HashTable4,
-	}.NewWriter(w)
+	dictCap := 4 << 20
+	if opts.Level > 0 && opts.Level <= 3 {
+		dictCap = 1 << 20
+	}
+	return lzmafast.NewLZMA1Writer(w, lzmafast.LZMA1WriteOptions{
+		DictCap:     dictCap,
+		Level:       opts.Level,
+		WriteHeader: true,
+		EOSMarker:   true,
+	})
 }

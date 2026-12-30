@@ -372,6 +372,9 @@ type ExtractOptions struct {
 	StripComponents int
 	TrimPrefix      string
 	SourceCleanup   bool
+	UnwrapNested    bool
+	MaxNestedDepth  int
+	NestedPassword  vfs.PasswordProvider
 	WriterOpts      security.RootWriterOptions
 }
 
@@ -446,6 +449,25 @@ func (s *Session) ExtractActiveWithOptions(ctx context.Context, jobOpts ExtractO
 	})
 	if err != nil {
 		return res, err
+	}
+	if jobOpts.UnwrapNested && res.FinalDestDir != "" {
+		unRes, unErr := unwrapExtractedArchives(ctx, unwrapParams{
+			RootDir:         res.FinalDestDir,
+			Password:        jobOpts.NestedPassword,
+			ExcludePatterns: jobOpts.ExcludePatterns,
+			WriterOpts:      opts,
+			Salvage:         opts.KeepBroken,
+			Concurrency:     workers,
+			MaxDepth:        jobOpts.MaxNestedDepth,
+			Telemetry:       s.telemetry,
+		})
+		res.UnwrappedCount += unRes.UnwrappedCount
+		res.SkippedThreats += unRes.SkippedThreats
+		res.SkippedConflicts += unRes.SkippedConflicts
+		res.BrokenFiles += unRes.BrokenFiles
+		if unErr != nil {
+			return res, unErr
+		}
 	}
 
 	if jobOpts.SourceCleanup && layerCount == 1 && len(jobOpts.Targets) == 0 && len(jobOpts.IncludePatterns) == 0 &&

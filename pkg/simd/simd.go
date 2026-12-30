@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-// Package simd provides pure-Go, zero-assembly multi-architecture SIMD kernels
-// powered by Go's standard library simd/archsimd (amd64 AVX-512/AVX2/SSE and arm64 NEON)
-// with bit-exact scalar fallbacks when built without GOEXPERIMENT=simd.
+// Package simd provides multi-architecture SIMD kernels powered by Go's standard
+// library simd/archsimd (amd64 AVX-512/AVX2/SSE and arm64 NEON under GOEXPERIMENT=simd),
+// Plan 9 AVX2 Goasm on amd64 by default, and bit-exact pure-Go scalar fallbacks
+// under -tags purego or non-SIMD targets.
 package simd
 
 import (
@@ -315,9 +316,39 @@ func IsLikelyBinary(data []byte) bool {
 	return ctrl*100 > len(sample)*15
 }
 
-// ByteHistogram256 accumulates byte frequency counts using 4 independent counter banks
-// and a SIMD uniform-run fast path to eliminate store-to-load forwarding pipeline stalls.
+//go:noinline
+func isUniform64(b *[64]byte, c byte) bool {
+	if c == 0 {
+		return isAllZeroArch(b[:])
+	}
+	w := uint64(c) * 0x0101010101010101
+	return binary.LittleEndian.Uint64(b[0:8]) == w &&
+		binary.LittleEndian.Uint64(b[8:16]) == w &&
+		binary.LittleEndian.Uint64(b[16:24]) == w &&
+		binary.LittleEndian.Uint64(b[24:32]) == w &&
+		binary.LittleEndian.Uint64(b[32:40]) == w &&
+		binary.LittleEndian.Uint64(b[40:48]) == w &&
+		binary.LittleEndian.Uint64(b[48:56]) == w &&
+		binary.LittleEndian.Uint64(b[56:64]) == w
+}
+
+// ByteHistogram256 accumulates byte frequency counts using 8-way bank-unrolled
+// Goasm on amd64 or 4-bank scalar fallback with uniform-run acceleration.
 func ByteHistogram256(data []byte, counts *[256]uint64) {
+	n := len(data)
+	if n == 0 {
+		return
+	}
+	if n < 32 {
+		for _, b := range data {
+			counts[b]++
+		}
+		return
+	}
+	byteHistogram256Arch(data, counts)
+}
+
+func byteHistogram256Scalar(data []byte, counts *[256]uint64) {
 	n := len(data)
 	if n == 0 {
 		return
@@ -331,55 +362,33 @@ func ByteHistogram256(data []byte, counts *[256]uint64) {
 
 	var b0, b1, b2, b3 [256]uint64
 	i := 0
-	for i+64 <= n {
+	for i+256 <= n {
 		c := data[i]
-		if c == data[i+7] && c == data[i+63] {
-			if c == 0 && isAllZeroArch(data[i:i+64]) {
-				b0[0] += 64
-				i += 64
-				for i+64 <= n && isAllZeroArch(data[i:i+64]) {
-					b0[0] += 64
-					i += 64
-				}
-				continue
-			}
-			w := uint64(c) * 0x0101010101010101
-			if binary.LittleEndian.Uint64(data[i:]) == w &&
-				binary.LittleEndian.Uint64(data[i+8:]) == w &&
-				binary.LittleEndian.Uint64(data[i+16:]) == w &&
-				binary.LittleEndian.Uint64(data[i+24:]) == w &&
-				binary.LittleEndian.Uint64(data[i+32:]) == w &&
-				binary.LittleEndian.Uint64(data[i+40:]) == w &&
-				binary.LittleEndian.Uint64(data[i+48:]) == w &&
-				binary.LittleEndian.Uint64(data[i+56:]) == w {
+		if c == data[i+7] && c == data[i+63] && isUniform64((*[64]byte)(data[i:i+64]), c) {
+			b0[c] += 64
+			i += 64
+			for i+64 <= n && data[i] == c && isUniform64((*[64]byte)(data[i:i+64]), c) {
 				b0[c] += 64
 				i += 64
-				continue
 			}
+			continue
 		}
-		for range 8 {
-			b0[data[i]]++
-			b1[data[i+1]]++
-			b2[data[i+2]]++
-			b3[data[i+3]]++
-			b0[data[i+4]]++
-			b1[data[i+5]]++
-			b2[data[i+6]]++
-			b3[data[i+7]]++
-			i += 8
+		blk := (*[256]byte)(data[i : i+256])
+		for j := 0; j < 256; j += 4 {
+			b0[blk[j]]++
+			b1[blk[j+1]]++
+			b2[blk[j+2]]++
+			b3[blk[j+3]]++
 		}
+		i += 256
 	}
 
-	limit := n - 7
-	for ; i < limit; i += 8 {
-		b0[data[i]]++
-		b1[data[i+1]]++
-		b2[data[i+2]]++
-		b3[data[i+3]]++
-		b0[data[i+4]]++
-		b1[data[i+5]]++
-		b2[data[i+6]]++
-		b3[data[i+7]]++
+	for ; i+4 <= n; i += 4 {
+		w := (*[4]byte)(data[i : i+4])
+		b0[w[0]]++
+		b1[w[1]]++
+		b2[w[2]]++
+		b3[w[3]]++
 	}
 	for ; i < n; i++ {
 		b0[data[i]]++
@@ -393,14 +402,59 @@ func entropyFromCounts(counts *[256]uint64, n int) float64 {
 	if n <= 0 {
 		return 0
 	}
+	const invLn2 = 1.0 / math.Ln2
 	invN := 1.0 / float64(n)
+	nu := uint64(n)
+
 	var ent float64
-	for _, c := range counts {
-		if c == 0 {
+	var prevC uint64
+	var prevTerm float64
+	var smallCache [64]float64
+
+	for i := 0; i < 256; i += 4 {
+		c0, c1, c2, c3 := counts[i], counts[i+1], counts[i+2], counts[i+3]
+		if (c0 | c1 | c2 | c3) == 0 {
 			continue
 		}
-		p := float64(c) * invN
-		ent -= p * math.Log2(p)
+		var grp [4]uint64
+		grp[0], grp[1], grp[2], grp[3] = c0, c1, c2, c3
+		for _, c := range grp {
+			if c == 0 {
+				continue
+			}
+			if c == nu {
+				return 0
+			}
+			if c == prevC {
+				ent -= prevTerm
+				continue
+			}
+			if c < 64 {
+				if cached := smallCache[c]; cached != 0 {
+					ent -= cached
+					prevC = c
+					prevTerm = cached
+					continue
+				}
+			}
+			p := float64(c) * invN
+			xb := math.Float64bits(p)
+			exp := int((xb>>52)&0x7ff) - 1022
+			var l2 float64
+			if xb&((uint64(1)<<52)-1) == 0 {
+				l2 = float64(exp - 1)
+			} else {
+				frac := math.Float64frombits((xb &^ (uint64(0x7ff) << 52)) | (uint64(0x3fe) << 52))
+				l2 = math.Log(frac)*invLn2 + float64(exp)
+			}
+			term := p * l2
+			if c < 64 {
+				smallCache[c] = term
+			}
+			prevC = c
+			prevTerm = term
+			ent -= term
+		}
 	}
 	return ent
 }

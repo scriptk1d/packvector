@@ -6,11 +6,13 @@ package sevenz
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -398,16 +400,16 @@ func TestSevenZipWriteBatchParallelNonSolid(t *testing.T) {
 	}
 	close(ch)
 
-	var seenBytes int64
+	var seenBytes atomic.Int64
 	if err := bw.WriteBatch(ctx, ch, func(rawDelta, _ int64) {
-		seenBytes += rawDelta
+		seenBytes.Add(rawDelta)
 	}); err != nil {
 		t.Fatalf("WriteBatch: %v", err)
 	}
 	if err := aw.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if seenBytes == 0 {
+	if seenBytes.Load() == 0 {
 		t.Fatal("expected positive rawDelta telemetry in WriteBatch")
 	}
 
@@ -436,5 +438,225 @@ func TestSevenZipWriteBatchParallelNonSolid(t *testing.T) {
 		if string(got) != want[e.Path] {
 			t.Fatalf("mismatch for %s: got=%q want=%q", e.Path, string(got), want[e.Path])
 		}
+	}
+}
+
+func makeSyntheticX86ELF(calls int) []byte {
+	var b bytes.Buffer
+	var elfHdr [64]byte
+	elfHdr[0], elfHdr[1], elfHdr[2], elfHdr[3] = 0x7f, 'E', 'L', 'F'
+	elfHdr[4] = 2                                        // 64-bit
+	elfHdr[5] = 1                                        // little-endian
+	binary.LittleEndian.PutUint16(elfHdr[18:20], 0x003E) // EM_X86_64
+	b.Write(elfHdr[:])
+
+	// Repeated relative CALL instructions (0xE8 rel32) targeting fixed address 0x20000
+	const targetAddr = uint32(0x20000)
+	var instr [5]byte
+	instr[0] = 0xE8
+	for i := range calls {
+		ip := uint32(b.Len()) + 5
+		binary.LittleEndian.PutUint32(instr[1:], targetAddr-ip)
+		b.Write(instr[:])
+		if i%3 == 0 {
+			b.Write([]byte{0x90, 0x48, 0x89, 0xE5})
+		}
+	}
+	b.Write([]byte{0xC3, 0x90, 0x90}) // odd tail < 5 bytes to exercise boundary flush
+	return b.Bytes()
+}
+
+func makeSyntheticARM64ELF(calls int) []byte {
+	var b bytes.Buffer
+	var elfHdr [64]byte
+	elfHdr[0], elfHdr[1], elfHdr[2], elfHdr[3] = 0x7f, 'E', 'L', 'F'
+	elfHdr[4] = 2
+	elfHdr[5] = 1
+	binary.LittleEndian.PutUint16(elfHdr[18:20], 0x00B7) // EM_AARCH64
+	b.Write(elfHdr[:])
+
+	// Repeated ARM64 BL instructions (0x94000000 | imm26) targeting fixed word offset
+	const targetWord = uint32(0x40000 >> 2)
+	var insn [4]byte
+	for i := range calls {
+		ipWord := uint32(b.Len()) >> 2
+		imm := (targetWord - ipWord) & 0x03ffffff
+		binary.LittleEndian.PutUint32(insn[:], 0x94000000|imm)
+		b.Write(insn[:])
+		if i%2 == 0 {
+			binary.LittleEndian.PutUint32(insn[:], 0xD503201F) // NOP
+			b.Write(insn[:])
+		}
+	}
+	b.Write([]byte{0x01, 0x02}) // odd tail < 4 bytes
+	return b.Bytes()
+}
+
+func TestSevenZipPreprocessingFiltersAndUltraDictionary(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Verify Ultra LZMA2 dictionary progression up to 64 MiB & sizeHint clamping
+	d7, _ := selectLZMA2DictCap(7, 256<<20)
+	d8, _ := selectLZMA2DictCap(8, 256<<20)
+	d9, _ := selectLZMA2DictCap(9, 256<<20)
+	dClamp, _ := selectLZMA2DictCap(9, 2<<20)
+	if d7 != 16<<20 || d8 != 32<<20 || d9 != 64<<20 {
+		t.Fatalf("unexpected Ultra dictionary tiers: L7=%d L8=%d L9=%d", d7, d8, d9)
+	}
+	if dClamp != 2<<20 {
+		t.Fatalf("expected SizeHint clamp to 2 MiB, got %d", dClamp)
+	}
+
+	x86Payload := makeSyntheticX86ELF(4500)
+	arm64Payload := makeSyntheticARM64ELF(4500)
+	plainPayload := []byte(strings.Repeat("PackVector plaintext block\n", 120))
+
+	packBatch := func(wOpts vfs.WriteOptions, files map[string][]byte) []byte {
+		var buf bytes.Buffer
+		drv := Driver{}
+		aw, err := drv.Create(ctx, &buf, wOpts)
+		if err != nil {
+			t.Fatalf("Create(%+v): %v", wOpts, err)
+		}
+		bw := aw.(vfs.BatchArchiveWriter)
+		ch := make(chan vfs.BatchItem, len(files))
+		for name, raw := range files {
+			rCopy := raw
+			ch <- vfs.BatchItem{
+				Header: vfs.EntryHeader{Path: name, Mode: 0o755, ModTime: time.Unix(1700000000, 0)},
+				Open:   func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(rCopy)), nil },
+			}
+		}
+		close(ch)
+		if err := bw.WriteBatch(ctx, ch, nil); err != nil {
+			t.Fatalf("WriteBatch: %v", err)
+		}
+		if err := aw.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	// 2. Auto BCJ reduces CALL-dense x86 executable archive strictly below FilterNone
+	rawNone := packBatch(vfs.WriteOptions{CodecID: "lzma2", Level: 5, Filter: "none"}, map[string][]byte{"app.elf": x86Payload})
+	rawBCJ := packBatch(vfs.WriteOptions{CodecID: "lzma2", Level: 5, Filter: "auto"}, map[string][]byte{"app.elf": x86Payload})
+	if len(rawBCJ) >= len(rawNone) {
+		t.Fatalf("expected auto x86 BCJ (%d B) to beat unfiltered LZMA2 (%d B)", len(rawBCJ), len(rawNone))
+	}
+
+	// 3. Mixed solid archive with plain + auto x86 BCJ + auto ARM64 solid buckets
+	mixedRaw := packBatch(vfs.WriteOptions{CodecID: "lzma2", Level: 5, Solid: true, Filter: "auto"}, map[string][]byte{
+		"readme.txt":    plainPayload,
+		"bin/x64.elf":   x86Payload,
+		"bin/arm64.elf": arm64Payload,
+	})
+	ar, err := (Driver{}).Open(ctx, bytes.NewReader(mixedRaw), vfs.OpenOptions{Name: "mixed.7z", Size: int64(len(mixedRaw))})
+	if err != nil {
+		t.Fatalf("Open mixed solid: %v", err)
+	}
+	wantMixed := map[string][]byte{
+		"readme.txt":    plainPayload,
+		"bin/x64.elf":   x86Payload,
+		"bin/arm64.elf": arm64Payload,
+	}
+	for _, e := range ar.Entries() {
+		rc, oErr := ar.OpenEntry(ctx, e.ID)
+		if oErr != nil {
+			t.Fatalf("OpenEntry(%s): %v", e.Path, oErr)
+		}
+		got, rErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rErr != nil {
+			t.Fatalf("ReadAll(%s): %v", e.Path, rErr)
+		}
+		if !bytes.Equal(got, wantMixed[e.Path]) {
+			t.Fatalf("roundtrip mismatch for %s: got %d B want %d B", e.Path, len(got), len(wantMixed[e.Path]))
+		}
+	}
+	_ = ar.Close()
+
+	// 4a. Unencrypted Delta filter
+	deltaSrc := make([]byte, 8192)
+	for i := range deltaSrc {
+		deltaSrc[i] = byte(i * 3)
+	}
+	plainDelta := packBatch(vfs.WriteOptions{
+		CodecID: "lzma2",
+		Level:   5,
+		Filter:  "delta",
+	}, map[string][]byte{"waveform.bin": deltaSrc})
+	arPlainDelta, err := (Driver{}).Open(ctx, bytes.NewReader(plainDelta), vfs.OpenOptions{
+		Name: "plain_delta.7z",
+		Size: int64(len(plainDelta)),
+	})
+	if err != nil {
+		t.Fatalf("Open plain_delta.7z: %v", err)
+	}
+	rcPlainDelta, err := arPlainDelta.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatalf("OpenEntry plain delta: %v", err)
+	}
+	gotPlainDelta, err := io.ReadAll(rcPlainDelta)
+	_ = rcPlainDelta.Close()
+	_ = arPlainDelta.Close()
+	if err != nil || !bytes.Equal(gotPlainDelta, deltaSrc) {
+		t.Fatalf("delta plain mismatch: err=%v len=%d", err, len(gotPlainDelta))
+	}
+
+	// 4b. BCJ filter + AES-256 (3-coder chain)
+	bcjSrc := bytes.Repeat([]byte{0xe8, 0x10, 0x00, 0x00, 0x00, 0x90, 0xc3, 0x00}, 1024)
+	encBCJ := packBatch(vfs.WriteOptions{
+		CodecID:        "lzma2",
+		Level:          5,
+		Filter:         "bcj",
+		Encryption:     vfs.EncryptAES256,
+		EncryptHeaders: true,
+		Password:       []byte("bcj-secret"),
+	}, map[string][]byte{"app.exe": bcjSrc})
+	arEncBCJ, err := (Driver{}).Open(ctx, bytes.NewReader(encBCJ), vfs.OpenOptions{
+		Name:     "bcj_enc.7z",
+		Size:     int64(len(encBCJ)),
+		Password: vfs.StaticPassword("bcj-secret"),
+	})
+	if err != nil {
+		t.Fatalf("Open encrypted bcj_enc.7z: %v", err)
+	}
+	rcEncBCJ, err := arEncBCJ.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatalf("OpenEntry enc bcj: %v", err)
+	}
+	gotEncBCJ, err := io.ReadAll(rcEncBCJ)
+	_ = rcEncBCJ.Close()
+	_ = arEncBCJ.Close()
+	if err != nil || !bytes.Equal(gotEncBCJ, bcjSrc) {
+		t.Fatalf("bcj encrypted mismatch: err=%v len=%d", err, len(gotEncBCJ))
+	}
+
+	// 4c. Delta filter + AES-256 + encrypted headers (3-coder chain)
+	encDelta := packBatch(vfs.WriteOptions{
+		CodecID:        "lzma2",
+		Level:          5,
+		Filter:         "delta",
+		Encryption:     vfs.EncryptAES256,
+		EncryptHeaders: true,
+		Password:       []byte("delta-secret"),
+	}, map[string][]byte{"waveform.bin": deltaSrc})
+	arEnc, err := (Driver{}).Open(ctx, bytes.NewReader(encDelta), vfs.OpenOptions{
+		Name:     "delta.7z",
+		Size:     int64(len(encDelta)),
+		Password: vfs.StaticPassword("delta-secret"),
+	})
+	if err != nil {
+		t.Fatalf("Open encrypted delta.7z: %v", err)
+	}
+	defer arEnc.Close()
+	rc, err := arEnc.OpenEntry(ctx, 0)
+	if err != nil {
+		t.Fatalf("OpenEntry delta: %v", err)
+	}
+	gotDelta, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(gotDelta, deltaSrc) {
+		t.Fatalf("delta encrypted mismatch: err=%v len=%d", err, len(gotDelta))
 	}
 }

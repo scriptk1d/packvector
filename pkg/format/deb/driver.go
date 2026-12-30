@@ -11,8 +11,10 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -30,8 +32,8 @@ func init() {
 	vfs.Register(Driver{})
 }
 
-// Driver implements read and extraction for Debian & OpenWrt binary packages (.deb, .udeb, .ipk)
-// without importing sibling format packages by delegating inner tarballs through vfs.DefaultRegistry.
+// Driver implements reading, writing, and extraction for Debian & OpenWrt binary packages (.deb, .udeb, .ipk)
+// without importing sibling format packages by delegating inner tarballs and outer ar through vfs.DefaultRegistry.
 type Driver struct{}
 
 func (Driver) ID() string           { return "deb" }
@@ -104,6 +106,145 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
+type debBufferedEntrySink interface {
+	ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry, payload []byte) error
+}
+
+type debPrefixSink struct {
+	prefix string
+	nextID *atomic.Uint64
+	inner  vfs.EntrySink
+}
+
+func (s *debPrefixSink) ThreadSafe() bool { return s.inner.ThreadSafe() }
+
+func (s *debPrefixSink) buildEntry(subEntry *vfs.Entry) (vfs.Entry, bool) {
+	clean := strings.TrimPrefix(subEntry.Path, "./")
+	if clean == "" || clean == "." {
+		return vfs.Entry{}, false
+	}
+	pe := *subEntry
+	pe.ID = vfs.EntryID(s.nextID.Add(1) - 1)
+	if s.prefix != "" {
+		pe.Path = s.prefix + clean
+		pe.RawName = []byte(pe.Path)
+	} else {
+		pe.Path = clean
+		if len(clean) != len(subEntry.Path) {
+			pe.RawName = []byte(pe.Path)
+		}
+	}
+	pe.Method = "DEB/" + subEntry.Method
+	return pe, true
+}
+
+func (s *debPrefixSink) ConsumeEntry(ctx context.Context, subEntry *vfs.Entry, r io.Reader) error {
+	pe, ok := s.buildEntry(subEntry)
+	if !ok {
+		return nil
+	}
+	return s.inner.ConsumeEntry(ctx, &pe, r)
+}
+
+type debBufferedPrefixSink struct {
+	*debPrefixSink
+	bufInner debBufferedEntrySink
+}
+
+func (s *debBufferedPrefixSink) ConsumeBufferedEntry(ctx context.Context, subEntry *vfs.Entry, payload []byte) error {
+	pe, ok := s.buildEntry(subEntry)
+	if !ok {
+		return nil
+	}
+	return s.bufInner.ConsumeBufferedEntry(ctx, &pe, payload)
+}
+
+func (Driver) CanDirectExtract(_ context.Context, p vfs.ProbeContext) bool {
+	return len(p.Header) >= 68 && bytes.Equal(p.Header[:8], debArMagic)
+}
+
+func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions, sink vfs.EntrySink) error {
+	members, err := scanDebMembers(r, opts.Size)
+	if err != nil {
+		return err
+	}
+	tarDrv, ok := vfs.DefaultRegistry.Driver("tar")
+	if !ok {
+		return vfs.ErrUnsupportedFormat
+	}
+	directTar, hasDirectTar := tarDrv.(vfs.DirectExtractDriver)
+	bufInner, hasBufInner := sink.(debBufferedEntrySink)
+
+	var (
+		nextID    atomic.Uint64
+		extracted int
+	)
+	for _, m := range members {
+		if m.name == "debian-binary" {
+			continue
+		}
+		prefix := ""
+		if strings.HasPrefix(m.name, "control.tar") {
+			prefix = "DEBIAN/"
+		} else if !strings.HasPrefix(m.name, "data.tar") {
+			continue
+		}
+		extracted++
+
+		subSrc := io.NewSectionReader(r, m.offset, m.size)
+		subOpts := vfs.OpenOptions{
+			Name:        m.name,
+			Size:        m.size,
+			Concurrency: opts.Concurrency,
+		}
+		baseSink := &debPrefixSink{
+			prefix: prefix,
+			nextID: &nextID,
+			inner:  sink,
+		}
+		var subSink vfs.EntrySink = baseSink
+		if hasBufInner {
+			subSink = &debBufferedPrefixSink{
+				debPrefixSink: baseSink,
+				bufInner:      bufInner,
+			}
+		}
+
+		if hasDirectTar {
+			var hdrBuf [512]byte
+			hn, _ := subSrc.ReadAt(hdrBuf[:], 0)
+			if directTar.CanDirectExtract(ctx, vfs.ProbeContext{
+				Name:   m.name,
+				Size:   m.size,
+				Header: hdrBuf[:hn],
+				Source: subSrc,
+			}) {
+				if err := directTar.ExtractDirect(ctx, subSrc, subOpts, subSink); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+
+		subAr, err := tarDrv.Open(ctx, subSrc, subOpts)
+		if err != nil {
+			return err
+		}
+		extErr := subAr.ExtractBatch(ctx, nil, subSink)
+		clErr := subAr.Close()
+		if extErr != nil {
+			return extErr
+		}
+		if clErr != nil {
+			return clErr
+		}
+	}
+	if extracted == 0 {
+		return vfs.ErrUnsupportedFormat
+	}
+	return nil
+}
+
 type subRef struct {
 	reader vfs.ArchiveReader
 	subID  vfs.EntryID
@@ -113,13 +254,13 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	var magic [8]byte
 	n, _ := r.ReadAt(magic[:], 0)
 	var (
-		slices []debMemberSlice
-		err    error
+		members []debMemberSlice
+		err     error
 	)
 	if n == 8 && bytes.Equal(magic[:], debArMagic) {
-		slices, err = scanDebMembers(r, opts.Size)
+		members, err = scanDebMembers(r, opts.Size)
 	} else {
-		slices, err = scanTarWrappedDebMembers(ctx, r, opts.Size, opts.Concurrency)
+		members, err = scanTarWrappedDebMembers(ctx, r, opts.Size, opts.Concurrency)
 	}
 	if err != nil {
 		return nil, err
@@ -130,7 +271,7 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		entries    []vfs.Entry
 		refs       []subRef
 	)
-	for _, m := range slices {
+	for _, m := range members {
 		if m.name == "debian-binary" {
 			continue
 		}
@@ -158,14 +299,22 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 			return nil, err
 		}
 		subReaders = append(subReaders, subAr)
-		for _, se := range subAr.Entries() {
+		subEntries := subAr.Entries()
+		entries = slices.Grow(entries, len(subEntries))
+		refs = slices.Grow(refs, len(subEntries))
+		for i := range subEntries {
+			se := &subEntries[i]
 			clean := strings.TrimPrefix(se.Path, "./")
 			if clean == "" || clean == "." {
 				continue
 			}
-			merged := se
+			merged := *se
 			merged.ID = vfs.EntryID(len(entries))
-			merged.Path = prefix + clean
+			if prefix != "" {
+				merged.Path = prefix + clean
+			} else {
+				merged.Path = clean
+			}
 			merged.RawName = []byte(merged.Path)
 			merged.Method = "DEB/" + se.Method
 			entries = append(entries, merged)
@@ -382,38 +531,60 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	return ref.reader.OpenEntry(ctx, ref.subID)
 }
 
+const debNoEntryID = ^vfs.EntryID(0)
+
 func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
-	if len(targets) == 0 {
-		targets = make([]vfs.EntryID, len(r.entries))
-		for i := range r.entries {
-			targets[i] = vfs.EntryID(i)
-		}
-	}
-	byReader := make(map[vfs.ArchiveReader]map[vfs.EntryID]vfs.EntryID)
-	for _, id := range targets {
-		if int(id) >= len(r.refs) {
-			continue
-		}
-		ref := r.refs[id]
-		if byReader[ref.reader] == nil {
-			byReader[ref.reader] = make(map[vfs.EntryID]vfs.EntryID)
-		}
-		byReader[ref.reader][ref.subID] = id
-	}
+	allEntries := len(targets) == 0
+	bufInner, hasBufInner := sink.(debBufferedEntrySink)
 
 	for _, sub := range r.subs {
-		mapping := byReader[sub]
-		if len(mapping) == 0 {
+		subCount := len(sub.Entries())
+		subToParent := make([]vfs.EntryID, subCount)
+		for i := range subToParent {
+			subToParent[i] = debNoEntryID
+		}
+
+		var (
+			subTargets []vfs.EntryID
+			matched    int
+		)
+		if allEntries {
+			for pid, ref := range r.refs {
+				if ref.reader == sub && int(ref.subID) < subCount {
+					subToParent[ref.subID] = vfs.EntryID(pid)
+					matched++
+				}
+			}
+		} else {
+			for _, id := range targets {
+				if int(id) >= len(r.refs) {
+					continue
+				}
+				ref := r.refs[id]
+				if ref.reader == sub && int(ref.subID) < subCount {
+					if subToParent[ref.subID] == debNoEntryID {
+						subTargets = append(subTargets, ref.subID)
+						matched++
+					}
+					subToParent[ref.subID] = id
+				}
+			}
+		}
+		if matched == 0 {
 			continue
 		}
-		subTargets := make([]vfs.EntryID, 0, len(mapping))
-		for sid := range mapping {
-			subTargets = append(subTargets, sid)
-		}
-		proxy := &debRemapSink{
+
+		base := &debRemapSink{
 			parentEntries: r.entries,
-			subToParent:   mapping,
+			subToParent:   subToParent,
 			inner:         sink,
+		}
+		var proxy vfs.EntrySink = base
+		if hasBufInner {
+			proxy = &debBufferedRemapSink{
+				debRemapSink: base,
+				bufInner:     bufInner,
+			}
 		}
 		if err := sub.ExtractBatch(ctx, subTargets, proxy); err != nil {
 			return err
@@ -424,23 +595,54 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 
 type debRemapSink struct {
 	parentEntries []vfs.Entry
-	subToParent   map[vfs.EntryID]vfs.EntryID
+	subToParent   []vfs.EntryID
 	inner         vfs.EntrySink
 }
 
 func (s *debRemapSink) ThreadSafe() bool { return s.inner.ThreadSafe() }
 
+func (s *debRemapSink) lookup(subID vfs.EntryID) (vfs.Entry, bool) {
+	if int(subID) >= len(s.subToParent) {
+		return vfs.Entry{}, false
+	}
+	pid := s.subToParent[subID]
+	if pid == debNoEntryID {
+		return vfs.Entry{}, false
+	}
+	return s.parentEntries[pid], true
+}
+
 func (s *debRemapSink) ConsumeEntry(ctx context.Context, subEntry *vfs.Entry, r io.Reader) error {
-	pid, ok := s.subToParent[subEntry.ID]
+	pe, ok := s.lookup(subEntry.ID)
 	if !ok {
 		return nil
 	}
-	pe := s.parentEntries[pid]
 	return s.inner.ConsumeEntry(ctx, &pe, r)
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+type debBufferedRemapSink struct {
+	*debRemapSink
+	bufInner debBufferedEntrySink
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (s *debBufferedRemapSink) ConsumeBufferedEntry(ctx context.Context, subEntry *vfs.Entry, payload []byte) error {
+	pe, ok := s.lookup(subEntry.ID)
+	if !ok {
+		return nil
+	}
+	return s.bufInner.ConsumeBufferedEntry(ctx, &pe, payload)
+}
+
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "deb",
+		MinLevel:       0,
+		MaxLevel:       9,
+		DefaultLevel:   3,
+		PreservesPOSIX: true,
+	}, true
+}
+
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newDebWriter(ctx, w, opts)
 }

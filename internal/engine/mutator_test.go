@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	kpzip "github.com/klauspost/compress/zip"
 	"github.com/scriptk1d/packvector/internal/engine"
@@ -673,5 +674,198 @@ func TestNestedArchiveInPlaceCommitBackflow(t *testing.T) {
 	}
 	if _, ok := fresh.FindEntryByPath("note.txt"); !ok {
 		t.Fatal("fresh inner.7z missing note.txt after commit-backflow")
+	}
+}
+
+func TestSmartAddUpdateFreshenAndSyncModes(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	ws := filepath.Join(tmp, "ws")
+	keepDir := filepath.Join(tmp, "keep_other")
+	if err := os.MkdirAll(filepath.Join(ws, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(keepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Now().Add(-2 * time.Hour).Truncate(2 * time.Second)
+	writeTimed := func(p string, data []byte, mt time.Time) {
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	untouchedBytes := bytes.Repeat([]byte("RAW-COPY-UNTOUCHED-BLOCK-"), 128)
+	writeTimed(filepath.Join(ws, "docs", "older.txt"), []byte("archive-original-older"), baseTime)
+	writeTimed(filepath.Join(ws, "docs", "newer.txt"), []byte("archive-v1"), baseTime)
+	writeTimed(filepath.Join(ws, "docs", "untouched.bin"), untouchedBytes, baseTime)
+	writeTimed(filepath.Join(ws, "docs", "orphan.txt"), []byte("will-be-pruned"), baseTime)
+	writeTimed(filepath.Join(keepDir, "sibling.txt"), []byte("outside-sync-scope"), baseTime)
+
+	arcPath := filepath.Join(tmp, "project.zip")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: arcPath,
+		Inputs:     []string{filepath.Join(ws, "docs"), keepDir},
+		WriteOpts:  vfs.WriteOptions{CodecID: "deflate", Level: 9},
+	}); err != nil {
+		t.Fatalf("ExecutePack: %v", err)
+	}
+
+	// Capture initial raw compressed metadata of untouched.bin via archive/zip reader.
+	zr0, err := kpzip.OpenReader(arcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var origUntouchedCompSize uint64
+	var origUntouchedCRC uint32
+	for _, f := range zr0.File {
+		if f.Name == "docs/untouched.bin" {
+			origUntouchedCompSize = f.CompressedSize64
+			origUntouchedCRC = f.CRC32
+		}
+	}
+	_ = zr0.Close()
+	if origUntouchedCompSize == 0 || origUntouchedCRC == 0 {
+		t.Fatal("failed to locate docs/untouched.bin compressed metadata")
+	}
+
+	// Modify disk workspace for AddModeUpdate:
+	// - older.txt gets an OLDER timestamp (-4h) -> must be skipped
+	// - newer.txt gets a NEWER timestamp (+1h) -> must be updated
+	// - brandnew.txt is new -> must be added
+	// - skipme.tmp -> must be ignored by ExcludePatterns
+	writeTimed(filepath.Join(ws, "docs", "older.txt"), []byte("stale-disk-should-not-overwrite"), baseTime.Add(-2*time.Hour))
+	writeTimed(filepath.Join(ws, "docs", "newer.txt"), []byte("archive-v2-updated"), baseTime.Add(time.Hour))
+	writeTimed(filepath.Join(ws, "docs", "brandnew.txt"), []byte("freshly-added"), baseTime.Add(time.Hour))
+	writeTimed(filepath.Join(ws, "docs", "skipme.tmp"), []byte("excluded-temp"), baseTime.Add(time.Hour))
+
+	sess := engine.NewSession()
+	defer sess.Close()
+	if err := sess.OpenRootFile(ctx, arcPath, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	resUpd, err := sess.AddPathsWithOptions(ctx, []string{filepath.Join(ws, "docs")}, engine.AddOptions{
+		Mode:            engine.AddModeUpdate,
+		ExcludePatterns: []string{"*.tmp"},
+	})
+	if err != nil {
+		t.Fatalf("AddModeUpdate: %v", err)
+	}
+	if resUpd.Added != 1 || resUpd.Updated != 1 || resUpd.Skipped != 3 || resUpd.Removed != 0 {
+		t.Fatalf("unexpected AddModeUpdate counts: %+v (want Added=1 Updated=1 Skipped=3 Removed=0)", resUpd)
+	}
+
+	readContent := func(p string) string {
+		e, ok := sess.FindEntryByPath(p)
+		if !ok {
+			t.Fatalf("missing entry %q", p)
+		}
+		b, _, _, rErr := sess.ReadEntryPreviewWithLimit(ctx, e.ID, 4096)
+		if rErr != nil {
+			t.Fatalf("read %q: %v", p, rErr)
+		}
+		return string(b)
+	}
+	if got := readContent("docs/older.txt"); got != "archive-original-older" {
+		t.Fatalf("older.txt should not have been overwritten, got %q", got)
+	}
+	if got := readContent("docs/newer.txt"); got != "archive-v2-updated" {
+		t.Fatalf("newer.txt mismatch: got %q", got)
+	}
+	if got := readContent("docs/brandnew.txt"); got != "freshly-added" {
+		t.Fatalf("brandnew.txt mismatch: got %q", got)
+	}
+	if _, ok := sess.FindEntryByPath("docs/skipme.tmp"); ok {
+		t.Fatal("excluded *.tmp file must not be added")
+	}
+
+	// Verify untouched.bin stayed bit-identical (zero recompression via RawEntryCopier) even though Level=6 is default rewrite.
+	zr1, err := kpzip.OpenReader(arcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr1.File {
+		if f.Name == "docs/untouched.bin" {
+			if f.CompressedSize64 != origUntouchedCompSize || f.CRC32 != origUntouchedCRC {
+				_ = zr1.Close()
+				t.Fatalf("untouched.bin was unexpectedly recompressed: got comp=%d crc=%x, want comp=%d crc=%x",
+					f.CompressedSize64, f.CRC32, origUntouchedCompSize, origUntouchedCRC)
+			}
+		}
+	}
+	_ = zr1.Close()
+
+	// No-op AddModeUpdate must not even rewrite the archive on disk.
+	stBefore, _ := os.Stat(arcPath)
+	resNoop, err := sess.AddPathsWithOptions(ctx, []string{filepath.Join(ws, "docs")}, engine.AddOptions{
+		Mode:            engine.AddModeUpdate,
+		ExcludePatterns: []string{"*.tmp"},
+	})
+	if err != nil {
+		t.Fatalf("noop AddModeUpdate: %v", err)
+	}
+	if resNoop.Added != 0 || resNoop.Updated != 0 || resNoop.Removed != 0 {
+		t.Fatalf("expected zero changes on noop update, got %+v", resNoop)
+	}
+	stAfter, _ := os.Stat(arcPath)
+	if !stBefore.ModTime().Equal(stAfter.ModTime()) {
+		t.Fatal("noop update unnecessarily rewrote archive file")
+	}
+
+	// AddModeFreshen: only updates already-present newer entries; ignores brand-new files.
+	writeTimed(filepath.Join(ws, "docs", "newer.txt"), []byte("archive-v3-freshened"), baseTime.Add(2*time.Hour))
+	writeTimed(filepath.Join(ws, "docs", "freshen_ignore_new.txt"), []byte("new-ignored"), baseTime.Add(2*time.Hour))
+	resFresh, err := sess.AddPathsWithOptions(ctx, []string{filepath.Join(ws, "docs")}, engine.AddOptions{
+		Mode:            engine.AddModeFreshen,
+		ExcludePatterns: []string{"*.tmp"},
+	})
+	if err != nil {
+		t.Fatalf("AddModeFreshen: %v", err)
+	}
+	if resFresh.Updated != 1 || resFresh.Added != 0 {
+		t.Fatalf("unexpected AddModeFreshen result: %+v", resFresh)
+	}
+	if got := readContent("docs/newer.txt"); got != "archive-v3-freshened" {
+		t.Fatalf("newer.txt after freshen: got %q", got)
+	}
+	if _, ok := sess.FindEntryByPath("docs/freshen_ignore_new.txt"); ok {
+		t.Fatal("freshen must never add new files")
+	}
+
+	// AddModeSync scoped under ArchiveDir="docs": updates, adds, prunes docs/orphan.txt, spares keep_other/sibling.txt!
+	if err := os.Remove(filepath.Join(ws, "docs", "orphan.txt")); err != nil {
+		t.Fatal(err)
+	}
+	syncInputs := []string{
+		filepath.Join(ws, "docs", "older.txt"),
+		filepath.Join(ws, "docs", "newer.txt"),
+		filepath.Join(ws, "docs", "untouched.bin"),
+		filepath.Join(ws, "docs", "brandnew.txt"),
+		filepath.Join(ws, "docs", "freshen_ignore_new.txt"),
+	}
+	resSync, err := sess.AddPathsWithOptions(ctx, syncInputs, engine.AddOptions{
+		ArchiveDir: "docs",
+		Mode:       engine.AddModeSync,
+	})
+	if err != nil {
+		t.Fatalf("AddModeSync: %v", err)
+	}
+	if resSync.Added != 1 || resSync.Removed != 1 {
+		t.Fatalf("unexpected AddModeSync result: %+v (want Added=1 Removed=1)", resSync)
+	}
+	if _, ok := sess.FindEntryByPath("docs/orphan.txt"); ok {
+		t.Fatal("orphan.txt should have been pruned by AddModeSync")
+	}
+	if got := readContent("keep_other/sibling.txt"); got != "outside-sync-scope" {
+		t.Fatalf("sibling.txt outside ArchiveDir should be spared, got %q", got)
+	}
+	if _, ok := sess.FindEntryByPath("docs/freshen_ignore_new.txt"); !ok {
+		t.Fatal("expected freshen_ignore_new.txt to be added by AddModeSync")
 	}
 }

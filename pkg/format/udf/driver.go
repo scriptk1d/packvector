@@ -89,10 +89,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "udf",
+		MinLevel:       0,
+		MaxLevel:       0,
+		DefaultLevel:   0,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newUDFWriter(ctx, w, opts)
 }
 
 func hasValidUDFSurface(r io.ReaderAt, size int64) bool {
@@ -557,7 +565,7 @@ func parseFileEntryBlock(b []byte) (udfParsedFE, bool) {
 	}
 	endAD := min(adStart+lAD, len(b))
 
-	mode := udfPermsToFSMode(perms, icbFileType)
+	mode := udfPermsToFSMode(perms, icbFlags, icbFileType)
 	return udfParsedFE{
 		fileType:   icbFileType,
 		allocMode:  allocMode,
@@ -570,47 +578,59 @@ func parseFileEntryBlock(b []byte) (udfParsedFE, bool) {
 	}, true
 }
 
-func udfPermsToFSMode(perms uint32, fileType uint8) fs.FileMode {
+func udfPermsToFSMode(perms uint32, icbFlags uint16, fileType uint8) fs.FileMode {
 	var rwx uint32
-	if perms&0x0400 != 0 {
+	if perms&0x1000 != 0 {
 		rwx |= 0o400
 	}
-	if perms&0x1000 != 0 {
+	if perms&0x0800 != 0 {
 		rwx |= 0o200
 	}
-	if perms&0x0100 != 0 {
+	if perms&0x0400 != 0 {
 		rwx |= 0o100
 	}
-	if perms&0x0020 != 0 {
+	if perms&0x0080 != 0 {
 		rwx |= 0o040
 	}
-	if perms&0x0080 != 0 {
+	if perms&0x0040 != 0 {
 		rwx |= 0o020
 	}
-	if perms&0x0008 != 0 {
+	if perms&0x0020 != 0 {
 		rwx |= 0o010
 	}
-	if perms&0x0001 != 0 {
+	if perms&0x0004 != 0 {
 		rwx |= 0o004
 	}
-	if perms&0x0004 != 0 {
+	if perms&0x0002 != 0 {
 		rwx |= 0o002
 	}
-	if perms&0x0002 != 0 {
+	if perms&0x0001 != 0 {
 		rwx |= 0o001
 	}
 	m := fs.FileMode(rwx)
+	if icbFlags&0x0200 != 0 {
+		m |= fs.ModeSetuid
+	}
+	if icbFlags&0x0400 != 0 {
+		m |= fs.ModeSetgid
+	}
+	if icbFlags&0x0800 != 0 {
+		m |= fs.ModeSticky
+	}
 	switch fileType {
 	case icbFileTypeDir:
-		if m == 0 {
-			m = 0o755
+		if m&fs.ModePerm == 0 {
+			m |= 0o755
 		}
 		return fs.ModeDir | m
 	case icbFileTypeSymlink:
-		return fs.ModeSymlink | 0o777
+		if m&fs.ModePerm == 0 {
+			m |= 0o777
+		}
+		return fs.ModeSymlink | m
 	default:
-		if m == 0 {
-			m = 0o644
+		if m&fs.ModePerm == 0 {
+			m |= 0o644
 		}
 		return m
 	}
@@ -978,10 +998,8 @@ func decodeUDFSymlinkPath(raw []byte) string {
 		comp := raw[pos+4 : pos+4+cLen]
 		pos += 4 + cLen
 		switch cType {
-		case 1:
+		case 1, 2:
 			parts = append(parts, "")
-		case 2:
-			parts = append(parts, ".")
 		case 3:
 			parts = append(parts, "..")
 		case 4:
@@ -992,6 +1010,9 @@ func decodeUDFSymlinkPath(raw []byte) string {
 	}
 	if len(parts) == 0 {
 		return strings.TrimRight(string(raw), "\x00")
+	}
+	if len(parts) == 1 && parts[0] == "" {
+		return "/"
 	}
 	return strings.Join(parts, "/")
 }

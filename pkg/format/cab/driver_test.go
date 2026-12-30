@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -537,5 +538,205 @@ func TestCABQuantumDecompression(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("Quantum decoded %q, want %q", got, want)
+	}
+}
+
+func TestCABMSZIPLevelsParallelAndDictParity(t *testing.T) {
+	ctx := context.Background()
+	drv := Driver{}
+	mtime := time.Date(2026, 5, 1, 9, 30, 0, 0, time.UTC)
+
+	rng := rand.New(rand.NewSource(2026))
+	incompressible := make([]byte, 32768*2+513)
+	rng.Read(incompressible)
+
+	compressible := bytes.Repeat([]byte("PACKVECTOR-CAB-MSZIP-BLOCK-TEST-DATA-0123456789ABCDEF\n"), 4500) // ~243 KiB -> 8 blocks
+	singleBlock := []byte("single-block-entry")
+
+	items := []struct {
+		path string
+		data []byte
+	}{
+		{"empty.dat", nil},
+		{"single.txt", singleBlock},
+		{"multi_comp.bin", compressible},
+		{"multi_rand.bin", incompressible},
+		{"exact_32k.bin", bytes.Repeat([]byte{'Z'}, 32768)},
+	}
+
+	buildCAB := func(level, concurrency int) []byte {
+		var out bytes.Buffer
+		aw, err := drv.Create(ctx, &out, vfs.WriteOptions{
+			CodecID:     "mszip",
+			Level:       level,
+			Concurrency: concurrency,
+		})
+		if err != nil {
+			t.Fatalf("Create(level=%d, conc=%d): %v", level, concurrency, err)
+		}
+		for _, it := range items {
+			wc, err := aw.CreateEntry(ctx, vfs.EntryHeader{
+				Path:             it.path,
+				UncompressedSize: int64(len(it.data)),
+				Mode:             0o644,
+				ModTime:          mtime,
+			})
+			if err != nil {
+				t.Fatalf("CreateEntry(%s): %v", it.path, err)
+			}
+			if len(it.data) > 0 {
+				if _, err := wc.Write(it.data); err != nil {
+					t.Fatalf("Write(%s): %v", it.path, err)
+				}
+			}
+			if err := wc.Close(); err != nil {
+				t.Fatalf("Close(%s): %v", it.path, err)
+			}
+		}
+		if err := aw.Close(); err != nil {
+			t.Fatalf("Close CAB: %v", err)
+		}
+		return out.Bytes()
+	}
+
+	verifyCAB := func(t *testing.T, raw []byte) {
+		t.Helper()
+		ar, err := drv.Open(ctx, bytes.NewReader(raw), vfs.OpenOptions{Name: "test.cab", Size: int64(len(raw))})
+		if err != nil {
+			t.Fatalf("Open CAB: %v", err)
+		}
+		defer ar.Close()
+		entries := ar.Entries()
+		if len(entries) != len(items) {
+			t.Fatalf("got %d entries, want %d", len(entries), len(items))
+		}
+		for i, it := range items {
+			rc, err := ar.OpenEntry(ctx, entries[i].ID)
+			if err != nil {
+				t.Fatalf("OpenEntry(%s): %v", it.path, err)
+			}
+			got, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("ReadAll(%s): %v", it.path, err)
+			}
+			if !bytes.Equal(got, it.data) {
+				t.Fatalf("%s mismatch: got %dB want %dB", it.path, len(got), len(it.data))
+			}
+		}
+	}
+
+	// Levels <= 6: verify sequential (Concurrency=1) and parallel (Concurrency=4) produce identical bytes & decode cleanly.
+	for _, level := range []int{1, 5, 6} {
+		seqRaw := buildCAB(level, 1)
+		parRaw := buildCAB(level, 4)
+		if !bytes.Equal(seqRaw, parRaw) {
+			t.Fatalf("level %d: sequential and parallel CAB outputs differ (seq=%d par=%d)", level, len(seqRaw), len(parRaw))
+		}
+		verifyCAB(t, seqRaw)
+	}
+
+	// Levels >= 7: verify cross-block dictionary mode compresses and decodes cleanly.
+	for _, level := range []int{7, 9} {
+		dictRaw := buildCAB(level, 4)
+		verifyCAB(t, dictRaw)
+	}
+}
+
+func BenchmarkCABMSZIPWrite8MiB(b *testing.B) {
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("PackVector-CAB-MSZIP-Benchmark-Line-0123456789ABCDEF\n"), 165000)[:8<<20]
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		aw, err := (Driver{}).Create(ctx, io.Discard, vfs.WriteOptions{
+			CodecID: "mszip",
+			Level:   5,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		wc, err := aw.CreateEntry(ctx, vfs.EntryHeader{
+			Path:             "payload.bin",
+			UncompressedSize: int64(len(payload)),
+			Mode:             0o644,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := wc.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+		if err := wc.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := aw.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type cabDiscardSink struct{}
+
+func (cabDiscardSink) ThreadSafe() bool { return true }
+func (cabDiscardSink) ConsumeEntry(_ context.Context, _ *vfs.Entry, r io.Reader) error {
+	if r != nil {
+		_, err := io.Copy(io.Discard, r)
+		return err
+	}
+	return nil
+}
+func (cabDiscardSink) ConsumeBufferedEntry(_ context.Context, _ *vfs.Entry, _ []byte) error {
+	return nil
+}
+
+func BenchmarkCABExtractBatch8MiB(b *testing.B) {
+	ctx := context.Background()
+	const numFiles = 16
+	const fileSize = (8 << 20) / numFiles
+	payload := bytes.Repeat([]byte("PackVector-CAB-MSZIP-Benchmark-Line-0123456789ABCDEF\n"), 12000)[:fileSize]
+
+	var arc bytes.Buffer
+	aw, err := (Driver{}).Create(ctx, &arc, vfs.WriteOptions{CodecID: "mszip", Level: 5})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ch := make(chan vfs.BatchItem, numFiles)
+	for i := range numFiles {
+		ch <- vfs.BatchItem{
+			Header: vfs.EntryHeader{
+				Path:             "dir/file_" + string(rune('a'+i)) + ".dat",
+				UncompressedSize: int64(len(payload)),
+				Mode:             0o644,
+			},
+			Open: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(payload)), nil
+			},
+		}
+	}
+	close(ch)
+	if err := aw.(vfs.BatchArchiveWriter).WriteBatch(ctx, ch, nil); err != nil {
+		b.Fatal(err)
+	}
+	if err := aw.Close(); err != nil {
+		b.Fatal(err)
+	}
+	rawArc := arc.Bytes()
+	var sink cabDiscardSink
+
+	b.SetBytes(8 << 20)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		ar, err := (Driver{}).Open(ctx, bytes.NewReader(rawArc), vfs.OpenOptions{Name: "bench.cab", Size: int64(len(rawArc))})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := ar.ExtractBatch(ctx, nil, sink); err != nil {
+			b.Fatal(err)
+		}
+		_ = ar.Close()
 	}
 }

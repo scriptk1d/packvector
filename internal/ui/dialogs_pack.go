@@ -45,8 +45,9 @@ func (wb *Workbench) renderZeroPathPackModal() {
 						wb.AddPackSourcePaths(paths)
 					}).
 					Style(
-						s.Width(600),
+						s.Width(640),
 						s.MaxWidth(s.Percent(94)),
+						s.MaxHeight(s.Percent(92)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
 						s.BorderWidth(1),
@@ -80,7 +81,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 						})
 
 						// Modal Body
-						ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(12)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10), s.Grow(1), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
 							// 1. Visual Source Picker & Drop List (Zero path typing!)
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
@@ -197,6 +198,7 @@ func (wb *Workbench) renderZeroPathPackModal() {
 										{"7z", ".7z", wb.tPeek("pack.preset.7z")},
 										{"tar.xz", ".tar.xz", wb.tPeek("pack.preset.tar_xz")},
 										{"tar.gz", ".tar.gz", wb.tPeek("pack.preset.tar_gz")},
+										{"tar.bz2", ".tar.bz2", "BZip2"},
 									}
 									curPreset := wb.PackPreset.Get()
 									ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
@@ -213,7 +215,12 @@ func (wb *Workbench) renderZeroPathPackModal() {
 											}
 											ui.ButtonBase().
 												Label(pCopy.name).
-												OnClick(func() { wb.PackPreset.Set(pCopy.key) }).
+												OnClick(func() {
+													wb.PackPreset.Set(pCopy.key)
+													if wb.PackCodec != nil {
+														wb.PackCodec.Set("")
+													}
+												}).
 												Style(
 													s.Grow(1), s.Basis(0), s.Padding(6, 6), s.Gap(2), s.Radius(0),
 													s.Align(s.Start), s.Background(bg),
@@ -228,6 +235,14 @@ func (wb *Workbench) renderZeroPathPackModal() {
 													})
 												})
 										}
+									})
+									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Text(wb.tPeek("pack.more_formats")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										renderSquareSegmented(extendedFormatSegmentOptions, wb.PackPreset, func(_ string) {
+											if wb.PackCodec != nil {
+												wb.PackCodec.Set("")
+											}
+										})
 									})
 								})
 							})
@@ -260,12 +275,36 @@ func (wb *Workbench) renderZeroPathPackModal() {
 										}
 									})
 								})
+								if wb.PackCodec != nil {
+									if codecOpts := codecOptionsForFormat(wb.tPeek("pack.codec.default"), curFmt); len(codecOpts) > 0 {
+										ui.Row().Style(
+											s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6),
+										).Children(func() {
+											ui.Text(wb.tPeek("pack.codec_override")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+											renderSquareSegmented(codecOpts, wb.PackCodec, nil)
+										})
+									}
+								}
+								if curFmt == "7z" && wb.PackFilter != nil {
+									ui.Row().Style(
+										s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6),
+									).Children(func() {
+										ui.Text(wb.tPeek("pack.filter_7z")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										renderSquareSegmented([]input.SegmentOption{
+											{Key: "auto", Label: wb.tPeek("pack.filter.auto")},
+											{Key: "none", Label: wb.tPeek("pack.filter.none")},
+											{Key: "bcj", Label: wb.tPeek("pack.filter.bcj")},
+											{Key: "arm64", Label: wb.tPeek("pack.filter.arm64")},
+											{Key: "delta", Label: wb.tPeek("pack.filter.delta")},
+										}, wb.PackFilter, nil)
+									})
+								}
 							})
 
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
 								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
 										ui.Text(wb.tPeek("enc.split")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 										renderSquareSegmented([]input.SegmentOption{
 											{Key: "0", Label: wb.tPeek("settings.split.single")},
@@ -274,7 +313,16 @@ func (wb *Workbench) renderZeroPathPackModal() {
 											{Key: "2G", Label: "2G"},
 											{Key: "4092M", Label: "4092M"},
 											{Key: "4480M", Label: "4480M"},
+											{Key: "custom", Label: wb.tPeek("pack.split.custom_mb")},
 										}, wb.PackSplitSize, nil)
+										if wb.PackSplitSize.Get() == "custom" && wb.PackSplitCustomMB != nil {
+											ui.Box().Style(s.Width(116)).Children(func() {
+												input.Text(wb.PackSplitCustomMB, input.TextOptions{
+													Placeholder: wb.tPeek("pack.custom_mb_ph"),
+													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+												})
+											})
+										}
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
 										renderSquareSwitch(wb.PackCreateRecovery, ".pvrec", nil)
@@ -283,6 +331,19 @@ func (wb *Workbench) renderZeroPathPackModal() {
 										}
 									})
 								})
+								if wb.PackSeparate != nil {
+									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(10)).Children(func() {
+										renderSquareSwitch(wb.PackSeparate, wb.tPeek("pack.separate_archives"), nil)
+										renderSquareSwitch(wb.PackFlatten, wb.tPeek("pack.flatten_paths"), nil)
+										renderSquareSwitch(wb.PackFollowLinks, wb.tPeek("pack.follow_symlinks"), nil)
+										renderSquareSwitch(wb.PackTestAfter, wb.tPeek("pack.verify_after"), nil)
+										renderSquareSwitch(wb.PackDeleteSource, wb.tPeek("pack.delete_sources"), func(on bool) {
+											if on && wb.PackTestAfter != nil {
+												wb.PackTestAfter.Set(true)
+											}
+										})
+									})
+								}
 							})
 
 							ui.Dynamic(func() {
@@ -370,7 +431,16 @@ func (wb *Workbench) renderZeroPathPackModal() {
 
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
-								if strings.HasPrefix(wb.PackPreset.Get(), "zip") {
+								if wb.PackExclude != nil {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+										ui.Text(wb.tPeek("pack.exclude_label")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										input.Text(wb.PackExclude, input.TextOptions{
+											Placeholder: wb.tPeek("pack.exclude_ph"),
+											OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+										})
+									})
+								}
+								if resolvePackFormatSpec(wb.PackPreset.Get(), "").supportsComment {
 									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 										ui.Text(wb.tPeek("pack.comment_label")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 										input.Text(wb.PackComment, input.TextOptions{
@@ -386,26 +456,42 @@ func (wb *Workbench) renderZeroPathPackModal() {
 						ui.Dynamic(func() {
 							_ = wb.Language.Get()
 							_ = wb.ArchiveEpoch.Get()
+							writable, _, _ := wb.Session.CanMutateInPlace()
 							ui.Row().Style(
 								s.Width(s.Fill),
 								s.Padding(10, 16),
 								s.Gap(8),
+								s.Wrap(true),
 								s.Align(s.Center),
-								s.Justify(s.End),
+								s.Justify(s.SpaceBetween),
 								s.Background(s.Palette.Background),
 								s.BorderWidth(1, 0, 0, 0),
 								s.BorderColor(s.Palette.Border),
 							).Children(func() {
-								renderSquareToolbarButton(wb.tPeek("pack.cancel"), wb.tPeek("pack.close.tip"), nil, false, func() {
-									wb.PackModal.Set(false)
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									if writable && wb.PackAddMode != nil {
+										ui.Text(wb.tPeek("pack.add_mode")).
+											Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										renderSquareSegmented([]input.SegmentOption{
+											{Key: "replace", Label: wb.tPeek("pack.add_mode.replace")},
+											{Key: "update", Label: wb.tPeek("pack.add_mode.update")},
+											{Key: "freshen", Label: wb.tPeek("pack.add_mode.freshen")},
+											{Key: "sync", Label: wb.tPeek("pack.add_mode.sync")},
+										}, wb.PackAddMode, nil)
+									}
 								})
-								if writable, _, _ := wb.Session.CanMutateInPlace(); writable {
-									renderSquareToolbarButton(wb.tPeek("pack.add_to_open"), wb.tPeek("pack.add_to_open.tip"), icons.FilePlus, false, func() {
-										wb.AddQueuedPackSourcesToActiveArchive()
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									renderSquareToolbarButton(wb.tPeek("pack.cancel"), wb.tPeek("pack.close.tip"), nil, false, func() {
+										wb.PackModal.Set(false)
 									})
-								}
-								renderSquareToolbarButton(wb.tPeek("pack.save_archive"), wb.tPeek("pack.save_archive.tip"), icons.ArchiveZip, true, func() {
-									wb.triggerSaveAndExecutePack()
+									if writable {
+										renderSquareToolbarButton(wb.tPeek("pack.add_to_open"), wb.tPeek("pack.add_to_open.tip"), icons.FilePlus, false, func() {
+											wb.AddQueuedPackSourcesToActiveArchive()
+										})
+									}
+									renderSquareToolbarButton(wb.tPeek("pack.save_archive"), wb.tPeek("pack.save_archive.tip"), icons.ArchiveZip, true, func() {
+										wb.triggerSaveAndExecutePack()
+									})
 								})
 							})
 						})
@@ -448,10 +534,12 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 		sfxBanner = wb.PackSFXBanner.Peek()
 	}
 
-	ext := "." + preset
-	if preset == "zip.zst" {
-		ext = ".zip"
+	ovCodec := ""
+	if wb.PackCodec != nil {
+		ovCodec = wb.PackCodec.Peek()
 	}
+	spec := resolvePackFormatSpec(preset, ovCodec)
+	formatID, codecID, ext := spec.formatID, spec.defaultCodec, spec.outExt
 	if createSFX {
 		switch sfxTarget {
 		case "windows":
@@ -474,42 +562,67 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 	lvl := speedPresetToLevel(wb.PackSpeed.Peek())
 	workers, _ := strconv.Atoi(wb.SettingWorkerThreads.Peek())
 	comment := ""
-	if strings.HasPrefix(preset, "zip") {
+	if spec.supportsComment {
 		comment = wb.PackComment.Peek()
 	}
 	createRecovery := wb.PackCreateRecovery.Peek()
-
-	var formatID, codecID string
-	switch preset {
-	case "zip":
-		formatID, codecID = "zip", "deflate"
-	case "zip.zst":
-		formatID, codecID = "zip", "zstd"
-	case "7z":
-		formatID, codecID = "7z", "lzma2"
-	case "tar.xz":
-		formatID, codecID = "tar", "xz"
-	case "tar.gz":
-		formatID, codecID = "tar", "gzip"
-	default:
-		formatID, codecID = "tar", "zstd"
-	}
 
 	inputs := make([]string, len(sources))
 	for i, s := range sources {
 		inputs[i] = s.Path
 	}
 
-	if wb.PickSaveArchive == nil {
+	var (
+		filter7z    string
+		excludePats []string
+	)
+	if is7z && wb.PackFilter != nil {
+		filter7z = wb.PackFilter.Peek()
+	}
+	if wb.PackExclude != nil {
+		excludePats = parsePatternList(wb.PackExclude.Peek())
+	}
+
+	separate := wb.PackSeparate != nil && wb.PackSeparate.Peek()
+	flatPaths := wb.PackFlatten != nil && wb.PackFlatten.Peek()
+	followLinks := wb.PackFollowLinks != nil && wb.PackFollowLinks.Peek()
+	deleteSources := wb.PackDeleteSource != nil && wb.PackDeleteSource.Peek()
+	verifyAfter := deleteSources || (wb.PackTestAfter != nil && wb.PackTestAfter.Peek())
+	customSplit := ""
+	if wb.PackSplitCustomMB != nil {
+		customSplit = wb.PackSplitCustomMB.Peek()
+	}
+	splitBytes := resolveSplitVolumeBytes(wb.PackSplitSize.Peek(), customSplit)
+
+	if !separate && wb.PickSaveArchive == nil {
+		return
+	}
+	if separate && wb.PickExtractDir == nil && wb.MainWin != nil {
 		return
 	}
 
-	go func() {
-		outPath, err := wb.PickSaveArchive(defaultOut)
-		if err != nil || strings.TrimSpace(outPath) == "" {
-			return
+	run := func() {
+		var outPath string
+		var outDir string
+		if separate {
+			outDir = filepath.Dir(sources[0].Path)
+			if wb.PickExtractDir != nil {
+				chosenDir, err := wb.PickExtractDir(outDir)
+				if err != nil || strings.TrimSpace(chosenDir) == "" {
+					return
+				}
+				outDir = chosenDir
+			}
+			wb.setLastDir(outDir)
+			outPath = outDir
+		} else {
+			picked, err := wb.PickSaveArchive(defaultOut)
+			if err != nil || strings.TrimSpace(picked) == "" {
+				return
+			}
+			outPath = picked
+			wb.setLastDir(filepath.Dir(outPath))
 		}
-		wb.setLastDir(filepath.Dir(outPath))
 
 		var jobID string
 		wb.postUI(func() {
@@ -539,7 +652,6 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			totalSrcBytes += max(src.Bytes, 0)
 		}
 
-		splitBytes := parseSplitVolumeBytes(wb.PackSplitSize.Peek())
 		packCtx, xferSeq := wb.BeginTransfer(
 			"pack",
 			filepath.Base(outPath),
@@ -565,30 +677,72 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 			}
 		}()
 
-		res, pErr := engine.ExecutePack(packCtx, engine.PackJob{
-			OutputPath: outPath,
-			FormatID:   formatID,
-			Inputs:     inputs,
-			Comment:    comment,
-			CreateSFX:  createSFX,
-			SFXTarget:  sfxTarget,
-			SFXBanner:  sfxBanner,
-			WriteOpts: vfs.WriteOptions{
-				CodecID:        codecID,
-				Level:          lvl,
-				Concurrency:    max(workers, 0),
-				Encryption:     encMode,
-				EncryptHeaders: encHdrs7z,
-				Solid:          solid7z,
-				Password:       pwdBytes,
-				SplitBytes:     splitBytes,
-			},
-			Telemetry: wb.Session.Telemetry(),
-		})
-		close(stopTicker)
-		if pErr == nil && createRecovery && splitBytes <= 0 {
-			_ = wb.createSidecarRecoveryForFile(outPath, 10)
+		wOpts := vfs.WriteOptions{
+			CodecID:        codecID,
+			Filter:         filter7z,
+			Level:          lvl,
+			Concurrency:    max(workers, 0),
+			Encryption:     encMode,
+			EncryptHeaders: encHdrs7z,
+			Solid:          solid7z,
+			Password:       pwdBytes,
+			SplitBytes:     splitBytes,
 		}
+
+		var (
+			res  engine.PackResult
+			pErr error
+		)
+		if separate {
+			eachRes, eErr := engine.ExecutePackEach(packCtx, engine.PackEachJob{
+				OutputDir:           outDir,
+				FormatID:            formatID,
+				CreateSFX:           createSFX,
+				SFXTarget:           sfxTarget,
+				SFXBanner:           sfxBanner,
+				FlattenPaths:        flatPaths,
+				DereferenceSymlinks: followLinks,
+				TestAfterPack:       verifyAfter,
+				DeleteSources:       deleteSources,
+				Inputs:              inputs,
+				ExcludePatterns:     excludePats,
+				Comment:             comment,
+				WriteOpts:           wOpts,
+				Telemetry:           wb.Session.Telemetry(),
+			})
+			pErr = eErr
+			res = engine.PackResult{
+				OutputFiles:  eachRes.OutputFiles,
+				EntriesCount: eachRes.TotalEntries,
+				RawBytes:     eachRes.TotalRawBytes,
+			}
+			if eErr == nil && createRecovery && splitBytes <= 0 {
+				for _, of := range eachRes.OutputFiles {
+					_ = wb.createSidecarRecoveryForFile(of, 10)
+				}
+			}
+		} else {
+			res, pErr = engine.ExecutePack(packCtx, engine.PackJob{
+				OutputPath:          outPath,
+				FormatID:            formatID,
+				Inputs:              inputs,
+				ExcludePatterns:     excludePats,
+				Comment:             comment,
+				CreateSFX:           createSFX,
+				SFXTarget:           sfxTarget,
+				SFXBanner:           sfxBanner,
+				FlattenPaths:        flatPaths,
+				DereferenceSymlinks: followLinks,
+				TestAfterPack:       verifyAfter,
+				DeleteSources:       deleteSources,
+				WriteOpts:           wOpts,
+				Telemetry:           wb.Session.Telemetry(),
+			})
+			if pErr == nil && createRecovery && splitBytes <= 0 {
+				_ = wb.createSidecarRecoveryForFile(outPath, 10)
+			}
+		}
+		close(stopTicker)
 		wb.FinishTransfer(xferSeq)
 
 		wb.postUI(func() {
@@ -602,12 +756,21 @@ func (wb *Workbench) triggerSaveAndExecutePack() {
 				return
 			}
 			wb.XferQueue.UpdateProgress(jobID, max(res.RawBytes, 1), 0)
+			targetLabel := filepath.Base(outPath)
+			if separate {
+				targetLabel = fmt.Sprintf("%d archives in %s", len(res.OutputFiles), filepath.Base(outDir))
+			}
 			wb.ToastMgr.Push(
 				wb.tPeek("toast.pack_done.title"),
-				wb.tPeek("toast.pack_done.msg", res.EntriesCount, filepath.Base(outPath)),
+				wb.tPeek("toast.pack_done.msg", res.EntriesCount, targetLabel),
 				feedback.ToneSuccess,
 			)
 			wb.StatusText.Set(wb.tPeek("status.packed", outPath, res.EntriesCount))
 		})
-	}()
+	}
+	if wb.MainWin == nil {
+		run()
+	} else {
+		go run()
+	}
 }

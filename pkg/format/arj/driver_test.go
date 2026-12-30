@@ -162,3 +162,66 @@ func TestARJStoreMethod4CommentAndCRC32(t *testing.T) {
 		t.Fatalf("expected ErrCorruptArchive on corrupted ARJ payload, got %v", rErr)
 	}
 }
+
+type arjDiscardSink struct{}
+
+func (arjDiscardSink) ThreadSafe() bool { return true }
+func (arjDiscardSink) ConsumeEntry(_ context.Context, _ *vfs.Entry, r io.Reader) error {
+	if r != nil {
+		_, err := io.Copy(io.Discard, r)
+		return err
+	}
+	return nil
+}
+func (arjDiscardSink) ConsumeBufferedEntry(_ context.Context, _ *vfs.Entry, _ []byte) error {
+	return nil
+}
+
+func BenchmarkARJExtractBatch8MiB(b *testing.B) {
+	ctx := context.Background()
+	const numFiles = 16
+	const fileSize = (8 << 20) / numFiles
+	payload := bytes.Repeat([]byte("PackVector-ARJ-M1-Benchmark-Line-0123456789ABCDEF\n"), 12000)[:fileSize]
+
+	var arc bytes.Buffer
+	aw, err := (Driver{}).Create(ctx, &arc, vfs.WriteOptions{Level: 5})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ch := make(chan vfs.BatchItem, numFiles)
+	for i := range numFiles {
+		ch <- vfs.BatchItem{
+			Header: vfs.EntryHeader{
+				Path:             "dir/file_" + string(rune('a'+i)) + ".dat",
+				UncompressedSize: int64(len(payload)),
+				Mode:             0o644,
+			},
+			Open: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(payload)), nil
+			},
+		}
+	}
+	close(ch)
+	if err := aw.(vfs.BatchArchiveWriter).WriteBatch(ctx, ch, nil); err != nil {
+		b.Fatal(err)
+	}
+	if err := aw.Close(); err != nil {
+		b.Fatal(err)
+	}
+	rawArc := arc.Bytes()
+	var sink arjDiscardSink
+
+	b.SetBytes(8 << 20)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		ar, err := (Driver{}).Open(ctx, bytes.NewReader(rawArc), vfs.OpenOptions{Name: "bench.arj", Size: int64(len(rawArc))})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := ar.ExtractBatch(ctx, nil, sink); err != nil {
+			b.Fatal(err)
+		}
+		_ = ar.Close()
+	}
+}

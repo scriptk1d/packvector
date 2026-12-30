@@ -72,6 +72,7 @@ type WriteOptions struct {
 	Solid          bool
 	Password       []byte
 	SplitBytes     int64
+	Filter         string // Preprocessing filter ("", "auto", "none", "bcj", "arm64", "delta")
 }
 
 // ProbeContext pre-fetches leading and trailing bytes once so all FormatDrivers

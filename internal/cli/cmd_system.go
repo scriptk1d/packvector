@@ -235,3 +235,90 @@ func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 1
 	}
 }
+
+var cliCompletionSubcommands = []string{
+	"ls", "list", "search", "find", "grep", "extract", "x", "e",
+	"pack", "c", "add", "a", "rm", "d", "rn", "comment", "cat", "p",
+	"test", "t", "info", "convert", "diff", "audit", "hash", "dedup",
+	"checksum", "protect", "repair", "simd", "bench", "update",
+	"version", "integrate", "desktop-entry", "completion", "help",
+}
+
+func runCompletion(args []string, stdout, stderr io.Writer) int {
+	shell := "bash"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		shell = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	subs := strings.Join(cliCompletionSubcommands, " ")
+	switch shell {
+	case "bash":
+		fmt.Fprintf(stdout, `# bash completion for packvector
+_packvector_completions() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local sub="${COMP_WORDS[1]}"
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+    return 0
+  fi
+  if [ "$sub" = "completion" ]; then
+    COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
+    return 0
+  fi
+  if [ "$sub" = "integrate" ]; then
+    COMPREPLY=( $(compgen -W "status install uninstall" -- "$cur") )
+    return 0
+  fi
+  COMPREPLY=( $(compgen -f -- "$cur") )
+}
+complete -F _packvector_completions packvector
+`, subs)
+		return 0
+	case "zsh":
+		fmt.Fprintf(stdout, `#compdef packvector
+_packvector() {
+  local -a subcmds
+  subcmds=(%s)
+  if (( CURRENT == 2 )); then
+    _describe 'subcommand' subcmds
+    return
+  fi
+  if [[ "${words[2]}" == "completion" ]]; then
+    compadd bash zsh fish powershell
+    return
+  fi
+  _files
+}
+compdef _packvector packvector
+`, subs)
+		return 0
+	case "fish":
+		fmt.Fprintln(stdout, "# fish completion for packvector")
+		for _, sc := range cliCompletionSubcommands {
+			fmt.Fprintf(stdout, "complete -c packvector -n '__fish_use_subcommand' -a '%s'\n", sc)
+		}
+		fmt.Fprintln(stdout, "complete -c packvector -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell'")
+		fmt.Fprintln(stdout, "complete -c packvector -n '__fish_seen_subcommand_from integrate' -a 'status install uninstall'")
+		return 0
+	case "powershell", "pwsh":
+		quoted := make([]string, len(cliCompletionSubcommands))
+		for i, sc := range cliCompletionSubcommands {
+			quoted[i] = "'" + sc + "'"
+		}
+		fmt.Fprintf(stdout, `# PowerShell completion for packvector
+Register-ArgumentCompleter -Native -CommandName packvector,packvector.exe -ScriptBlock {
+  param($wordToComplete, $commandAst, $cursorPosition)
+  $tokens = $commandAst.CommandElements
+  if ($tokens.Count -le 2) {
+    $cmds = @(%s)
+    $cmds | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+  }
+}
+`, strings.Join(quoted, ", "))
+		return 0
+	default:
+		fmt.Fprintf(stderr, "packvector completion: unsupported shell %q (use bash, zsh, fish, or powershell)\n", shell)
+		return 2
+	}
+}

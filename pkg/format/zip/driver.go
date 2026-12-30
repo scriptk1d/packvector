@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math/bits"
 	"runtime"
 	"strings"
 	"sync"
@@ -723,8 +724,101 @@ type compressedBatchSlot struct {
 	encryptedAES bool
 	encryptedZC  bool
 	compData     []byte
+	pooledBuf    *[]byte
+	poolBucket   int
+	pooledComp   *bytes.Buffer
 	budget       int64
 	err          error
+}
+
+func (s *compressedBatchSlot) release() {
+	if s.pooledBuf != nil {
+		releaseZipBatchSlab(s.pooledBuf, s.poolBucket)
+		s.pooledBuf = nil
+	}
+	if s.pooledComp != nil {
+		s.pooledComp.Reset()
+		zipCompBufPool.Put(s.pooledComp)
+		s.pooledComp = nil
+	}
+	s.compData = nil
+}
+
+var (
+	zipBatchSlabPools [27]sync.Pool // bucket k holds *[]byte of capacity 1<<k (min 64 B, max 64 MiB)
+	zipCompBufPool    = sync.Pool{
+		New: func() any { return new(bytes.Buffer) },
+	}
+)
+
+func acquireZipBatchSlab(need int) (*[]byte, int) {
+	if need <= 64 {
+		need = 64
+	}
+	b := bits.Len(uint(need - 1))
+	if b < 6 {
+		b = 6
+	}
+	if b < len(zipBatchSlabPools) {
+		if ptr, _ := zipBatchSlabPools[b].Get().(*[]byte); ptr != nil && cap(*ptr) >= need {
+			return ptr, b
+		}
+		buf := make([]byte, 1<<b)
+		return &buf, b
+	}
+	buf := make([]byte, need)
+	return &buf, -1
+}
+
+func releaseZipBatchSlab(ptr *[]byte, bucket int) {
+	if ptr == nil || bucket < 0 || bucket >= len(zipBatchSlabPools) {
+		return
+	}
+	zipBatchSlabPools[bucket].Put(ptr)
+}
+
+func readPooledUpTo(r io.Reader, sizeHint int64, maxBytes int) ([]byte, *[]byte, int, bool, error) {
+	initial := 64
+	if sizeHint > 0 {
+		if sizeHint >= int64(maxBytes) {
+			initial = maxBytes + 1
+		} else {
+			initial = max(int(sizeHint)+1, 64)
+		}
+	}
+	ptr, bucket := acquireZipBatchSlab(initial)
+	buf := (*ptr)[:cap(*ptr)]
+	n := 0
+	for {
+		if n == len(buf) {
+			if n > maxBytes {
+				releaseZipBatchSlab(ptr, bucket)
+				return nil, nil, 0, true, nil
+			}
+			nextCap := min(len(buf)*2, maxBytes+1)
+			if nextCap <= len(buf) {
+				nextCap = len(buf) + 1
+			}
+			newPtr, newBucket := acquireZipBatchSlab(nextCap)
+			newBuf := (*newPtr)[:cap(*newPtr)]
+			copy(newBuf[:n], buf[:n])
+			releaseZipBatchSlab(ptr, bucket)
+			ptr, bucket, buf = newPtr, newBucket, newBuf
+		}
+		nr, err := r.Read(buf[n:])
+		n += nr
+		if n > maxBytes {
+			releaseZipBatchSlab(ptr, bucket)
+			return nil, nil, 0, true, nil
+		}
+		if err == io.EOF {
+			return buf[:n], ptr, bucket, false, nil
+		}
+		if err != nil {
+			releaseZipBatchSlab(ptr, bucket)
+			return nil, nil, 0, false, err
+		}
+	}
 }
 
 type zipMemBudget struct {
@@ -912,10 +1006,12 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			break
 		}
 		if commitErr != nil {
+			slot.release()
 			memBudget.release(slot.budget)
 			break
 		}
 		if slot.err != nil {
+			slot.release()
 			memBudget.release(slot.budget)
 			commitErr = slot.err
 			cancel()
@@ -925,7 +1021,8 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			break
 		}
 		if slot.canRaw {
-			err := w.commitRawSlot(slot, onBytes)
+			err := w.commitRawSlot(&slot, onBytes)
+			slot.release()
 			memBudget.release(slot.budget)
 			if err != nil {
 				commitErr = err
@@ -937,6 +1034,7 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			}
 			continue
 		}
+		slot.release()
 		memBudget.release(slot.budget)
 		if err := w.commitStreamingSlot(runCtx, slot.item, onBytes); err != nil {
 			commitErr = err
@@ -966,12 +1064,12 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 	if err != nil {
 		return compressedBatchSlot{item: it, err: err}
 	}
-	rawBytes, rErr := io.ReadAll(io.LimitReader(rc, parallelRawMaxBytes+1))
+	rawBytes, rawPtr, rawBucket, tooLarge, rErr := readPooledUpTo(rc, hdr.UncompressedSize, parallelRawMaxBytes)
 	_ = rc.Close()
 	if rErr != nil {
 		return compressedBatchSlot{item: it, err: rErr}
 	}
-	if len(rawBytes) > parallelRawMaxBytes {
+	if tooLarge {
 		return compressedBatchSlot{item: it, canRaw: false}
 	}
 
@@ -988,12 +1086,15 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 	}
 
 	var payload []byte
+	var compBuf *bytes.Buffer
 	actualMethod := chosenMethod
+	usedCompBuf := false
 
 	if chosenMethod == MethodStore {
 		payload = rawBytes
 	} else {
-		var compBuf bytes.Buffer
+		compBuf = zipCompBufPool.Get().(*bytes.Buffer)
+		compBuf.Reset()
 		compBuf.Grow(max(len(rawBytes)/2, 64))
 
 		switch chosenMethod {
@@ -1003,14 +1104,20 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 				enc, _ = zstdEncFastPool.Get().(*zstd.Encoder)
 			}
 			if enc != nil {
-				enc.Reset(&compBuf)
+				enc.Reset(compBuf)
 				_, wErr := enc.Write(rawBytes)
 				cErr := enc.Close()
 				zstdEncFastPool.Put(enc)
 				if wErr != nil {
+					compBuf.Reset()
+					zipCompBufPool.Put(compBuf)
+					releaseZipBatchSlab(rawPtr, rawBucket)
 					return compressedBatchSlot{item: it, err: wErr}
 				}
 				if cErr != nil {
+					compBuf.Reset()
+					zipCompBufPool.Put(compBuf)
+					releaseZipBatchSlab(rawPtr, rawBucket)
 					return compressedBatchSlot{item: it, err: cErr}
 				}
 			} else {
@@ -1020,44 +1127,71 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 				} else if w.level > 0 && w.level <= 2 {
 					encLvl = zstd.SpeedFastest
 				}
-				zw, err := zstd.NewWriter(&compBuf, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(1))
+				zw, err := zstd.NewWriter(compBuf, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(1))
 				if err != nil {
+					compBuf.Reset()
+					zipCompBufPool.Put(compBuf)
+					releaseZipBatchSlab(rawPtr, rawBucket)
 					return compressedBatchSlot{item: it, err: err}
 				}
 				if _, err := zw.Write(rawBytes); err != nil {
 					_ = zw.Close()
+					compBuf.Reset()
+					zipCompBufPool.Put(compBuf)
+					releaseZipBatchSlab(rawPtr, rawBucket)
 					return compressedBatchSlot{item: it, err: err}
 				}
 				if err := zw.Close(); err != nil {
+					compBuf.Reset()
+					zipCompBufPool.Put(compBuf)
+					releaseZipBatchSlab(rawPtr, rawBucket)
 					return compressedBatchSlot{item: it, err: err}
 				}
 			}
 
 		case MethodBZip2, MethodLZMA, MethodXZ:
-			cw, err := newZipCodecWriter(&compBuf, chosenMethod, w.level, 1)
+			cw, err := newZipCodecWriter(compBuf, chosenMethod, w.level, 1)
 			if err != nil {
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
 				return compressedBatchSlot{item: it, err: err}
 			}
 			if _, wErr := cw.Write(rawBytes); wErr != nil {
 				_ = cw.Close()
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
 				return compressedBatchSlot{item: it, err: wErr}
 			}
 			if cErr := cw.Close(); cErr != nil {
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
 				return compressedBatchSlot{item: it, err: cErr}
 			}
 
 		default:
-			fw, idx, err := acquireFlateWriter(&compBuf, w.level)
+			fw, idx, err := acquireFlateWriter(compBuf, w.level)
 			if err != nil {
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
 				return compressedBatchSlot{item: it, err: err}
 			}
 			_, wErr := fw.Write(rawBytes)
 			cErr := fw.Close()
 			releaseFlateWriter(fw, idx)
 			if wErr != nil {
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
 				return compressedBatchSlot{item: it, err: wErr}
 			}
 			if cErr != nil {
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
 				return compressedBatchSlot{item: it, err: cErr}
 			}
 		}
@@ -1068,12 +1202,21 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 			payload = rawBytes
 		} else {
 			payload = compBuf.Bytes()
+			usedCompBuf = true
 		}
 	}
 
 	if wantAES {
-		encBlob, encErr := encryptWinZipAESPayload(payload, w.pwd, AES256)
+		encLen := 16 + pwvLen + len(payload) + hmacTagLen
+		encPtr, encBucket := acquireZipBatchSlab(encLen)
+		encBlob, encErr := encryptWinZipAESPayloadInto((*encPtr)[:0], payload, w.pwd, AES256)
+		releaseZipBatchSlab(rawPtr, rawBucket)
+		if compBuf != nil {
+			compBuf.Reset()
+			zipCompBufPool.Put(compBuf)
+		}
 		if encErr != nil {
+			releaseZipBatchSlab(encPtr, encBucket)
 			return compressedBatchSlot{item: it, err: encErr}
 		}
 		return compressedBatchSlot{
@@ -1085,11 +1228,18 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 			actualMethod: actualMethod,
 			encryptedAES: true,
 			compData:     encBlob,
+			pooledBuf:    encPtr,
+			poolBucket:   encBucket,
 		}
 	}
 
 	if wantZC {
 		encBlob, encErr := encryptZipCryptoPayload(payload, crc, w.pwd)
+		releaseZipBatchSlab(rawPtr, rawBucket)
+		if compBuf != nil {
+			compBuf.Reset()
+			zipCompBufPool.Put(compBuf)
+		}
 		if encErr != nil {
 			return compressedBatchSlot{item: it, err: encErr}
 		}
@@ -1104,17 +1254,36 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 		}
 	}
 
+	if usedCompBuf {
+		releaseZipBatchSlab(rawPtr, rawBucket)
+		return compressedBatchSlot{
+			item:       it,
+			canRaw:     true,
+			rawLen:     uint64(len(rawBytes)),
+			crc:        crc,
+			method:     actualMethod,
+			compData:   payload,
+			pooledComp: compBuf,
+		}
+	}
+
+	if compBuf != nil {
+		compBuf.Reset()
+		zipCompBufPool.Put(compBuf)
+	}
 	return compressedBatchSlot{
-		item:     it,
-		canRaw:   true,
-		rawLen:   uint64(len(rawBytes)),
-		crc:      crc,
-		method:   actualMethod,
-		compData: payload,
+		item:       it,
+		canRaw:     true,
+		rawLen:     uint64(len(rawBytes)),
+		crc:        crc,
+		method:     actualMethod,
+		compData:   payload,
+		pooledBuf:  rawPtr,
+		poolBucket: rawBucket,
 	}
 }
 
-func (w *archiveWriter) commitRawSlot(slot compressedBatchSlot, onBytes func(rawDelta, compDelta int64)) error {
+func (w *archiveWriter) commitRawSlot(slot *compressedBatchSlot, onBytes func(rawDelta, compDelta int64)) error {
 	hdr := slot.item.Header
 	cleanPath := strings.TrimPrefix(strings.ReplaceAll(hdr.Path, "\\", "/"), "/")
 	fh := &kpzip.FileHeader{

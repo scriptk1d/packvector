@@ -38,14 +38,14 @@
 
 ## Supported Formats
 
-| Category | Formats | Open / Preview / Extract | Create / Pack |
+| Category | Formats | Open / Preview / Extract | Create / Edit / Convert |
 | :--- | :--- | :--- | :--- |
-| **Universal Archives** | `ZIP` / `ZIP64` (`.zip`, `.jar`, `.whl`, `.apk`, `.ipa`, `.xpi`, `.nupkg`) | Yes (AES-256, ZipCrypto & damaged ZIP salvage) | Yes (encryption, split volumes & SFX) |
-| **Unix Archives** | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, `.tar.bz2`, `.tar.br`, `.tar.s2`, `.tar.Z` | Yes (including symlinks, hardlinks & attributes) | Yes (all compression methods & split volumes) |
-| **High-Ratio & Solid** | `7-Zip` (`.7z`, `.7z.001`, SFX), `RAR4` / `RAR5` (`.rar`, `.part1.rar`), `CAB` (`.cab`) | Yes (encrypted headers & multi-volume sets) | Read-only (convert to `.tar.zst`, `.tar.xz`, or `.zip`) |
-| **Disk & System Images** | `.iso`, `.squashfs`, `.sqfs`, `.AppImage`, `.erofs`, `.img`, `.vhd`, `.qcow2`, `.dmg`, `.simg` (`FAT`/`exFAT`/`NTFS`/`EXT2/3/4`) | Browse, preview, scan & extract files directly | Read-only |
-| **Installers & Packages** | `.pkg`, `.msi`, `.msp`, `.deb`, `.udeb`, `.ipk`, `.rpm`, `.cpio`, `.ar`, `.doc`/`.xls`/`.ppt`/`.msg` | Browse, inspect & extract payloads | `CPIO` and `AR` |
-| **Single-File Streams** | `.zst`, `.gz`, `.xz`, `.lzma`, `.lz4`, `.bz2`, `.br`, `.s2` / `.sz`, `.Z` | Inspect & decompress directly | All supported codecs |
+| **Universal Archives** | `ZIP` / `ZIP64` (`.zip`, `.jar`, `.whl`, `.apk`, `.ipa`, `.xpi`, `.nupkg`), `LZH` (`.lzh`, `.lha`), `ARJ` (`.arj`) | Yes (encryption, multi-volume sets & damaged ZIP salvage) | Yes (create, convert, split & edit; AES-256 / ZipCrypto & SFX for ZIP) |
+| **Unix Archives** | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.lz4`, `.tar.bz2`, `.tar.br`, `.tar.s2`, `.tar.lzma`, `.tar.Z` | Yes (including symlinks, hardlinks & permissions) | Yes (create, convert, split & edit across all codecs) |
+| **High-Ratio & Enterprise** | `7-Zip` (`.7z`, `.7z.001`, SFX), `CAB` (`.cab`), `WIM` (`.wim`), `RAR4` / `RAR5` (`.rar`, `.part1.rar`) | Yes (encrypted headers & multi-volume sets) | `7z`, `CAB` & `WIM` support create, convert & edit; `RAR` is read-only (convert to writable formats) |
+| **Packages & Containers** | `.deb` / `.ipk`, `.xar` / `.pkg`, `.cpio`, `.ar`, `.cfb` / `.ole` / `.msi`, `.rpm` | Browse, inspect & extract payloads | `.deb`, `.xar`, `.cpio`, `.ar` & `.cfb` support create, convert & edit; `.rpm` is read-only |
+| **Disk & Filesystem Images** | `.iso`, `.udf`, `.squashfs`/`.sqfs`/`.snap`, `.erofs`, `.ext4`/`.ext3`/`.ext2`, `.fat`/`.vfat`, `.exfat`, `.hfs`/`.hfsx`; wrapped `.vhd`, `.vhdx`, `.qcow2`, `.vmdk`, `.dmg`, `.simg`, `.AppImage` & `NTFS` | Browse, preview, scan & extract files directly | Standalone `.iso`, `.udf`, `.squashfs`, `.erofs`, `.ext4`, `.fat`, `.exfat` & `.hfs` support create, convert & edit; wrapped disk/app containers & `NTFS` stay read-only |
+| **Single-File Streams** | `.zst`, `.gz`, `.xz`, `.lzma`, `.lz4`, `.bz2`, `.br`, `.s2` / `.sz`, `.Z` | Inspect & decompress directly | All supported codecs (including `.Z`) |
 
 ---
 
@@ -108,6 +108,7 @@ packvector update
 ## Documentation
 
 - **[Architecture & Developer Guide](./docs/ARCHITECTURE.md)** — Internal engineering design, security model, building from source, and contributor verification workflows.
+- **[Performance Benchmarks](./docs/BENCHMARKS.md)** — Measured throughput and compression ratio data across codecs, containers, filesystem images, and incremental edits.
 - **[GitHub Releases](https://github.com/scriptk1d/packvector/releases)** — Pre-built installers, packages, checksums, and release notes.
 
 ---

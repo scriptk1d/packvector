@@ -7,7 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"slices"
+	"sync"
 )
 
 // ---------------------------------------------------------------------------
@@ -17,6 +20,8 @@ import (
 const (
 	xpressNumSymbols = 512
 	xpressTableBytes = 256
+	xpressLUTBits    = 11
+	xpressLUTSize    = 1 << xpressLUTBits // 2048
 )
 
 var (
@@ -24,103 +29,167 @@ var (
 	errInvalidLZX    = errors.New("wim/lzx: corrupt compressed chunk")
 )
 
-// xpressBitReader reads 16-bit little-endian words MSB-first as specified by [MS-XCA] / WIM XPRESS.
-type xpressBitReader struct {
-	src    []byte
-	pos    int
-	bitBuf uint32
-	bits   int
+type xpressDecodeState struct {
+	lengths   [xpressNumSymbols]uint8
+	prefixMax [xpressLUTSize]uint8
+	primary   [xpressLUTSize]uint32 // 0 = invalid; bits 16..20 = len (1..11) or pMax (12..15), low 16 = sym or subOff
+	sub       []uint32
 }
 
-func newXpressBitReader(src []byte) (*xpressBitReader, error) {
-	r := &xpressBitReader{src: src}
-	if err := r.ensure(32); err != nil {
-		return nil, err
+var xpressDecPool = sync.Pool{
+	New: func() any {
+		return new(xpressDecodeState)
+	},
+}
+
+func getXpressDecodeState() *xpressDecodeState {
+	return xpressDecPool.Get().(*xpressDecodeState)
+}
+
+func putXpressDecodeState(st *xpressDecodeState) {
+	if st == nil {
+		return
 	}
-	return r, nil
-}
-
-func (r *xpressBitReader) loadWord() bool {
-	if r.pos+1 >= len(r.src) {
-		return false
+	if cap(st.sub) > 16384 {
+		st.sub = nil
 	}
-	w := uint32(binary.LittleEndian.Uint16(r.src[r.pos : r.pos+2]))
-	r.pos += 2
-	r.bitBuf |= w << uint(16-r.bits)
-	r.bits += 16
-	return true
+	xpressDecPool.Put(st)
 }
 
-func (r *xpressBitReader) ensure(n int) error {
-	for r.bits < n {
-		if !r.loadWord() {
-			// Allow tail drain if remaining buffered bits suffice for final symbols,
-			// otherwise signal EOF/corruption when reading beyond stream end.
-			return ioEOFOrCorrupt()
+type xpressLongSym struct {
+	sym  uint16
+	len  uint8
+	code uint32
+}
+
+func (st *xpressDecodeState) buildTable() error {
+	var counts [16]int
+	maxSeen := 0
+	for _, l := range st.lengths {
+		if l > 15 {
+			return errInvalidXPRESS
+		}
+		if l > 0 {
+			counts[l]++
+			if int(l) > maxSeen {
+				maxSeen = int(l)
+			}
+		}
+	}
+	clear(st.primary[:])
+	if maxSeen == 0 {
+		return nil
+	}
+
+	var nextCode [16]uint32
+	var code uint32
+	for bits := 1; bits <= maxSeen; bits++ {
+		code = (code + uint32(counts[bits-1])) << 1
+		if int(code)+counts[bits] > (1 << uint(bits)) {
+			return errInvalidXPRESS
+		}
+		nextCode[bits] = code
+	}
+
+	if maxSeen <= xpressLUTBits {
+		for sym, l := range st.lengths {
+			if l == 0 {
+				continue
+			}
+			c := nextCode[l]
+			nextCode[l]++
+			shift := xpressLUTBits - int(l)
+			start := int(c << shift)
+			fill := 1 << shift
+			if start+fill > xpressLUTSize {
+				return errInvalidXPRESS
+			}
+			entry := (uint32(l) << 16) | uint32(sym)
+			for k := range fill {
+				st.primary[start+k] = entry
+			}
+		}
+		return nil
+	}
+
+	var longBuf [xpressNumSymbols]xpressLongSym
+	nLong := 0
+	for sym, l := range st.lengths {
+		if l == 0 {
+			continue
+		}
+		c := nextCode[l]
+		nextCode[l]++
+		if l <= xpressLUTBits {
+			shift := xpressLUTBits - int(l)
+			start := int(c << shift)
+			fill := 1 << shift
+			if start+fill > xpressLUTSize {
+				return errInvalidXPRESS
+			}
+			entry := (uint32(l) << 16) | uint32(sym)
+			for k := range fill {
+				st.primary[start+k] = entry
+			}
+			continue
+		}
+		p := int(c >> (l - xpressLUTBits))
+		if p >= xpressLUTSize {
+			return errInvalidXPRESS
+		}
+		if l > st.prefixMax[p] {
+			st.prefixMax[p] = l
+		}
+		longBuf[nLong] = xpressLongSym{sym: uint16(sym), len: l, code: c}
+		nLong++
+	}
+
+	st.sub = st.sub[:0]
+	for i := range nLong {
+		ls := longBuf[i]
+		p := int(ls.code >> (ls.len - xpressLUTBits))
+		var pMax uint8
+		var subOff int
+		if st.primary[p] == 0 {
+			pMax = st.prefixMax[p]
+			st.prefixMax[p] = 0
+			subBits := pMax - xpressLUTBits
+			subSize := 1 << subBits
+			subOff = len(st.sub)
+			if subOff > 0xffff {
+				clear(st.prefixMax[:])
+				return errInvalidXPRESS
+			}
+			need := subOff + subSize
+			if cap(st.sub) < need {
+				grown := make([]uint32, need, max(need, cap(st.sub)*2))
+				copy(grown, st.sub)
+				st.sub = grown
+			} else {
+				st.sub = st.sub[:need]
+				clear(st.sub[subOff:need])
+			}
+			st.primary[p] = (uint32(pMax) << 16) | uint32(subOff)
+		} else {
+			prim := st.primary[p]
+			pMax = uint8(prim >> 16)
+			subOff = int(uint16(prim))
+		}
+		remBits := ls.len - xpressLUTBits
+		subSuffix := ls.code & ((uint32(1) << remBits) - 1)
+		fillBits := pMax - ls.len
+		subStart := subOff + int(subSuffix<<fillBits)
+		subCount := 1 << fillBits
+		if subStart+subCount > len(st.sub) {
+			clear(st.prefixMax[:])
+			return errInvalidXPRESS
+		}
+		entry := (uint32(ls.len) << 16) | uint32(ls.sym)
+		for k := range subCount {
+			st.sub[subStart+k] = entry
 		}
 	}
 	return nil
-}
-
-func ioEOFOrCorrupt() error { return errInvalidXPRESS }
-
-func (r *xpressBitReader) peek(n int) uint32 {
-	if r.bits < n {
-		r.loadWord()
-	}
-	if n == 0 {
-		return 0
-	}
-	return r.bitBuf >> uint(32-n)
-}
-
-func (r *xpressBitReader) skip(n int) {
-	r.bitBuf <<= uint(n)
-	r.bits -= n
-	if r.bits < 16 {
-		r.loadWord()
-	}
-}
-
-func (r *xpressBitReader) readBits(n int) (uint32, error) {
-	if n == 0 {
-		return 0, nil
-	}
-	if r.bits < n {
-		if !r.loadWord() && r.bits < n {
-			return 0, errInvalidXPRESS
-		}
-	}
-	v := r.bitBuf >> uint(32-n)
-	r.skip(n)
-	return v, nil
-}
-
-func (r *xpressBitReader) readByte() (byte, error) {
-	if r.pos >= len(r.src) {
-		return 0, errInvalidXPRESS
-	}
-	b := r.src[r.pos]
-	r.pos++
-	return b, nil
-}
-
-func (r *xpressBitReader) readUint16() (uint16, error) {
-	if r.pos+2 > len(r.src) {
-		return 0, errInvalidXPRESS
-	}
-	v := binary.LittleEndian.Uint16(r.src[r.pos : r.pos+2])
-	r.pos += 2
-	return v, nil
-}
-
-func (r *xpressBitReader) readUint32() (uint32, error) {
-	if r.pos+4 > len(r.src) {
-		return 0, errInvalidXPRESS
-	}
-	v := binary.LittleEndian.Uint32(r.src[r.pos : r.pos+4])
-	r.pos += 4
-	return v, nil
 }
 
 type huffDecoder struct {
@@ -145,7 +214,6 @@ func buildCanonicalHuffman(lengths []uint8, maxBits int) (*huffDecoder, error) {
 		}
 	}
 	if maxSeen == 0 {
-		// All-zero lengths -> empty tree (handled gracefully)
 		maxSeen = 1
 	}
 
@@ -189,17 +257,6 @@ func buildCanonicalHuffman(lengths []uint8, maxBits int) (*huffDecoder, error) {
 	}, nil
 }
 
-func (h *huffDecoder) decodeXpress(br *xpressBitReader) (int, error) {
-	idx := br.peek(h.maxBits)
-	l := int(h.tableLen[idx])
-	if l == 0 || br.bits < l {
-		return 0, errInvalidXPRESS
-	}
-	sym := int(h.tableSym[idx])
-	br.skip(l)
-	return sym, nil
-}
-
 // decompressXPRESS decodes a WIM XPRESS-Huffman compressed chunk into an exact uncompSize slice.
 func decompressXPRESS(src []byte, uncompSize int) ([]byte, error) {
 	if uncompSize == 0 {
@@ -208,57 +265,131 @@ func decompressXPRESS(src []byte, uncompSize int) ([]byte, error) {
 	if len(src) == uncompSize {
 		return slices.Clone(src), nil
 	}
-	if len(src) < xpressTableBytes+2 {
-		return nil, errInvalidXPRESS
-	}
-
-	lengths := make([]uint8, xpressNumSymbols)
-	for i := range xpressTableBytes {
-		lengths[2*i] = src[i] & 0x0f
-		lengths[2*i+1] = src[i] >> 4
-	}
-	huff, err := buildCanonicalHuffman(lengths, 15)
-	if err != nil {
-		return nil, errInvalidXPRESS
-	}
-
-	br, err := newXpressBitReader(src[xpressTableBytes:])
+	out := make([]byte, uncompSize)
+	st := getXpressDecodeState()
+	err := decompressXPRESSInto(out, src, st)
+	putXpressDecodeState(st)
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
 
-	out := make([]byte, 0, uncompSize)
-	for len(out) < uncompSize {
-		sym, err := huff.decodeXpress(br)
-		if err != nil {
-			return nil, err
+// decompressXPRESSInto decodes a WIM XPRESS-Huffman compressed chunk into dst (len(dst) == uncompSize).
+func decompressXPRESSInto(dst, src []byte, st *xpressDecodeState) error {
+	uncompSize := len(dst)
+	if uncompSize == 0 {
+		return nil
+	}
+	if len(src) == uncompSize {
+		copy(dst, src)
+		return nil
+	}
+	if len(src) < xpressTableBytes+2 {
+		return errInvalidXPRESS
+	}
+
+	for i := range xpressTableBytes {
+		b := src[i]
+		st.lengths[2*i] = b & 0x0f
+		st.lengths[2*i+1] = b >> 4
+	}
+	if err := st.buildTable(); err != nil {
+		return err
+	}
+
+	bs := src[xpressTableBytes:]
+	bsLen := len(bs)
+	if bsLen < 2 {
+		return errInvalidXPRESS
+	}
+	var bitBuf uint32
+	bits := 0
+	pos := 0
+
+	// Prime up to two 16-bit LE words matching MS-XPRESS reader state (16 <= bits <= 32).
+	if pos+1 < bsLen {
+		bitBuf |= uint32(binary.LittleEndian.Uint16(bs[pos:pos+2])) << uint(16-bits)
+		pos += 2
+		bits += 16
+	}
+	if pos+1 < bsLen {
+		bitBuf |= uint32(binary.LittleEndian.Uint16(bs[pos:pos+2])) << uint(16-bits)
+		pos += 2
+		bits += 16
+	}
+	if bits < 16 {
+		return errInvalidXPRESS
+	}
+
+	primary := &st.primary
+	sub := st.sub
+	outPos := 0
+
+	for outPos < uncompSize {
+		if bits < 15 && pos+1 < bsLen {
+			bitBuf |= uint32(binary.LittleEndian.Uint16(bs[pos:pos+2])) << uint(16-bits)
+			pos += 2
+			bits += 16
 		}
+		entry := primary[bitBuf>>(32-xpressLUTBits)]
+		l := int(entry >> 16)
+		var sym int
+		if l <= xpressLUTBits {
+			if l == 0 || bits < l {
+				return errInvalidXPRESS
+			}
+			sym = int(uint16(entry))
+		} else {
+			subBits := l - xpressLUTBits
+			subOff := int(uint16(entry))
+			subIdx := int((bitBuf << xpressLUTBits) >> uint(32-subBits))
+			subEntry := sub[subOff+subIdx]
+			l = int(subEntry >> 16)
+			if l == 0 || bits < l {
+				return errInvalidXPRESS
+			}
+			sym = int(uint16(subEntry))
+		}
+		bitBuf <<= uint(l)
+		bits -= l
+		if bits < 16 && pos+1 < bsLen {
+			bitBuf |= uint32(binary.LittleEndian.Uint16(bs[pos:pos+2])) << uint(16-bits)
+			pos += 2
+			bits += 16
+		}
+
 		if sym < 256 {
-			out = append(out, byte(sym))
+			dst[outPos] = byte(sym)
+			outPos++
 			continue
 		}
+
 		sym -= 256
 		length := sym & 0x0f
 		offBits := sym >> 4
 		if length == 0x0f {
-			b, err := br.readByte()
-			if err != nil {
-				return nil, err
+			if pos >= bsLen {
+				return errInvalidXPRESS
 			}
+			b := bs[pos]
+			pos++
 			if b != 0xff {
 				length = int(b) + 15
 			} else {
-				u16, err := br.readUint16()
-				if err != nil {
-					return nil, err
+				if pos+2 > bsLen {
+					return errInvalidXPRESS
 				}
+				u16 := binary.LittleEndian.Uint16(bs[pos : pos+2])
+				pos += 2
 				if u16 != 0 {
 					length = int(u16)
 				} else {
-					u32, err := br.readUint32()
-					if err != nil {
-						return nil, err
+					if pos+4 > bsLen {
+						return errInvalidXPRESS
 					}
+					u32 := binary.LittleEndian.Uint32(bs[pos : pos+4])
+					pos += 4
 					length = int(u32)
 				}
 			}
@@ -267,24 +398,112 @@ func decompressXPRESS(src []byte, uncompSize int) ([]byte, error) {
 
 		var offLow uint32
 		if offBits > 0 {
-			var rErr error
-			offLow, rErr = br.readBits(offBits)
-			if rErr != nil {
-				return nil, rErr
+			if bits < offBits {
+				if pos+1 >= bsLen {
+					return errInvalidXPRESS
+				}
+				bitBuf |= uint32(binary.LittleEndian.Uint16(bs[pos:pos+2])) << uint(16-bits)
+				pos += 2
+				bits += 16
+				if bits < offBits {
+					return errInvalidXPRESS
+				}
+			}
+			offLow = bitBuf >> uint(32-offBits)
+			bitBuf <<= uint(offBits)
+			bits -= offBits
+			if bits < 16 && pos+1 < bsLen {
+				bitBuf |= uint32(binary.LittleEndian.Uint16(bs[pos:pos+2])) << uint(16-bits)
+				pos += 2
+				bits += 16
 			}
 		}
+
 		offset := (1 << uint(offBits)) + int(offLow)
-		if offset <= 0 || offset > len(out) {
-			return nil, errInvalidXPRESS
+		if offset <= 0 || offset > outPos || outPos+length > uncompSize {
+			return errInvalidXPRESS
 		}
-		if len(out)+length > uncompSize {
-			return nil, errInvalidXPRESS
+
+		if offset == 1 {
+			v := dst[outPos-1]
+			fill := dst[outPos : outPos+length]
+			for i := range fill {
+				fill[i] = v
+			}
+		} else if offset >= length {
+			copy(dst[outPos:outPos+length], dst[outPos-offset:outPos-offset+length])
+		} else {
+			for i := range length {
+				dst[outPos+i] = dst[outPos-offset+i]
+			}
 		}
-		for range length {
-			out = append(out, out[len(out)-offset])
-		}
+		outPos += length
 	}
-	return out, nil
+	return nil
+}
+
+type xpressToken struct {
+	sym     uint16
+	length  uint16
+	offset  uint16
+	offBits uint8
+	isMatch bool
+}
+
+type xpressLeaf struct {
+	sym  uint16
+	freq uint32
+}
+
+type xpressHuffNode struct {
+	freq  uint64
+	left  int16 // >= 0: internal node index; < 0: -(leafIdx + 1)
+	right int16
+	depth uint16
+}
+
+type xpressEncodeState struct {
+	head    [65536]int32
+	base    int
+	tokens  []xpressToken
+	freq    [xpressNumSymbols]uint32
+	lengths [xpressNumSymbols]uint8
+	codes   [xpressNumSymbols]uint32
+	bw      xpressBitWriter
+}
+
+var xpressStatePool = sync.Pool{
+	New: func() any {
+		return &xpressEncodeState{
+			base:   1,
+			tokens: make([]xpressToken, 0, 8192),
+			bw: xpressBitWriter{
+				out: make([]byte, 0, 36<<10),
+			},
+		}
+	},
+}
+
+func getXpressEncodeState() *xpressEncodeState {
+	return xpressStatePool.Get().(*xpressEncodeState)
+}
+
+func putXpressEncodeState(st *xpressEncodeState) {
+	if st == nil {
+		return
+	}
+	if cap(st.tokens) > 131072 {
+		st.tokens = make([]xpressToken, 0, 8192)
+	}
+	if cap(st.bw.out) > (256 << 10) {
+		st.bw.out = make([]byte, 0, 36<<10)
+	}
+	xpressStatePool.Put(st)
+}
+
+func xpressHash3(b []byte) uint32 {
+	tag := uint32(b[0]) | (uint32(b[1]) << 8) | (uint32(b[2]) << 16)
+	return ((tag * 0x1e35a7bd) >> 16) & 0xffff
 }
 
 // compressXPRESS encodes a raw WIM chunk (<= 32 KiB) using MS-XPRESS Huffman + LZ77,
@@ -293,107 +512,172 @@ func compressXPRESS(src []byte) []byte {
 	if len(src) < 16 {
 		return src
 	}
+	st := getXpressEncodeState()
+	encoded := compressXPRESSWithState(st, src)
+	if encoded == nil || len(encoded) >= len(src) {
+		putXpressEncodeState(st)
+		return src
+	}
+	out := make([]byte, len(encoded))
+	copy(out, encoded)
+	putXpressEncodeState(st)
+	return out
+}
 
-	type token struct {
-		isMatch bool
-		lit     byte
-		length  int
-		offset  int
-		offBits int
-		sym     int
+// compressXPRESSWithState encodes src into st.bw.out and returns the slice,
+// or returns nil if compression did not shrink src.
+// The returned slice aliases st.bw.out and remains valid until st is reused or returned.
+func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
+	n := len(src)
+	if n < 16 {
+		return nil
 	}
 
-	var tokens []token
-	var freq [xpressNumSymbols]int
-	head := make(map[uint32]int, min(len(src), 4096))
+	tokens := st.tokens[:0]
+	clear(st.freq[:])
+	freq := &st.freq
+
+	if st.base <= 0 || st.base > (1<<30) || int64(st.base)+int64(n) >= math.MaxInt32 {
+		clear(st.head[:])
+		st.base = 1
+	}
+	base := st.base
+	st.base += n
+	head := &st.head
 
 	pos := 0
-	for pos < len(src) {
+	for pos < n {
 		bestLen := 0
 		bestOff := 0
-		if pos+3 <= len(src) {
-			tag := uint32(src[pos]) | (uint32(src[pos+1]) << 8) | (uint32(src[pos+2]) << 16)
-			if prev, ok := head[tag]; ok && pos-prev <= 65535 && prev < pos {
-				maxM := min(len(src)-pos, 260)
-				m := 0
-				for m < maxM && src[prev+m] == src[pos+m] {
+		if pos+3 <= n {
+			h := xpressHash3(src[pos:])
+			prev := int(head[h]) - base
+			head[h] = int32(base + pos)
+			if prev >= 0 && prev < pos && pos-prev <= 65535 &&
+				src[prev] == src[pos] && src[prev+1] == src[pos+1] && src[prev+2] == src[pos+2] {
+				maxM := min(n-pos, 260)
+				cSlice := src[prev : prev+maxM]
+				pSlice := src[pos : pos+maxM]
+				m := 3
+				for m+8 <= maxM {
+					diff := binary.LittleEndian.Uint64(cSlice[m:]) ^ binary.LittleEndian.Uint64(pSlice[m:])
+					if diff != 0 {
+						m += bits.TrailingZeros64(diff) >> 3
+						goto matchLenDone
+					}
+					m += 8
+				}
+				for m < maxM && cSlice[m] == pSlice[m] {
 					m++
 				}
-				if m >= 3 {
-					bestLen = m
-					bestOff = pos - prev
-				}
+			matchLenDone:
+				bestLen = m
+				bestOff = pos - prev
 			}
-			head[tag] = pos
 		}
 
 		if bestLen >= 3 {
 			offBits := bitsFloorLog2(bestOff)
 			lenCode := min(bestLen-3, 15)
 			sym := 256 + (offBits << 4) + lenCode
-			tokens = append(tokens, token{
+			tokens = append(tokens, xpressToken{
+				sym:     uint16(sym),
+				length:  uint16(bestLen),
+				offset:  uint16(bestOff),
+				offBits: uint8(offBits),
 				isMatch: true,
-				length:  bestLen,
-				offset:  bestOff,
-				offBits: offBits,
-				sym:     sym,
 			})
 			freq[sym]++
-			for k := 1; k < bestLen && pos+k+3 <= len(src); k++ {
-				t2 := uint32(src[pos+k]) | (uint32(src[pos+k+1]) << 8) | (uint32(src[pos+k+2]) << 16)
-				head[t2] = pos + k
+			limit := min(pos+bestLen, n-2)
+			for k := pos + 1; k < limit; k++ {
+				hk := xpressHash3(src[k:])
+				head[hk] = int32(base + k)
 			}
 			pos += bestLen
 		} else {
 			b := src[pos]
-			tokens = append(tokens, token{lit: b, sym: int(b)})
+			tokens = append(tokens, xpressToken{sym: uint16(b)})
 			freq[b]++
 			pos++
 		}
 	}
+	st.tokens = tokens
 
 	// Build bounded canonical Huffman lengths (<= 15 bits) from symbol frequencies.
-	lengths := buildBoundedHuffmanLengths(freq[:], 15)
-	codes := assignCanonicalCodes(lengths)
+	buildBoundedHuffmanLengthsInto(freq, &st.lengths, 15)
+	assignCanonicalCodesInto(&st.lengths, &st.codes)
 
-	var bw xpressBitWriter
-	bw.writeHeaderTable(lengths)
+	bw := &st.bw
+	if cap(bw.out) < n+xpressTableBytes+64 {
+		bw.out = make([]byte, 0, max(n+xpressTableBytes+64, 36<<10))
+	}
+	bw.writeHeaderTable(st.lengths[:])
+	out := bw.out
+	word0 := bw.word0
+	word1 := bw.word1
+	var bitBuf uint32
+	bitCnt := 0
+	codes := &st.codes
+	lengths := &st.lengths
+
 	for _, tk := range tokens {
-		c := codes[tk.sym]
-		bw.writeBits(c.code, int(lengths[tk.sym]))
+		sym := tk.sym
+		l := int(lengths[sym])
+		bitBuf |= codes[sym] << uint(32-bitCnt-l)
+		bitCnt += l
+		for bitCnt > 16 {
+			binary.LittleEndian.PutUint16(out[word0:word0+2], uint16(bitBuf>>16))
+			word0 = word1
+			word1 = len(out)
+			out = append(out, 0, 0)
+			bitBuf <<= 16
+			bitCnt -= 16
+		}
 		if tk.isMatch {
-			lenVal := tk.length - 3
+			lenVal := int(tk.length) - 3
 			if lenVal >= 15 {
 				extra := lenVal - 15
 				if extra < 0xff {
-					bw.writeByte(byte(extra))
-				} else if tk.length-3 < 0x10000 {
-					bw.writeByte(0xff)
-					bw.writeUint16(uint16(tk.length - 3))
+					out = append(out, byte(extra))
+				} else if lenVal < 0x10000 {
+					out = append(out, 0xff)
+					out = binary.LittleEndian.AppendUint16(out, uint16(lenVal))
 				} else {
-					bw.writeByte(0xff)
-					bw.writeUint16(0)
-					bw.writeUint32(uint32(tk.length - 3))
+					out = append(out, 0xff, 0, 0)
+					out = binary.LittleEndian.AppendUint32(out, uint32(lenVal))
 				}
 			}
 			if tk.offBits > 0 {
-				low := tk.offset - (1 << uint(tk.offBits))
-				bw.writeBits(uint32(low), tk.offBits)
+				ob := int(tk.offBits)
+				low := uint32(tk.offset) - (uint32(1) << uint(ob))
+				bitBuf |= low << uint(32-bitCnt-ob)
+				bitCnt += ob
+				for bitCnt > 16 {
+					binary.LittleEndian.PutUint16(out[word0:word0+2], uint16(bitBuf>>16))
+					word0 = word1
+					word1 = len(out)
+					out = append(out, 0, 0)
+					bitBuf <<= 16
+					bitCnt -= 16
+				}
 			}
 		}
+		if len(out) >= n {
+			bw.out = out
+			return nil
+		}
 	}
-	encoded := bw.finish()
-	if len(encoded) >= len(src) {
-		return src
+
+	binary.LittleEndian.PutUint16(out[word0:word0+2], uint16(bitBuf>>16))
+	binary.LittleEndian.PutUint16(out[word1:word1+2], uint16(bitBuf&0xffff))
+	bw.out = out
+	if len(out) >= n {
+		return nil
 	}
-	return encoded
+	return out
 }
 
-type huffCodeEntry struct {
-	code uint32
-}
-
-func assignCanonicalCodes(lengths []uint8) []huffCodeEntry {
+func assignCanonicalCodesInto(lengths *[xpressNumSymbols]uint8, out *[xpressNumSymbols]uint32) {
 	maxL := 0
 	var counts [16]int
 	for _, l := range lengths {
@@ -404,138 +688,144 @@ func assignCanonicalCodes(lengths []uint8) []huffCodeEntry {
 			}
 		}
 	}
-	nextCode := make([]uint32, maxL+1)
+	var nextCode [16]uint32
 	var c uint32
 	for bits := 1; bits <= maxL; bits++ {
 		c = (c + uint32(counts[bits-1])) << 1
 		nextCode[bits] = c
 	}
-	out := make([]huffCodeEntry, len(lengths))
+	clear(out[:])
 	for sym, l := range lengths {
 		if l == 0 {
 			continue
 		}
-		out[sym] = huffCodeEntry{code: nextCode[l]}
+		out[sym] = nextCode[l]
 		nextCode[l]++
 	}
-	return out
 }
 
-func buildBoundedHuffmanLengths(freqs []int, maxBits int) []uint8 {
-	type node struct {
-		sym   int
-		freq  int
-		depth int
-		left  *node
-		right *node
-	}
-	var leaves []*node
+func buildBoundedHuffmanLengthsInto(freqs *[xpressNumSymbols]uint32, lengths *[xpressNumSymbols]uint8, maxBits int) {
+	clear(lengths[:])
+	var keys [xpressNumSymbols]uint64
+	m := 0
 	for sym, f := range freqs {
 		if f > 0 {
-			leaves = append(leaves, &node{sym: sym, freq: f})
+			keys[m] = (uint64(f) << 16) | uint64(sym)
+			m++
 		}
 	}
-	out := make([]uint8, len(freqs))
-	if len(leaves) == 0 {
-		return out
+	if m == 0 {
+		return
 	}
-	if len(leaves) == 1 {
-		out[leaves[0].sym] = 1
-		return out
+	if m == 1 {
+		lengths[uint16(keys[0])] = 1
+		return
 	}
 
-	// Build optimal prefix tree via two-pass package-merge / Kraft-safe scaling:
-	// start with standard Huffman tree, clamp > maxBits and redistribute Kraft mass cleanly.
-	queue := slices.Clone(leaves)
-	for len(queue) > 1 {
-		slices.SortStableFunc(queue, func(a, b *node) int {
-			if a.freq != b.freq {
-				return a.freq - b.freq
-			}
-			return a.sym - b.sym
-		})
-		l := queue[0]
-		r := queue[1]
-		parent := &node{
-			sym:   -1,
-			freq:  l.freq + r.freq,
-			left:  l,
-			right: r,
+	slices.Sort(keys[:m])
+
+	// Two-queue Huffman tree construction on stack-allocated flat arrays.
+	var nodes [xpressNumSymbols]xpressHuffNode
+	q1 := 0
+	q2Head := 0
+	q2Tail := 0
+
+	for range m - 1 {
+		var leftIdx int16
+		var leftFreq uint64
+		if q1 < m && (q2Head >= q2Tail || (keys[q1]>>16) < nodes[q2Head].freq) {
+			leftIdx = -int16(q1 + 1)
+			leftFreq = keys[q1] >> 16
+			q1++
+		} else {
+			leftIdx = int16(q2Head)
+			leftFreq = nodes[q2Head].freq
+			q2Head++
 		}
-		queue = append(queue[2:], parent)
-	}
 
-	var assignDepth func(n *node, d int)
-	assignDepth = func(n *node, d int) {
-		if n.sym >= 0 {
-			n.depth = d
-			return
+		var rightIdx int16
+		var rightFreq uint64
+		if q1 < m && (q2Head >= q2Tail || (keys[q1]>>16) < nodes[q2Head].freq) {
+			rightIdx = -int16(q1 + 1)
+			rightFreq = keys[q1] >> 16
+			q1++
+		} else {
+			rightIdx = int16(q2Head)
+			rightFreq = nodes[q2Head].freq
+			q2Head++
 		}
-		assignDepth(n.left, d+1)
-		assignDepth(n.right, d+1)
-	}
-	assignDepth(queue[0], 0)
 
+		nodes[q2Tail] = xpressHuffNode{
+			freq:  leftFreq + rightFreq,
+			left:  leftIdx,
+			right: rightIdx,
+		}
+		q2Tail++
+	}
+
+	var leafDepth [xpressNumSymbols]uint16
+	nodes[q2Tail-1].depth = 0
 	needClamp := false
-	for _, lf := range leaves {
-		if lf.depth > maxBits {
-			needClamp = true
-			break
+	for idx := q2Tail - 1; idx >= 0; idx-- {
+		d := nodes[idx].depth + 1
+		l := nodes[idx].left
+		if l < 0 {
+			li := -int(l) - 1
+			leafDepth[li] = d
+			if int(d) > maxBits {
+				needClamp = true
+			}
+		} else {
+			nodes[l].depth = d
 		}
-	}
-	if !needClamp {
-		for _, lf := range leaves {
-			out[lf.sym] = uint8(lf.depth)
+		r := nodes[idx].right
+		if r < 0 {
+			ri := -int(r) - 1
+			leafDepth[ri] = d
+			if int(d) > maxBits {
+				needClamp = true
+			}
+		} else {
+			nodes[r].depth = d
 		}
-		return out
 	}
 
-	// Length-limited fallback (Package-Merge style Kraft adjustment): bump shortest codes down to accommodate capped tails.
-	for _, lf := range leaves {
-		if lf.depth > maxBits {
-			lf.depth = maxBits
+	if needClamp {
+		target := 1 << uint(maxBits)
+		kraftSum := 0
+		for i := range m {
+			if int(leafDepth[i]) > maxBits {
+				leafDepth[i] = uint16(maxBits)
+			}
+			kraftSum += 1 << uint(maxBits-int(leafDepth[i]))
 		}
-	}
-	// Ensure exact Kraft sum <= 2^maxBits.
-	target := 1 << uint(maxBits)
-	kraftSum := func() int {
-		s := 0
-		for _, lf := range leaves {
-			s += 1 << uint(maxBits-lf.depth)
-		}
-		return s
-	}
-	slices.SortFunc(leaves, func(a, b *node) int {
-		if a.freq != b.freq {
-			return b.freq - a.freq
-		}
-		return a.sym - b.sym
-	})
-	for kraftSum() > target {
-		changed := false
-		for i := len(leaves) - 1; i >= 0; i-- {
-			if leaves[i].depth < maxBits {
-				leaves[i].depth++
-				changed = true
+		for kraftSum > target {
+			changed := false
+			for i := range m {
+				d := int(leafDepth[i])
+				if d < maxBits {
+					leafDepth[i] = uint16(d + 1)
+					kraftSum -= 1 << uint(maxBits-d-1)
+					changed = true
+					break
+				}
+			}
+			if !changed {
 				break
 			}
 		}
-		if !changed {
-			break
-		}
 	}
-	for _, lf := range leaves {
-		out[lf.sym] = uint8(lf.depth)
+
+	for i := range m {
+		lengths[uint16(keys[i])] = uint8(leafDepth[i])
 	}
-	return out
 }
 
 func bitsFloorLog2(n int) int {
-	b := 0
-	for (1 << uint(b+1)) <= n {
-		b++
+	if n <= 1 {
+		return 0
 	}
-	return b
+	return bits.Len(uint(n)) - 1
 }
 
 // xpressBitWriter encodes bits interleaved with literal/length bytes strictly matching MS-XPRESS reader order:
@@ -549,10 +839,19 @@ type xpressBitWriter struct {
 }
 
 func (w *xpressBitWriter) writeHeaderTable(lengths []uint8) {
-	w.out = make([]byte, xpressTableBytes+4)
+	needed := xpressTableBytes + 4
+	if cap(w.out) < needed {
+		w.out = make([]byte, needed, 36<<10)
+	} else {
+		w.out = w.out[:needed]
+	}
 	for i := range xpressTableBytes {
 		w.out[i] = (lengths[2*i] & 0x0f) | ((lengths[2*i+1] & 0x0f) << 4)
 	}
+	w.out[xpressTableBytes] = 0
+	w.out[xpressTableBytes+1] = 0
+	w.out[xpressTableBytes+2] = 0
+	w.out[xpressTableBytes+3] = 0
 	w.word0 = xpressTableBytes
 	w.word1 = xpressTableBytes + 2
 	w.bitBuf = 0
@@ -585,15 +884,11 @@ func (w *xpressBitWriter) writeByte(b byte) {
 }
 
 func (w *xpressBitWriter) writeUint16(v uint16) {
-	var b [2]byte
-	binary.LittleEndian.PutUint16(b[:], v)
-	w.out = append(w.out, b[:]...)
+	w.out = binary.LittleEndian.AppendUint16(w.out, v)
 }
 
 func (w *xpressBitWriter) writeUint32(v uint32) {
-	var b [4]byte
-	binary.LittleEndian.PutUint32(b[:], v)
-	w.out = append(w.out, b[:]...)
+	w.out = binary.LittleEndian.AppendUint32(w.out, v)
 }
 
 func (w *xpressBitWriter) finish() []byte {

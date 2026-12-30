@@ -18,7 +18,7 @@ import (
 // IsSubcommand reports whether arg matches a headless CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "ls", "list", "search", "find", "grep", "extract", "x", "e", "pack", "c", "add", "a", "rm", "d", "rn", "comment", "cat", "p", "test", "t", "info", "convert", "diff", "audit", "hash", "dedup", "checksum", "protect", "repair", "simd", "bench", "update", "version", "-v", "--version", "integrate", "desktop-entry", "help":
+	case "ls", "list", "search", "find", "grep", "extract", "x", "e", "pack", "c", "add", "a", "rm", "d", "rn", "comment", "cat", "p", "test", "t", "info", "convert", "diff", "audit", "hash", "dedup", "checksum", "protect", "repair", "simd", "bench", "update", "version", "-v", "--version", "integrate", "desktop-entry", "completion", "help":
 		return true
 	default:
 		return false
@@ -93,6 +93,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprint(stdout, platform.FreedesktopEntry(execPath))
 		return 0
+	case "completion":
+		return runCompletion(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "packvector: unknown subcommand %q\n", args[0])
 		printUsage(stderr)
@@ -109,10 +111,10 @@ Usage:
   packvector ls [-i pat] [-x pat] <file|->      List archive contents without extracting
   packvector search [-regex] [-ext e] <q> <f>   Search filenames inside an archive
   packvector grep [-regex] [-case] <q> <f>      Search text content inside compressed files
-  packvector extract|x [-o dir] [-overwrite m] [-flat] [-strip N] [-delete-after] <f1> [f2..]
+  packvector extract|x [-o dir] [-overwrite m] [-flat] [-recursive] <f1> [f2..]
   packvector e [-o dir] [flags] <f1> [f2..]     Extract files directly into a single folder
-  packvector pack|c -o <out|-> [-prefix d] [-sfx] [-comment s] <inputs..>
-  packvector add|a [-prefix dir] <archive> <inputs..>   Add or update files in an archive
+  packvector pack|c -o <out|dir|-> [-prefix d] [-filter f] [-flat] [-L] [-test] [-separate] <inputs..>
+  packvector add|a [-mode m] [-prefix dir] <archive> <inputs..>  Add/update/sync files
   packvector rm|d <archive> <entry-paths...>            Remove files from an archive
   packvector rn <archive> <old-path> <new-base-name>    Rename an entry inside an archive
   packvector comment [-set text] <archive>              View or edit archive comments
@@ -130,7 +132,8 @@ Usage:
   packvector bench [-mb 16] [-json]             Run an archive compression and recovery speed test
   packvector update [-channel stable|beta] [-apply] [-json]  Check for or install PackVector updates
   packvector version                            Show PackVector version info
-  packvector integrate [status|install|uninstall]  Add or remove file manager right-click menu entries`)
+  packvector integrate [status|install|uninstall]  Add or remove file manager right-click menu entries
+  packvector completion [bash|zsh|fish|powershell] Print shell autocompletion script`)
 }
 
 func splitFilterPatterns(raw string) []string {

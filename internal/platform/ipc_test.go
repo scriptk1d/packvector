@@ -56,3 +56,24 @@ func TestSingleInstanceIPCForwardAndRestartCleanup(t *testing.T) {
 		t.Fatal("expected TrySendIPC to fail cleanly after server shutdown")
 	}
 }
+
+func TestSingleInstanceIPCLongStateDir(t *testing.T) {
+	longDir := filepath.Join(
+		t.TempDir(),
+		"nested-macos-tmpdir-simulation-segment-alpha",
+		"nested-macos-tmpdir-simulation-segment-beta",
+		"ipc-state",
+	)
+	if len(longDir) < 110 {
+		t.Fatalf("expected long test dir >= 110 bytes, got %d: %q", len(longDir), longDir)
+	}
+	srv, err := platform.StartIPCServer(longDir, nil)
+	if err != nil {
+		t.Fatalf("StartIPCServer on long path failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	if !platform.TrySendIPC(longDir, platform.IPCMessage{Action: "focus"}) {
+		t.Fatal("expected TrySendIPC to succeed on long stateDir socket")
+	}
+}

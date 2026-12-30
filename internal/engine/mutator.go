@@ -31,6 +31,9 @@ func (s *Session) CanMutateInPlace() (writable bool, formatID string, reason str
 		hint := cur.Name
 		if i == 0 {
 			hint = cur.DiskPath
+			if isPartitionedDiskImg(cur.DiskPath) {
+				return false, caps.FormatID, "partitioned disk image cannot be modified in-place (use Convert / Encrypt to export)"
+			}
 		}
 		ok, fid, why := checkLayerWritable(hint, caps, cur.Entries)
 		if !ok {
@@ -43,6 +46,50 @@ func (s *Session) CanMutateInPlace() (writable bool, formatID string, reason str
 	return true, s.layers[len(s.layers)-1].Reader.Caps().FormatID, ""
 }
 
+// AddMode controls how local files are merged into an existing archive during in-place editing.
+type AddMode string
+
+const (
+	AddModeReplace AddMode = "replace"
+	AddModeUpdate  AddMode = "update"
+	AddModeFreshen AddMode = "freshen"
+	AddModeSync    AddMode = "sync"
+)
+
+// NormalizeAddMode validates and normalizes a smart add/update mode name.
+func NormalizeAddMode(raw string) (AddMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "replace":
+		return AddModeReplace, nil
+	case "update", "u":
+		return AddModeUpdate, nil
+	case "freshen", "f":
+		return AddModeFreshen, nil
+	case "sync", "s":
+		return AddModeSync, nil
+	default:
+		return "", fmt.Errorf("unsupported add mode %q (expected replace, update, freshen, or sync)", raw)
+	}
+}
+
+// AddOptions configures smart in-place adding, updating, freshening, or syncing of paths into the active archive.
+type AddOptions struct {
+	ArchiveDir      string
+	Mode            AddMode
+	IncludePatterns []string
+	ExcludePatterns []string
+	Password        vfs.PasswordProvider
+	OnProgress      LoadProgressFunc
+}
+
+// AddResult summarizes how many archive entries were added, updated, skipped as fresh, or pruned during sync.
+type AddResult struct {
+	Added   int
+	Updated int
+	Skipped int
+	Removed int
+}
+
 // AddPathsToActive appends or replaces local files/directories inside archiveDir of the open writable archive.
 func (s *Session) AddPathsToActive(
 	ctx context.Context,
@@ -51,38 +98,193 @@ func (s *Session) AddPathsToActive(
 	pwd vfs.PasswordProvider,
 	onProg LoadProgressFunc,
 ) (int, error) {
+	res, err := s.AddPathsWithOptions(ctx, diskPaths, AddOptions{
+		ArchiveDir: archiveDir,
+		Mode:       AddModeReplace,
+		Password:   pwd,
+		OnProgress: onProg,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return res.Added + res.Updated, nil
+}
+
+// AddPathsWithOptions merges local files/directories into the open writable archive according to opts.Mode
+// (replace, update, freshen, or sync) while respecting include/exclude globs and preserving untouched entries.
+func (s *Session) AddPathsWithOptions(
+	ctx context.Context,
+	diskPaths []string,
+	opts AddOptions,
+) (AddResult, error) {
+	var res AddResult
 	if len(diskPaths) == 0 {
-		return 0, fmt.Errorf("no source files selected")
+		return res, fmt.Errorf("no source files selected")
+	}
+	mode, err := NormalizeAddMode(string(opts.Mode))
+	if err != nil {
+		return res, err
 	}
 	writable, _, reason := s.CanMutateInPlace()
 	if !writable {
-		return 0, fmt.Errorf("archive cannot be modified in-place: %s", reason)
+		return res, fmt.Errorf("archive cannot be modified in-place: %s", reason)
 	}
 
-	items, addBytes, err := collectPackItemsWithPrefix(diskPaths, archiveDir)
+	cleanDir := strings.Trim(strings.ReplaceAll(strings.TrimSpace(opts.ArchiveDir), "\\", "/"), "/")
+	if cleanDir == ".." || strings.Contains(cleanDir, "/..") || strings.HasPrefix(cleanDir, "../") {
+		return res, fmt.Errorf("invalid target folder %q", opts.ArchiveDir)
+	}
+
+	rawItems, _, err := collectPackItemsWithPrefix(diskPaths, cleanDir)
 	if err != nil {
-		return 0, err
+		return res, err
+	}
+	items := make([]sourceFileItem, 0, len(rawItems))
+	for _, it := range rawItems {
+		if len(opts.IncludePatterns) > 0 || len(opts.ExcludePatterns) > 0 {
+			if !MatchesPathFilters(it.hdr.Path, opts.IncludePatterns, opts.ExcludePatterns) {
+				continue
+			}
+		}
+		items = append(items, it)
 	}
 	if len(items) == 0 {
-		return 0, fmt.Errorf("no regular files or folders found in selection")
+		return res, fmt.Errorf("no regular files or folders matched selection")
 	}
 
+	s.mu.RLock()
+	existingMap := make(map[string]vfs.Entry)
+	if len(s.layers) > 0 {
+		topEntries := s.layers[len(s.layers)-1].Entries
+		existingMap = make(map[string]vfs.Entry, len(topEntries))
+		for i := range topEntries {
+			e := topEntries[i]
+			cp := strings.Trim(strings.ReplaceAll(e.Path, "\\", "/"), "/")
+			if cp != "" {
+				existingMap[cp] = e
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	seenSourcePaths := make(map[string]bool, len(items))
+	selectedItems := make([]sourceFileItem, 0, len(items))
 	replaceSet := make(map[string]bool, len(items))
+	var addBytes int64
+
 	for _, it := range items {
-		replaceSet[strings.Trim(it.hdr.Path, "/")] = true
+		cp := strings.Trim(strings.ReplaceAll(it.hdr.Path, "\\", "/"), "/")
+		if cp == "" {
+			continue
+		}
+		seenSourcePaths[cp] = true
+
+		existing, exists := existingMap[cp]
+		if it.hdr.Mode.IsDir() {
+			if mode == AddModeFreshen {
+				continue
+			}
+			if !exists {
+				selectedItems = append(selectedItems, it)
+			}
+			continue
+		}
+
+		if !exists {
+			if mode == AddModeFreshen {
+				res.Skipped++
+				continue
+			}
+			selectedItems = append(selectedItems, it)
+			replaceSet[cp] = true
+			res.Added++
+			if it.hdr.UncompressedSize > 0 {
+				addBytes += it.hdr.UncompressedSize
+			}
+			continue
+		}
+
+		if mode == AddModeReplace {
+			selectedItems = append(selectedItems, it)
+			replaceSet[cp] = true
+			res.Updated++
+			if it.hdr.UncompressedSize > 0 {
+				addBytes += it.hdr.UncompressedSize
+			}
+			continue
+		}
+
+		if sourceItemNeedsUpdate(&existing, &it.hdr) {
+			selectedItems = append(selectedItems, it)
+			replaceSet[cp] = true
+			res.Updated++
+			if it.hdr.UncompressedSize > 0 {
+				addBytes += it.hdr.UncompressedSize
+			}
+		} else {
+			res.Skipped++
+		}
 	}
 
-	err = s.rewriteActiveInPlace(ctx, pwd, onProg, addBytes, nil, func(e *vfs.Entry) (keep bool, newHdr vfs.EntryHeader) {
-		cleanP := strings.Trim(e.Path, "/")
-		if replaceSet[cleanP] {
+	pruneSet := make(map[string]bool)
+	if mode == AddModeSync {
+		for cp := range existingMap {
+			if seenSourcePaths[cp] {
+				continue
+			}
+			if cleanDir != "" && !strings.HasPrefix(cp, cleanDir+"/") {
+				continue
+			}
+			if len(opts.IncludePatterns) > 0 || len(opts.ExcludePatterns) > 0 {
+				if !MatchesPathFilters(cp, opts.IncludePatterns, opts.ExcludePatterns) {
+					continue
+				}
+			}
+			pruneSet[cp] = true
+			res.Removed++
+		}
+	}
+
+	if len(selectedItems) == 0 && len(pruneSet) == 0 {
+		return res, nil
+	}
+
+	err = s.rewriteActiveInPlace(ctx, opts.Password, opts.OnProgress, addBytes, nil, func(e *vfs.Entry) (keep bool, newHdr vfs.EntryHeader) {
+		cleanP := strings.Trim(strings.ReplaceAll(e.Path, "\\", "/"), "/")
+		if replaceSet[cleanP] || pruneSet[cleanP] {
 			return false, vfs.EntryHeader{}
 		}
 		return true, entryToHeader(e)
-	}, items, nil)
+	}, selectedItems, nil)
 	if err != nil {
-		return 0, err
+		return AddResult{}, err
 	}
-	return len(items), nil
+	return res, nil
+}
+
+func sourceItemNeedsUpdate(existing *vfs.Entry, src *vfs.EntryHeader) bool {
+	if existing.IsSymlink() != (src.Mode&fs.ModeSymlink != 0) {
+		return true
+	}
+	if existing.IsSymlink() {
+		return existing.LinkTarget != src.LinkTarget
+	}
+	if existing.IsDir() != src.Mode.IsDir() {
+		return true
+	}
+	if existing.UncompressedSize != src.UncompressedSize {
+		// If source timestamp is within 2s (FAT/DOS resolution) or newer, treat differing size as updated.
+		if existing.ModTime.IsZero() || src.ModTime.IsZero() || existing.ModTime.Sub(src.ModTime) <= 2*time.Second {
+			return true
+		}
+	}
+	if existing.ModTime.IsZero() && !src.ModTime.IsZero() {
+		return true
+	}
+	if !src.ModTime.IsZero() && !existing.ModTime.IsZero() {
+		return src.ModTime.Sub(existing.ModTime) > 2*time.Second
+	}
+	return false
 }
 
 // CreateFolderInActive creates a new directory entry inside the active writable archive.

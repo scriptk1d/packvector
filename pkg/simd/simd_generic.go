@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-//go:build !goexperiment.simd || (!amd64 && !arm64)
+//go:build (!amd64 && !arm64) || (!goexperiment.simd && (!amd64 || purego))
 
 package simd
 
@@ -57,4 +57,8 @@ func isValidASCIIArch(data []byte) bool {
 
 func hasControlOrNonASCIIArch(data []byte) bool {
 	return hasControlOrNonASCIIScalar(data)
+}
+
+func byteHistogram256Arch(data []byte, counts *[256]uint64) {
+	byteHistogram256Scalar(data, counts)
 }

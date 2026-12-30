@@ -15,7 +15,10 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -71,10 +74,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "arj",
+		MinLevel:       0,
+		MaxLevel:       9,
+		DefaultLevel:   5,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newARJWriter(ctx, w, opts)
 }
 
 type arjLoc struct {
@@ -109,53 +120,71 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 	return ar, nil
 }
 
-func (ar *arjReader) readHeaderAt(pos int64) (basicHdr []byte, nextPos int64, isEnd bool, err error) {
-	var pre [4]byte
-	if _, err := io.ReadFull(io.NewSectionReader(ar.r, pos, 4), pre[:]); err != nil {
-		return nil, 0, true, err
+func (ar *arjReader) readHeaderAt(pos int64, buf *[4 + arjMaxBasicHdr + 4]byte) (basicHdr []byte, nextPos int64, isEnd bool, err error) {
+	avail := ar.size - pos
+	if avail < 4 {
+		return nil, 0, true, io.ErrUnexpectedEOF
 	}
-	if pre[0] != arjMagic0 || pre[1] != arjMagic1 {
+	pref := int(min(avail, int64(512)))
+	n, rErr := readFullAt(ar.r, buf[:pref], pos)
+	if rErr != nil && rErr != io.EOF {
+		return nil, 0, true, rErr
+	}
+	if n < 4 {
+		return nil, 0, true, io.ErrUnexpectedEOF
+	}
+	if buf[0] != arjMagic0 || buf[1] != arjMagic1 {
 		return nil, 0, false, vfs.ErrCorruptArchive
 	}
-	bSize := int(binary.LittleEndian.Uint16(pre[2:4]))
+	bSize := int(binary.LittleEndian.Uint16(buf[2:4]))
 	if bSize == 0 {
 		return nil, pos + 4, true, nil
 	}
-	if bSize < 30 || bSize > arjMaxBasicHdr || pos+4+int64(bSize)+4 > ar.size {
+	need := 4 + bSize + 4
+	if bSize < 30 || bSize > arjMaxBasicHdr || pos+int64(need) > ar.size {
 		return nil, 0, false, vfs.ErrCorruptArchive
 	}
-	buf := make([]byte, bSize+4)
-	if _, err := io.ReadFull(io.NewSectionReader(ar.r, pos+4, int64(len(buf))), buf); err != nil {
-		return nil, 0, false, err
+	if n < need {
+		got, err2 := readFullAt(ar.r, buf[n:need], pos+int64(n))
+		if err2 != nil {
+			return nil, 0, false, err2
+		}
+		n += got
 	}
-	basic := buf[:bSize]
-	wantCRC := binary.LittleEndian.Uint32(buf[bSize:])
+	basic := buf[4 : 4+bSize]
+	wantCRC := binary.LittleEndian.Uint32(buf[4+bSize : need])
 	if crc32.ChecksumIEEE(basic) != wantCRC {
 		return nil, 0, false, vfs.ErrCorruptArchive
 	}
 
-	cur := pos + 4 + int64(bSize) + 4
+	cur := pos + int64(need)
 	for steps := 0; cur+2 <= ar.size && steps < 64; steps++ {
-		var ePre [2]byte
-		if _, err := io.ReadFull(io.NewSectionReader(ar.r, cur, 2), ePre[:]); err != nil {
-			return nil, 0, false, err
+		var extSize uint16
+		if need+2 <= n && cur == pos+int64(need) {
+			extSize = binary.LittleEndian.Uint16(buf[need : need+2])
+		} else {
+			var ePre [2]byte
+			if _, err := readFullAt(ar.r, ePre[:], cur); err != nil {
+				return nil, 0, false, err
+			}
+			extSize = binary.LittleEndian.Uint16(ePre[:])
 		}
 		cur += 2
-		extSize := int64(binary.LittleEndian.Uint16(ePre[:]))
 		if extSize == 0 {
 			break
 		}
-		if cur+extSize+4 > ar.size {
+		if cur+int64(extSize)+4 > ar.size {
 			return nil, 0, false, vfs.ErrCorruptArchive
 		}
-		cur += extSize + 4
+		cur += int64(extSize) + 4
 	}
 	return basic, cur, false, nil
 }
 
 func (ar *arjReader) parseHeaders(ctx context.Context, onIndexed func(int)) error {
+	var hdrBuf [4 + arjMaxBasicHdr + 4]byte
 	// Main archive header at offset 0 (optionally preceded by SFX stub search in future; offset 0 standard).
-	mainBasic, pos, isEnd, err := ar.readHeaderAt(0)
+	mainBasic, pos, isEnd, err := ar.readHeaderAt(0, &hdrBuf)
 	if err != nil || isEnd {
 		return vfs.ErrCorruptArchive
 	}
@@ -169,7 +198,7 @@ func (ar *arjReader) parseHeaders(ctx context.Context, onIndexed func(int)) erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		basic, dataStart, endReached, err := ar.readHeaderAt(pos)
+		basic, dataStart, endReached, err := ar.readHeaderAt(pos, &hdrBuf)
 		if err != nil {
 			return err
 		}
@@ -327,6 +356,24 @@ func (ar *arjReader) Open(name string) (fs.File, error) {
 
 func (ar *arjReader) Entries() []vfs.Entry { return ar.entries }
 
+func readFullAt(r io.ReaderAt, dst []byte, off int64) (int, error) {
+	read := 0
+	for read < len(dst) {
+		n, err := r.ReadAt(dst[read:], off+int64(read))
+		read += n
+		if err != nil {
+			if err == io.EOF && read == len(dst) {
+				return read, nil
+			}
+			return read, err
+		}
+		if n == 0 {
+			return read, io.ErrUnexpectedEOF
+		}
+	}
+	return read, nil
+}
+
 func (ar *arjReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser, error) {
 	if int(id) >= len(ar.entries) {
 		return nil, vfs.ErrEntryNotFound
@@ -342,20 +389,60 @@ func (ar *arjReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	if loc.dataOffset < 0 || loc.dataOffset+loc.compSize > ar.size {
 		return nil, vfs.ErrCorruptArchive
 	}
-	sec := io.NewSectionReader(ar.r, loc.dataOffset, loc.compSize)
 
 	switch loc.method {
 	case 0:
+		sec := io.NewSectionReader(ar.r, loc.dataOffset, loc.compSize)
 		return &crc32VerifyReader{r: sec, wantCRC: loc.crc32Val}, nil
 	case 1, 2, 3:
-		dec := newARJHuffReader(sec, loc.origSize)
-		return &crc32VerifyReader{r: dec, wantCRC: loc.crc32Val}, nil
+		return acquireARJHuffReaderAt(ar.r, loc.dataOffset, loc.compSize, loc.origSize, true, loc.crc32Val), nil
 	case 4:
-		dec := newARJMethod4Reader(sec, loc.origSize)
-		return &crc32VerifyReader{r: dec, wantCRC: loc.crc32Val}, nil
+		return acquireARJMethod4ReaderAt(ar.r, loc.dataOffset, loc.compSize, loc.origSize, true, loc.crc32Val), nil
 	default:
 		return nil, fmt.Errorf("%w: arj method %d", vfs.ErrUnsupportedFormat, loc.method)
 	}
+}
+
+type bufferedEntrySink interface {
+	ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry, payload []byte) error
+}
+
+func (ar *arjReader) decodeEntryToBuf(id vfs.EntryID, out []byte) error {
+	loc := ar.locs[id]
+	if loc.encrypted {
+		return vfs.ErrPasswordRequired
+	}
+	if loc.dataOffset < 0 || loc.dataOffset+loc.compSize > ar.size {
+		return vfs.ErrCorruptArchive
+	}
+	switch loc.method {
+	case 0:
+		if int64(len(out)) > loc.compSize {
+			return io.ErrUnexpectedEOF
+		}
+		if _, err := readFullAt(ar.r, out, loc.dataOffset); err != nil {
+			return err
+		}
+	case 1, 2, 3:
+		dec := acquireARJHuffReaderAt(ar.r, loc.dataOffset, loc.compSize, loc.origSize, false, 0)
+		defer dec.Close()
+		if err := dec.decodeAll(out); err != nil {
+			return err
+		}
+	case 4:
+		dec := acquireARJMethod4ReaderAt(ar.r, loc.dataOffset, loc.compSize, loc.origSize, false, 0)
+		defer dec.Close()
+		if err := dec.decodeAll(out); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("%w: arj method %d", vfs.ErrUnsupportedFormat, loc.method)
+	}
+	gotCRC := crc32.Update(0, crc32.IEEETable, out)
+	if gotCRC != loc.crc32Val {
+		return fmt.Errorf("%w: arj CRC-32 mismatch (expected %08X, got %08X)", vfs.ErrCorruptArchive, loc.crc32Val, gotCRC)
+	}
+	return nil
 }
 
 func (ar *arjReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
@@ -365,6 +452,8 @@ func (ar *arjReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, si
 			targets[i] = vfs.EntryID(i)
 		}
 	}
+
+	var regular []vfs.EntryID
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -379,23 +468,119 @@ func (ar *arjReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, si
 			}
 			continue
 		}
-		rc, err := ar.OpenEntry(ctx, id)
-		if err != nil {
-			return err
-		}
-		cErr := sink.ConsumeEntry(ctx, e, rc)
-		_ = rc.Close()
-		if cErr != nil {
-			return cErr
-		}
+		regular = append(regular, id)
 	}
-	return nil
+	if len(regular) == 0 {
+		return nil
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	bsink, hasBufSink := sink.(bufferedEntrySink)
+
+	if !sink.ThreadSafe() || len(regular) == 1 || workers == 1 {
+		for _, id := range regular {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			e := &ar.entries[id]
+			if hasBufSink && e.UncompressedSize > 0 && e.UncompressedSize <= vfs.LargeBufSize {
+				buf := vfs.GetLargeBuf()
+				out := buf[:int(e.UncompressedSize)]
+				err := ar.decodeEntryToBuf(id, out)
+				if err == nil {
+					err = bsink.ConsumeBufferedEntry(ctx, e, out)
+				}
+				vfs.PutLargeBuf(buf)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			rc, err := ar.OpenEntry(ctx, id)
+			if err != nil {
+				return err
+			}
+			cErr := sink.ConsumeEntry(ctx, e, rc)
+			_ = rc.Close()
+			if cErr != nil {
+				return cErr
+			}
+		}
+		return nil
+	}
+
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	workerCount := min(workers, len(regular))
+	var next atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel(err)
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer wg.Done()
+			var localBuf []byte
+			if hasBufSink {
+				localBuf = vfs.GetLargeBuf()
+				defer vfs.PutLargeBuf(localBuf)
+			}
+			for {
+				if runCtx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(regular) {
+					return
+				}
+				id := regular[i]
+				e := &ar.entries[id]
+				if hasBufSink && e.UncompressedSize > 0 && e.UncompressedSize <= vfs.LargeBufSize {
+					out := localBuf[:int(e.UncompressedSize)]
+					if err := ar.decodeEntryToBuf(id, out); err != nil {
+						recordErr(err)
+						return
+					}
+					if err := bsink.ConsumeBufferedEntry(runCtx, e, out); err != nil {
+						recordErr(err)
+						return
+					}
+					continue
+				}
+				rc, err := ar.OpenEntry(runCtx, id)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				cErr := sink.ConsumeEntry(runCtx, e, rc)
+				_ = rc.Close()
+				if cErr != nil {
+					recordErr(cErr)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func (ar *arjReader) Close() error { return nil }
 
 type crc32VerifyReader struct {
 	r       io.Reader
+	closer  io.Closer
 	wantCRC uint32
 	cur     uint32
 }
@@ -411,161 +596,410 @@ func (c *crc32VerifyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *crc32VerifyReader) Close() error { return nil }
-
-// --- Bitstream & ARJ Methods 1..3 (Canonical Huffman + LZSS) + Method 4 (ARJ-Fastest) ---
-
-type bitReaderMSB struct {
-	r      io.ByteReader
-	buf    uint32
-	bitCnt uint8
-	eof    bool
-}
-
-func newBitReaderMSB(r io.Reader) *bitReaderMSB {
-	br, ok := r.(io.ByteReader)
-	if !ok {
-		br = &byteReaderAdapter{r: r}
+func (c *crc32VerifyReader) Close() error {
+	if c.closer != nil {
+		cl := c.closer
+		c.closer = nil
+		return cl.Close()
 	}
-	return &bitReaderMSB{r: br}
+	return nil
 }
 
-type byteReaderAdapter struct {
-	r   io.Reader
-	one [1]byte
+// --- Bitstream & ARJ Methods 1..3 (12-bit 2-level LUT Canonical Huffman + LZSS) + Method 4 (ARJ-Fastest) ---
+
+const (
+	arjLUTBits = 12
+	arjLUTSize = 1 << arjLUTBits // 4096
+)
+
+var (
+	errARJInvalidCode = errors.New("arj: invalid canonical huffman code")
+	errARJCodeTooLong = errors.New("arj: huffman code length exceeds 16 bits")
+	errARJCorruptTree = errors.New("arj: corrupt canonical huffman tree")
+)
+
+type arjDecHuffTable struct {
+	isConst  bool
+	constSym uint16
+	primary  [arjLUTSize]uint32
+	sub      []uint32
 }
 
-func (b *byteReaderAdapter) ReadByte() (byte, error) {
-	n, err := b.r.Read(b.one[:])
-	if n == 1 {
-		return b.one[0], nil
+type arjLongSym struct {
+	sym  uint16
+	len  uint8
+	code uint32
+}
+
+func buildARJHuffTableInto(t *arjDecHuffTable, lengths []uint8, constSym int, isConst bool, prefixMax *[arjLUTSize]uint8) error {
+	if isConst {
+		t.isConst = true
+		t.constSym = uint16(constSym)
+		return nil
 	}
-	if err == nil {
-		err = io.EOF
-	}
-	return 0, err
-}
-
-func (b *bitReaderMSB) fill(need uint8) {
-	for b.bitCnt < need && !b.eof {
-		ch, err := b.r.ReadByte()
-		if err != nil {
-			b.eof = true
-			break
+	var count [arjHuffMax + 1]uint16
+	maxBits := 0
+	for _, l := range lengths {
+		if int(l) > arjHuffMax {
+			return errARJCodeTooLong
 		}
-		b.buf = (b.buf << 8) | uint32(ch)
+		if l > 0 {
+			count[l]++
+			if int(l) > maxBits {
+				maxBits = int(l)
+			}
+		}
+	}
+	if maxBits == 0 {
+		t.isConst = true
+		t.constSym = 0
+		return nil
+	}
+	t.isConst = false
+	clear(t.primary[:])
+
+	var code uint32
+	var nextCode [arjHuffMax + 1]uint32
+	for bits := 1; bits <= maxBits; bits++ {
+		code = (code + uint32(count[bits-1])) << 1
+		nextCode[bits] = code
+	}
+
+	if maxBits <= arjLUTBits {
+		for sym, l := range lengths {
+			if l == 0 {
+				continue
+			}
+			c := nextCode[l]
+			nextCode[l]++
+			shift := arjLUTBits - int(l)
+			fillStart := int(c << shift)
+			fillCount := 1 << shift
+			if fillStart+fillCount > arjLUTSize {
+				return errARJCorruptTree
+			}
+			entry := (uint32(l) << 16) | uint32(sym)
+			for k := 0; k < fillCount; k++ {
+				t.primary[fillStart+k] = entry
+			}
+		}
+		return nil
+	}
+
+	var longBuf [arjCTreeSyms]arjLongSym
+	nLong := 0
+	for sym, l := range lengths {
+		if l == 0 {
+			continue
+		}
+		c := nextCode[l]
+		nextCode[l]++
+		if l <= arjLUTBits {
+			shift := arjLUTBits - int(l)
+			fillStart := int(c << shift)
+			fillCount := 1 << shift
+			if fillStart+fillCount > arjLUTSize {
+				return errARJCorruptTree
+			}
+			entry := (uint32(l) << 16) | uint32(sym)
+			for k := 0; k < fillCount; k++ {
+				t.primary[fillStart+k] = entry
+			}
+			continue
+		}
+		p := int(c >> (l - arjLUTBits))
+		if p >= arjLUTSize {
+			return errARJCorruptTree
+		}
+		if l > prefixMax[p] {
+			prefixMax[p] = l
+		}
+		longBuf[nLong] = arjLongSym{sym: uint16(sym), len: l, code: c}
+		nLong++
+	}
+
+	t.sub = t.sub[:0]
+	for i := 0; i < nLong; i++ {
+		ls := longBuf[i]
+		p := int(ls.code >> (ls.len - arjLUTBits))
+		var pMax uint8
+		var subOff int
+		if t.primary[p] == 0 {
+			pMax = prefixMax[p]
+			prefixMax[p] = 0
+			subBits := pMax - arjLUTBits
+			subSize := 1 << subBits
+			subOff = len(t.sub)
+			if subOff > 0xffff {
+				clear(prefixMax[:])
+				return errARJCorruptTree
+			}
+			need := subOff + subSize
+			if cap(t.sub) < need {
+				grown := make([]uint32, need, max(need, cap(t.sub)*2))
+				copy(grown, t.sub)
+				t.sub = grown
+			} else {
+				t.sub = t.sub[:need]
+				clear(t.sub[subOff:need])
+			}
+			t.primary[p] = (uint32(pMax) << 16) | uint32(subOff)
+		} else {
+			prim := t.primary[p]
+			pMax = uint8(prim >> 16)
+			subOff = int(uint16(prim))
+		}
+		remBits := ls.len - arjLUTBits
+		subSuffix := ls.code & ((uint32(1) << remBits) - 1)
+		fillBits := pMax - ls.len
+		subStart := subOff + int(subSuffix<<fillBits)
+		subCount := 1 << fillBits
+		if subStart+subCount > len(t.sub) {
+			clear(prefixMax[:])
+			return errARJCorruptTree
+		}
+		entry := (uint32(ls.len) << 16) | uint32(ls.sym)
+		for k := 0; k < subCount; k++ {
+			t.sub[subStart+k] = entry
+		}
+	}
+	return nil
+}
+
+type arjMSBInput struct {
+	r      io.Reader
+	ra     io.ReaderAt
+	raOff  int64
+	raRem  int64
+	eof    bool
+	inBuf  [64 << 10]byte
+	inPos  int
+	inEnd  int
+	bitBuf uint64
+	bitCnt uint8
+}
+
+func (b *arjMSBInput) reset(r io.Reader, ra io.ReaderAt, off, rem int64) {
+	b.r = r
+	b.ra = ra
+	b.raOff = off
+	b.raRem = rem
+	b.eof = false
+	b.inPos = 0
+	b.inEnd = 0
+	b.bitBuf = 0
+	b.bitCnt = 0
+}
+
+func (b *arjMSBInput) fillInput() {
+	if b.eof {
+		return
+	}
+	rem := b.inEnd - b.inPos
+	if rem > 0 && b.inPos > 0 {
+		copy(b.inBuf[:rem], b.inBuf[b.inPos:b.inEnd])
+	}
+	b.inPos = 0
+	b.inEnd = rem
+	for b.inEnd < len(b.inBuf) {
+		if b.ra != nil {
+			if b.raRem <= 0 {
+				b.eof = true
+				return
+			}
+			want := len(b.inBuf) - b.inEnd
+			if int64(want) > b.raRem {
+				want = int(b.raRem)
+			}
+			n, err := b.ra.ReadAt(b.inBuf[b.inEnd:b.inEnd+want], b.raOff)
+			b.inEnd += n
+			b.raOff += int64(n)
+			b.raRem -= int64(n)
+			if err != nil || n == 0 || b.raRem <= 0 {
+				if err == io.EOF || b.raRem <= 0 || n == 0 {
+					b.eof = true
+				}
+				return
+			}
+			return
+		}
+		n, err := b.r.Read(b.inBuf[b.inEnd:])
+		b.inEnd += n
+		if err != nil || n == 0 {
+			if err == io.EOF || n == 0 {
+				b.eof = true
+			}
+			return
+		}
+		return
+	}
+}
+
+func (b *arjMSBInput) refillBits(need uint8) {
+	if b.bitCnt <= 32 && b.inPos+4 <= b.inEnd {
+		v := binary.BigEndian.Uint32(b.inBuf[b.inPos : b.inPos+4])
+		b.bitBuf |= uint64(v) << (32 - b.bitCnt)
+		b.inPos += 4
+		b.bitCnt += 32
+		if b.bitCnt >= need {
+			return
+		}
+	}
+	for b.bitCnt <= 56 {
+		if b.inPos >= b.inEnd {
+			b.fillInput()
+			if b.inPos+4 <= b.inEnd && b.bitCnt <= 32 {
+				v := binary.BigEndian.Uint32(b.inBuf[b.inPos : b.inPos+4])
+				b.bitBuf |= uint64(v) << (32 - b.bitCnt)
+				b.inPos += 4
+				b.bitCnt += 32
+				continue
+			}
+			if b.inPos >= b.inEnd {
+				break
+			}
+		}
+		b.bitBuf |= uint64(b.inBuf[b.inPos]) << (56 - b.bitCnt)
+		b.inPos++
 		b.bitCnt += 8
 	}
 }
 
-func (b *bitReaderMSB) peekBits(n uint8) uint32 {
+func (b *arjMSBInput) readBits(n uint8) uint32 {
 	if n == 0 {
 		return 0
 	}
-	b.fill(n)
-	if b.bitCnt >= n {
-		return (b.buf >> (b.bitCnt - n)) & ((1 << n) - 1)
+	if b.bitCnt < n {
+		b.refillBits(n)
 	}
-	return (b.buf << (n - b.bitCnt)) & ((1 << n) - 1)
-}
-
-func (b *bitReaderMSB) dropBits(n uint8) {
+	v := uint32(b.bitBuf >> (64 - n))
 	if n <= b.bitCnt {
+		b.bitBuf <<= n
 		b.bitCnt -= n
-		b.buf &= (1 << b.bitCnt) - 1
 	} else {
+		b.bitBuf = 0
 		b.bitCnt = 0
-		b.buf = 0
 	}
-}
-
-func (b *bitReaderMSB) readBits(n uint8) uint32 {
-	v := b.peekBits(n)
-	b.dropBits(n)
 	return v
 }
 
-type arjHuffTree struct {
-	constSym  int
-	isConst   bool
-	maxBits   int
-	count     [arjHuffMax + 1]int
-	firstCode [arjHuffMax + 1]uint32
-	firstSym  [arjHuffMax + 1]int
-	symbols   []uint16
-}
-
-func buildARJHuffTree(lengths []uint8, constSym int, isConst bool) (*arjHuffTree, error) {
-	if isConst {
-		return &arjHuffTree{constSym: constSym, isConst: true}, nil
-	}
-	t := &arjHuffTree{}
-	for _, l := range lengths {
-		if int(l) > arjHuffMax {
-			return nil, errors.New("arj: huffman code length exceeds 16 bits")
-		}
-		if l > 0 {
-			t.count[l]++
-			if int(l) > t.maxBits {
-				t.maxBits = int(l)
-			}
-		}
-	}
-	if t.maxBits == 0 {
-		t.isConst = true
-		return t, nil
-	}
-	var code uint32
-	total := 0
-	var offs [arjHuffMax + 1]int
-	for bits := 1; bits <= t.maxBits; bits++ {
-		code = (code + uint32(t.count[bits-1])) << 1
-		t.firstCode[bits] = code
-		t.firstSym[bits] = total
-		offs[bits] = total
-		total += t.count[bits]
-	}
-	t.symbols = make([]uint16, total)
-	for sym, l := range lengths {
-		if l > 0 {
-			t.symbols[offs[l]] = uint16(sym)
-			offs[l]++
-		}
-	}
-	return t, nil
-}
-
-func (t *arjHuffTree) decode(br *bitReaderMSB) (uint16, error) {
+func (b *arjMSBInput) decodeTable(t *arjDecHuffTable) (uint16, error) {
 	if t.isConst {
-		return uint16(t.constSym), nil
+		return t.constSym, nil
 	}
-	var code uint32
-	for bits := 1; bits <= t.maxBits; bits++ {
-		code = (code << 1) | br.readBits(1)
-		cnt := uint32(t.count[bits])
-		if cnt > 0 && code >= t.firstCode[bits] && code-t.firstCode[bits] < cnt {
-			return t.symbols[t.firstSym[bits]+int(code-t.firstCode[bits])], nil
+	if b.bitCnt < arjHuffMax {
+		b.refillBits(arjHuffMax)
+		if b.bitCnt == 0 {
+			return 0, io.EOF
 		}
 	}
-	return 0, errors.New("arj: invalid canonical huffman code")
+	entry := t.primary[b.bitBuf>>(64-arjLUTBits)]
+	n := uint8(entry >> 16)
+	if n <= arjLUTBits {
+		if n == 0 || n > b.bitCnt {
+			return 0, errARJInvalidCode
+		}
+		b.bitBuf <<= n
+		b.bitCnt -= n
+		return uint16(entry), nil
+	}
+	subBits := n - arjLUTBits
+	subOff := uint32(uint16(entry))
+	subIdx := uint32((b.bitBuf << arjLUTBits) >> (64 - subBits))
+	subEntry := t.sub[subOff+subIdx]
+	totalLen := uint8(subEntry >> 16)
+	if totalLen == 0 || totalLen > b.bitCnt {
+		return 0, errARJInvalidCode
+	}
+	b.bitBuf <<= totalLen
+	b.bitCnt -= totalLen
+	return uint16(subEntry), nil
 }
 
-func readPTTree(br *bitReaderMSB, nn int, nBit uint8, special int) (*arjHuffTree, error) {
-	n := int(br.readBits(nBit))
+var arjDecPool = sync.Pool{
+	New: func() any {
+		return new(arjHuffReader)
+	},
+}
+
+type arjHuffReader struct {
+	arjMSBInput
+	closed   bool
+	origSize int64
+	written  int64
+	ring     [arjDicSize]byte
+	ringPos  int
+	blockRem int
+	copyRem  int
+	copyOff  int
+
+	verifyCRC   bool
+	crcVerified bool
+	wantCRC     uint32
+	curCRC      uint32
+
+	cLens     [arjCTreeSyms]uint8
+	pLens     [32]uint8
+	tLens     [arjTTreeSyms]uint8
+	prefixMax [arjLUTSize]uint8
+	cTree     arjDecHuffTable
+	pTree     arjDecHuffTable
+	tTree     arjDecHuffTable
+}
+
+func newARJHuffReader(r io.Reader, origSize int64) *arjHuffReader {
+	return acquireARJHuffReader(r, nil, 0, 0, origSize, false, 0)
+}
+
+func acquireARJHuffReaderAt(ra io.ReaderAt, off, compSize, origSize int64, verifyCRC bool, wantCRC uint32) *arjHuffReader {
+	return acquireARJHuffReader(nil, ra, off, compSize, origSize, verifyCRC, wantCRC)
+}
+
+func acquireARJHuffReader(r io.Reader, ra io.ReaderAt, off, compSize, origSize int64, verifyCRC bool, wantCRC uint32) *arjHuffReader {
+	a := arjDecPool.Get().(*arjHuffReader)
+	a.arjMSBInput.reset(r, ra, off, compSize)
+	a.closed = false
+	a.origSize = origSize
+	a.written = 0
+	a.ringPos = 0
+	a.blockRem = 0
+	a.copyRem = 0
+	a.copyOff = 0
+	a.verifyCRC = verifyCRC
+	a.crcVerified = false
+	a.wantCRC = wantCRC
+	a.curCRC = 0
+	clear(a.ring[:])
+	return a
+}
+
+func (a *arjHuffReader) Close() error {
+	if !a.closed {
+		a.closed = true
+		a.r = nil
+		a.ra = nil
+		arjDecPool.Put(a)
+	}
+	return nil
+}
+
+func (a *arjHuffReader) readPTInto(t *arjDecHuffTable, lens []uint8, nn int, nBit uint8, special int) error {
+	n := int(a.readBits(nBit))
 	if n == 0 {
-		return buildARJHuffTree(nil, int(br.readBits(nBit)), true)
+		c := int(a.readBits(nBit))
+		return buildARJHuffTableInto(t, nil, c, true, &a.prefixMax)
 	}
 	if n > nn {
 		n = nn
 	}
-	lens := make([]uint8, nn)
+	clear(lens[:nn])
 	i := 0
 	for i < n {
-		c := int(br.readBits(3))
+		c := int(a.readBits(3))
 		if c == 7 {
-			for br.readBits(1) != 0 {
+			for a.readBits(1) != 0 {
 				c++
-				if c > 16 {
+				if c > arjHuffMax {
 					break
 				}
 			}
@@ -573,7 +1007,7 @@ func readPTTree(br *bitReaderMSB, nn int, nBit uint8, special int) (*arjHuffTree
 		lens[i] = uint8(c)
 		i++
 		if i == special {
-			skip := int(br.readBits(2))
+			skip := int(a.readBits(2))
 			for skip > 0 && i < n {
 				lens[i] = 0
 				i++
@@ -581,23 +1015,25 @@ func readPTTree(br *bitReaderMSB, nn int, nBit uint8, special int) (*arjHuffTree
 			}
 		}
 	}
-	return buildARJHuffTree(lens, 0, false)
+	return buildARJHuffTableInto(t, lens[:nn], 0, false, &a.prefixMax)
 }
 
-func readCTree(br *bitReaderMSB, pt *arjHuffTree, nc int, cBit uint8) (*arjHuffTree, error) {
-	n := int(br.readBits(cBit))
+func (a *arjHuffReader) readCTreeInto() error {
+	n := int(a.readBits(9))
 	if n == 0 {
-		return buildARJHuffTree(nil, int(br.readBits(cBit)), true)
+		c := int(a.readBits(9))
+		return buildARJHuffTableInto(&a.cTree, nil, c, true, &a.prefixMax)
 	}
-	if n > nc {
-		n = nc
+	if n > arjCTreeSyms {
+		n = arjCTreeSyms
 	}
-	lens := make([]uint8, nc)
+	lens := a.cLens[:arjCTreeSyms]
+	clear(lens)
 	i := 0
 	for i < n {
-		sym, err := pt.decode(br)
+		sym, err := a.decodeTable(&a.tTree)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		c := int(sym)
 		if c <= 2 {
@@ -605,9 +1041,9 @@ func readCTree(br *bitReaderMSB, pt *arjHuffTree, nc int, cBit uint8) (*arjHuffT
 			case 0:
 				c = 1
 			case 1:
-				c = int(br.readBits(4)) + 3
+				c = int(a.readBits(4)) + 3
 			default:
-				c = int(br.readBits(9)) + 20
+				c = int(a.readBits(9)) + 20
 			}
 			for c > 0 && i < n {
 				lens[i] = 0
@@ -619,92 +1055,281 @@ func readCTree(br *bitReaderMSB, pt *arjHuffTree, nc int, cBit uint8) (*arjHuffT
 			i++
 		}
 	}
-	return buildARJHuffTree(lens, 0, false)
+	return buildARJHuffTableInto(&a.cTree, lens, 0, false, &a.prefixMax)
 }
 
-type arjHuffReader struct {
-	br       *bitReaderMSB
-	origSize int64
-	written  int64
-	ring     []byte
-	ringPos  int
-	blockRem int
-	cTree    *arjHuffTree
-	pTree    *arjHuffTree
-	copyRem  int
-	copyOff  int
+func (a *arjHuffReader) nextBlock() error {
+	if a.bitCnt < 16 {
+		a.refillBits(16)
+		if a.eof && a.bitCnt == 0 {
+			return io.EOF
+		}
+	}
+	a.blockRem = int(a.readBits(16))
+	if a.blockRem == 0 {
+		return io.EOF
+	}
+	if err := a.readPTInto(&a.tTree, a.tLens[:], arjTTreeSyms, 5, 3); err != nil {
+		return err
+	}
+	if err := a.readCTreeInto(); err != nil {
+		return err
+	}
+	return a.readPTInto(&a.pTree, a.pLens[:], arjPTreeSyms, 5, -1)
 }
 
-func newARJHuffReader(r io.Reader, origSize int64) *arjHuffReader {
-	return &arjHuffReader{
-		br:       newBitReaderMSB(r),
-		origSize: origSize,
-		ring:     make([]byte, arjDicSize),
+func copyARJMatchToSlice(p []byte, ring *[arjDicSize]byte, ringPos, copyOff, n int) {
+	rp := ringPos & arjDicMask
+	co := copyOff & arjDicMask
+	dist := (ringPos - copyOff - 1) & arjDicMask
+	if rp+n <= arjDicSize && co+n <= arjDicSize {
+		if dist == 0 {
+			b := ring[co]
+			dstR := ring[rp : rp+n]
+			dstP := p[:n]
+			for i := range dstR {
+				dstR[i] = b
+				dstP[i] = b
+			}
+			return
+		}
+		if dist+1 >= n {
+			copy(ring[rp:rp+n], ring[co:co+n])
+			copy(p[:n], ring[rp:rp+n])
+			return
+		}
+		for i := 0; i < n; i++ {
+			b := ring[co+i]
+			ring[rp+i] = b
+			p[i] = b
+		}
+		return
+	}
+	for i := 0; i < n; i++ {
+		b := ring[(copyOff+i)&arjDicMask]
+		ring[(ringPos+i)&arjDicMask] = b
+		p[i] = b
 	}
 }
 
 func (a *arjHuffReader) Read(p []byte) (int, error) {
 	if a.written >= a.origSize {
+		if a.verifyCRC && !a.crcVerified {
+			a.crcVerified = true
+			if a.curCRC != a.wantCRC {
+				return 0, fmt.Errorf("%w: arj CRC-32 mismatch (expected %08X, got %08X)", vfs.ErrCorruptArchive, a.wantCRC, a.curCRC)
+			}
+		}
 		return 0, io.EOF
 	}
+	maxOut := len(p)
+	if rem := a.origSize - a.written; int64(maxOut) > rem {
+		maxOut = int(rem)
+	}
+	if maxOut == 0 {
+		return 0, nil
+	}
+
 	outIdx := 0
-	for outIdx < len(p) && a.written < a.origSize {
-		if a.copyRem > 0 {
-			b := a.ring[a.copyOff&arjDicMask]
-			a.copyOff++
-			a.copyRem--
-			a.ring[a.ringPos&arjDicMask] = b
-			a.ringPos++
-			p[outIdx] = b
-			outIdx++
-			a.written++
-			continue
-		}
-		if a.blockRem <= 0 {
-			a.blockRem = int(a.br.readBits(16))
-			if a.blockRem == 0 {
+	ring := &a.ring
+	ringPos := a.ringPos
+
+	if a.copyRem > 0 {
+		n := min(a.copyRem, maxOut)
+		copyARJMatchToSlice(p[:n], ring, ringPos, a.copyOff, n)
+		ringPos += n
+		outIdx += n
+		a.copyOff = (a.copyOff + n) & arjDicMask
+		a.copyRem -= n
+	}
+
+	bitBuf := a.bitBuf
+	bitCnt := a.bitCnt
+	inPos := a.inPos
+	inEnd := a.inEnd
+	inBuf := &a.inBuf
+	blockRem := a.blockRem
+	cTree := &a.cTree
+	pTree := &a.pTree
+	var retErr error
+
+	for outIdx < maxOut {
+		if blockRem <= 0 {
+			a.bitBuf, a.bitCnt, a.inPos, a.inEnd, a.ringPos = bitBuf, bitCnt, inPos, inEnd, ringPos
+			if err := a.nextBlock(); err != nil {
+				bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+				blockRem = a.blockRem
+				if err != io.EOF || outIdx == 0 {
+					retErr = err
+				}
 				break
 			}
-			tTree, err := readPTTree(a.br, arjTTreeSyms, 5, 3)
-			if err != nil {
-				return outIdx, err
-			}
-			a.cTree, err = readCTree(a.br, tTree, arjCTreeSyms, 9)
-			if err != nil {
-				return outIdx, err
-			}
-			a.pTree, err = readPTTree(a.br, arjPTreeSyms, 5, -1)
-			if err != nil {
-				return outIdx, err
+			bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+			blockRem = a.blockRem
+			if blockRem <= 0 {
+				break
 			}
 		}
-		a.blockRem--
-		sym, err := a.cTree.decode(a.br)
-		if err != nil {
-			return outIdx, err
+		blockRem--
+
+		var sym uint16
+		if cTree.isConst {
+			sym = cTree.constSym
+		} else {
+			if bitCnt < arjHuffMax {
+				if bitCnt <= 32 && inPos+4 <= inEnd {
+					v := binary.BigEndian.Uint32(inBuf[inPos : inPos+4])
+					bitBuf |= uint64(v) << (32 - bitCnt)
+					inPos += 4
+					bitCnt += 32
+				} else {
+					a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+					a.refillBits(arjHuffMax)
+					bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+					if bitCnt == 0 {
+						retErr = io.ErrUnexpectedEOF
+						break
+					}
+				}
+			}
+			entry := cTree.primary[bitBuf>>(64-arjLUTBits)]
+			n := uint8(entry >> 16)
+			if n <= arjLUTBits {
+				if n == 0 || n > bitCnt {
+					retErr = errARJInvalidCode
+					break
+				}
+				bitBuf <<= n
+				bitCnt -= n
+				sym = uint16(entry)
+			} else {
+				subBits := n - arjLUTBits
+				subOff := uint32(uint16(entry))
+				subIdx := uint32((bitBuf << arjLUTBits) >> (64 - subBits))
+				subEntry := cTree.sub[subOff+subIdx]
+				totalLen := uint8(subEntry >> 16)
+				if totalLen == 0 || totalLen > bitCnt {
+					retErr = errARJInvalidCode
+					break
+				}
+				bitBuf <<= totalLen
+				bitCnt -= totalLen
+				sym = uint16(subEntry)
+			}
 		}
+
 		if sym < 256 {
 			b := byte(sym)
-			a.ring[a.ringPos&arjDicMask] = b
-			a.ringPos++
+			ring[ringPos&arjDicMask] = b
+			ringPos++
 			p[outIdx] = b
 			outIdx++
-			a.written++
 			continue
 		}
+
 		matchLen := int(sym) - 256 + arjMatchThres
-		j, err := a.pTree.decode(a.br)
-		if err != nil {
-			return outIdx, err
+		var j uint16
+		if pTree.isConst {
+			j = pTree.constSym
+		} else {
+			if bitCnt < arjHuffMax {
+				if bitCnt <= 32 && inPos+4 <= inEnd {
+					v := binary.BigEndian.Uint32(inBuf[inPos : inPos+4])
+					bitBuf |= uint64(v) << (32 - bitCnt)
+					inPos += 4
+					bitCnt += 32
+				} else {
+					a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+					a.refillBits(arjHuffMax)
+					bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+					if bitCnt == 0 {
+						retErr = io.ErrUnexpectedEOF
+						break
+					}
+				}
+			}
+			entry := pTree.primary[bitBuf>>(64-arjLUTBits)]
+			n := uint8(entry >> 16)
+			if n <= arjLUTBits {
+				if n == 0 || n > bitCnt {
+					retErr = errARJInvalidCode
+					break
+				}
+				bitBuf <<= n
+				bitCnt -= n
+				j = uint16(entry)
+			} else {
+				subBits := n - arjLUTBits
+				subOff := uint32(uint16(entry))
+				subIdx := uint32((bitBuf << arjLUTBits) >> (64 - subBits))
+				subEntry := pTree.sub[subOff+subIdx]
+				totalLen := uint8(subEntry >> 16)
+				if totalLen == 0 || totalLen > bitCnt {
+					retErr = errARJInvalidCode
+					break
+				}
+				bitBuf <<= totalLen
+				bitCnt -= totalLen
+				j = uint16(subEntry)
+			}
 		}
+
 		var dist int
 		if j <= 1 {
 			dist = int(j)
 		} else {
-			dist = (1 << (j - 1)) | int(a.br.readBits(uint8(j-1)))
+			eb := uint8(j - 1)
+			if bitCnt < eb {
+				if bitCnt <= 32 && inPos+4 <= inEnd {
+					v := binary.BigEndian.Uint32(inBuf[inPos : inPos+4])
+					bitBuf |= uint64(v) << (32 - bitCnt)
+					inPos += 4
+					bitCnt += 32
+				} else {
+					a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+					a.refillBits(eb)
+					bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+				}
+			}
+			extra := uint32(bitBuf >> (64 - eb))
+			if eb <= bitCnt {
+				bitBuf <<= eb
+				bitCnt -= eb
+			} else {
+				bitBuf = 0
+				bitCnt = 0
+			}
+			dist = (1 << eb) | int(extra)
 		}
-		a.copyOff = (a.ringPos - dist - 1) & arjDicMask
-		a.copyRem = matchLen
+
+		copyOff := (ringPos - dist - 1) & arjDicMask
+		n := min(matchLen, maxOut-outIdx)
+		copyARJMatchToSlice(p[outIdx:outIdx+n], ring, ringPos, copyOff, n)
+		ringPos += n
+		outIdx += n
+		if n < matchLen {
+			a.copyOff = (copyOff + n) & arjDicMask
+			a.copyRem = matchLen - n
+			break
+		}
+	}
+
+	a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+	a.ringPos = ringPos
+	a.blockRem = blockRem
+	a.written += int64(outIdx)
+
+	if outIdx > 0 && a.verifyCRC {
+		a.curCRC = crc32.Update(a.curCRC, crc32.IEEETable, p[:outIdx])
+	}
+	if retErr != nil {
+		return outIdx, retErr
+	}
+	if a.written >= a.origSize && a.verifyCRC && !a.crcVerified {
+		a.crcVerified = true
+		if a.curCRC != a.wantCRC {
+			return outIdx, fmt.Errorf("%w: arj CRC-32 mismatch (expected %08X, got %08X)", vfs.ErrCorruptArchive, a.wantCRC, a.curCRC)
+		}
 	}
 	if outIdx == 0 && a.written >= a.origSize {
 		return 0, io.EOF
@@ -712,80 +1337,368 @@ func (a *arjHuffReader) Read(p []byte) (int, error) {
 	return outIdx, nil
 }
 
+func (a *arjHuffReader) decodeAll(out []byte) error {
+	maxOut := len(out)
+	outIdx := 0
+	bitBuf := a.bitBuf
+	bitCnt := a.bitCnt
+	inPos := a.inPos
+	inEnd := a.inEnd
+	inBuf := &a.inBuf
+	blockRem := a.blockRem
+	cTree := &a.cTree
+	pTree := &a.pTree
+
+	for outIdx < maxOut {
+		if blockRem <= 0 {
+			a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+			if err := a.nextBlock(); err != nil {
+				return err
+			}
+			bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+			blockRem = a.blockRem
+			if blockRem <= 0 {
+				return io.ErrUnexpectedEOF
+			}
+		}
+		blockRem--
+
+		var sym uint16
+		if cTree.isConst {
+			sym = cTree.constSym
+		} else {
+			if bitCnt < arjHuffMax {
+				if bitCnt <= 32 && inPos+4 <= inEnd {
+					v := binary.BigEndian.Uint32(inBuf[inPos : inPos+4])
+					bitBuf |= uint64(v) << (32 - bitCnt)
+					inPos += 4
+					bitCnt += 32
+				} else {
+					a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+					a.refillBits(arjHuffMax)
+					bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+					if bitCnt == 0 {
+						return io.ErrUnexpectedEOF
+					}
+				}
+			}
+			entry := cTree.primary[bitBuf>>(64-arjLUTBits)]
+			n := uint8(entry >> 16)
+			if n <= arjLUTBits {
+				if n == 0 || n > bitCnt {
+					return errARJInvalidCode
+				}
+				bitBuf <<= n
+				bitCnt -= n
+				sym = uint16(entry)
+			} else {
+				subBits := n - arjLUTBits
+				subOff := uint32(uint16(entry))
+				subIdx := uint32((bitBuf << arjLUTBits) >> (64 - subBits))
+				subEntry := cTree.sub[subOff+subIdx]
+				totalLen := uint8(subEntry >> 16)
+				if totalLen == 0 || totalLen > bitCnt {
+					return errARJInvalidCode
+				}
+				bitBuf <<= totalLen
+				bitCnt -= totalLen
+				sym = uint16(subEntry)
+			}
+		}
+
+		if sym < 256 {
+			out[outIdx] = byte(sym)
+			outIdx++
+			continue
+		}
+
+		matchLen := int(sym) - 256 + arjMatchThres
+		var j uint16
+		if pTree.isConst {
+			j = pTree.constSym
+		} else {
+			if bitCnt < arjHuffMax {
+				if bitCnt <= 32 && inPos+4 <= inEnd {
+					v := binary.BigEndian.Uint32(inBuf[inPos : inPos+4])
+					bitBuf |= uint64(v) << (32 - bitCnt)
+					inPos += 4
+					bitCnt += 32
+				} else {
+					a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+					a.refillBits(arjHuffMax)
+					bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+					if bitCnt == 0 {
+						return io.ErrUnexpectedEOF
+					}
+				}
+			}
+			entry := pTree.primary[bitBuf>>(64-arjLUTBits)]
+			n := uint8(entry >> 16)
+			if n <= arjLUTBits {
+				if n == 0 || n > bitCnt {
+					return errARJInvalidCode
+				}
+				bitBuf <<= n
+				bitCnt -= n
+				j = uint16(entry)
+			} else {
+				subBits := n - arjLUTBits
+				subOff := uint32(uint16(entry))
+				subIdx := uint32((bitBuf << arjLUTBits) >> (64 - subBits))
+				subEntry := pTree.sub[subOff+subIdx]
+				totalLen := uint8(subEntry >> 16)
+				if totalLen == 0 || totalLen > bitCnt {
+					return errARJInvalidCode
+				}
+				bitBuf <<= totalLen
+				bitCnt -= totalLen
+				j = uint16(subEntry)
+			}
+		}
+
+		var dist int
+		if j <= 1 {
+			dist = int(j)
+		} else {
+			eb := uint8(j - 1)
+			if bitCnt < eb {
+				if bitCnt <= 32 && inPos+4 <= inEnd {
+					v := binary.BigEndian.Uint32(inBuf[inPos : inPos+4])
+					bitBuf |= uint64(v) << (32 - bitCnt)
+					inPos += 4
+					bitCnt += 32
+				} else {
+					a.bitBuf, a.bitCnt, a.inPos, a.inEnd = bitBuf, bitCnt, inPos, inEnd
+					a.refillBits(eb)
+					bitBuf, bitCnt, inPos, inEnd = a.bitBuf, a.bitCnt, a.inPos, a.inEnd
+				}
+			}
+			extra := uint32(bitBuf >> (64 - eb))
+			if eb <= bitCnt {
+				bitBuf <<= eb
+				bitCnt -= eb
+			} else {
+				bitBuf = 0
+				bitCnt = 0
+			}
+			dist = (1 << eb) | int(extra)
+		}
+
+		n := min(matchLen, maxOut-outIdx)
+		off := outIdx - dist - 1
+		if off < 0 {
+			zeros := min(n, -off)
+			clear(out[outIdx : outIdx+zeros])
+			outIdx += zeros
+			n -= zeros
+			off = 0
+		}
+		if n > 0 {
+			if dist == 0 {
+				b := out[outIdx-1]
+				dst := out[outIdx : outIdx+n]
+				for i := range dst {
+					dst[i] = b
+				}
+			} else if dist+1 >= n {
+				copy(out[outIdx:outIdx+n], out[off:off+n])
+			} else {
+				for i := 0; i < n; i++ {
+					out[outIdx+i] = out[off+i]
+				}
+			}
+			outIdx += n
+		}
+	}
+	return nil
+}
+
+var arjM4DecPool = sync.Pool{
+	New: func() any {
+		return new(arjMethod4Reader)
+	},
+}
+
 type arjMethod4Reader struct {
-	br       *bitReaderMSB
-	origSize int64
-	written  int64
-	ring     []byte
-	ringPos  int
-	copyRem  int
-	copyOff  int
+	arjMSBInput
+	closed      bool
+	origSize    int64
+	written     int64
+	ring        [arjDicSize]byte
+	ringPos     int
+	copyRem     int
+	copyOff     int
+	verifyCRC   bool
+	crcVerified bool
+	wantCRC     uint32
+	curCRC      uint32
 }
 
 func newARJMethod4Reader(r io.Reader, origSize int64) *arjMethod4Reader {
-	return &arjMethod4Reader{
-		br:       newBitReaderMSB(r),
-		origSize: origSize,
-		ring:     make([]byte, arjDicSize),
+	return acquireARJMethod4Reader(r, nil, 0, 0, origSize, false, 0)
+}
+
+func acquireARJMethod4ReaderAt(ra io.ReaderAt, off, compSize, origSize int64, verifyCRC bool, wantCRC uint32) *arjMethod4Reader {
+	return acquireARJMethod4Reader(nil, ra, off, compSize, origSize, verifyCRC, wantCRC)
+}
+
+func acquireARJMethod4Reader(r io.Reader, ra io.ReaderAt, off, compSize, origSize int64, verifyCRC bool, wantCRC uint32) *arjMethod4Reader {
+	a := arjM4DecPool.Get().(*arjMethod4Reader)
+	a.arjMSBInput.reset(r, ra, off, compSize)
+	a.closed = false
+	a.origSize = origSize
+	a.written = 0
+	a.ringPos = 0
+	a.copyRem = 0
+	a.copyOff = 0
+	a.verifyCRC = verifyCRC
+	a.crcVerified = false
+	a.wantCRC = wantCRC
+	a.curCRC = 0
+	clear(a.ring[:])
+	return a
+}
+
+func (a *arjMethod4Reader) Close() error {
+	if !a.closed {
+		a.closed = true
+		a.r = nil
+		a.ra = nil
+		arjM4DecPool.Put(a)
 	}
+	return nil
 }
 
 func (a *arjMethod4Reader) decodeLen() int {
 	width := uint8(0)
-	for width < 7 && a.br.readBits(1) != 0 {
+	for width < 7 && a.readBits(1) != 0 {
 		width++
 	}
 	if width == 0 {
 		return 0
 	}
-	return ((1 << width) - 1) + int(a.br.readBits(width))
+	return ((1 << width) - 1) + int(a.readBits(width))
 }
 
 func (a *arjMethod4Reader) decodePtr() int {
 	width := uint8(0)
-	for width < 4 && a.br.readBits(1) != 0 {
+	for width < 4 && a.readBits(1) != 0 {
 		width++
 	}
-	return (((1 << width) - 1) << 9) + int(a.br.readBits(width+9))
+	return (((1 << width) - 1) << 9) + int(a.readBits(width+9))
 }
 
 func (a *arjMethod4Reader) Read(p []byte) (int, error) {
 	if a.written >= a.origSize {
+		if a.verifyCRC && !a.crcVerified {
+			a.crcVerified = true
+			if a.curCRC != a.wantCRC {
+				return 0, fmt.Errorf("%w: arj CRC-32 mismatch (expected %08X, got %08X)", vfs.ErrCorruptArchive, a.wantCRC, a.curCRC)
+			}
+		}
 		return 0, io.EOF
 	}
+	maxOut := len(p)
+	if rem := a.origSize - a.written; int64(maxOut) > rem {
+		maxOut = int(rem)
+	}
 	outIdx := 0
-	for outIdx < len(p) && a.written < a.origSize {
-		if a.copyRem > 0 {
-			b := a.ring[a.copyOff&arjDicMask]
-			a.copyOff++
-			a.copyRem--
-			a.ring[a.ringPos&arjDicMask] = b
-			a.ringPos++
-			p[outIdx] = b
-			outIdx++
-			a.written++
-			continue
-		}
-		if a.br.eof {
-			break
+	if a.copyRem > 0 {
+		n := min(a.copyRem, maxOut)
+		copyARJMatchToSlice(p[:n], &a.ring, a.ringPos, a.copyOff, n)
+		a.ringPos += n
+		outIdx += n
+		a.copyOff = (a.copyOff + n) & arjDicMask
+		a.copyRem -= n
+	}
+	for outIdx < maxOut {
+		if a.bitCnt == 0 {
+			a.refillBits(16)
+			if a.bitCnt == 0 {
+				break
+			}
 		}
 		c := a.decodeLen()
 		if c == 0 {
-			b := byte(a.br.readBits(8))
+			b := byte(a.readBits(8))
 			a.ring[a.ringPos&arjDicMask] = b
 			a.ringPos++
 			p[outIdx] = b
 			outIdx++
-			a.written++
 			continue
 		}
 		matchLen := c + 2
 		dist := a.decodePtr()
-		a.copyOff = (a.ringPos - dist - 1) & arjDicMask
-		a.copyRem = matchLen
+		copyOff := (a.ringPos - dist - 1) & arjDicMask
+		n := min(matchLen, maxOut-outIdx)
+		copyARJMatchToSlice(p[outIdx:outIdx+n], &a.ring, a.ringPos, copyOff, n)
+		a.ringPos += n
+		outIdx += n
+		if n < matchLen {
+			a.copyOff = (copyOff + n) & arjDicMask
+			a.copyRem = matchLen - n
+			break
+		}
+	}
+	a.written += int64(outIdx)
+	if outIdx > 0 && a.verifyCRC {
+		a.curCRC = crc32.Update(a.curCRC, crc32.IEEETable, p[:outIdx])
+	}
+	if a.written >= a.origSize && a.verifyCRC && !a.crcVerified {
+		a.crcVerified = true
+		if a.curCRC != a.wantCRC {
+			return outIdx, fmt.Errorf("%w: arj CRC-32 mismatch (expected %08X, got %08X)", vfs.ErrCorruptArchive, a.wantCRC, a.curCRC)
+		}
 	}
 	if outIdx == 0 && a.written >= a.origSize {
 		return 0, io.EOF
 	}
 	return outIdx, nil
+}
+
+func (a *arjMethod4Reader) decodeAll(out []byte) error {
+	maxOut := len(out)
+	outIdx := 0
+	for outIdx < maxOut {
+		if a.bitCnt == 0 {
+			a.refillBits(16)
+			if a.bitCnt == 0 {
+				return io.ErrUnexpectedEOF
+			}
+		}
+		c := a.decodeLen()
+		if c == 0 {
+			out[outIdx] = byte(a.readBits(8))
+			outIdx++
+			continue
+		}
+		matchLen := c + 2
+		dist := a.decodePtr()
+		n := min(matchLen, maxOut-outIdx)
+		off := outIdx - dist - 1
+		if off < 0 {
+			zeros := min(n, -off)
+			clear(out[outIdx : outIdx+zeros])
+			outIdx += zeros
+			n -= zeros
+			off = 0
+		}
+		if n > 0 {
+			if dist == 0 {
+				b := out[outIdx-1]
+				dst := out[outIdx : outIdx+n]
+				for i := range dst {
+					dst[i] = b
+				}
+			} else if dist+1 >= n {
+				copy(out[outIdx:outIdx+n], out[off:off+n])
+			} else {
+				for i := 0; i < n; i++ {
+					out[outIdx+i] = out[off+i]
+				}
+			}
+			outIdx += n
+		}
+	}
+	return nil
 }

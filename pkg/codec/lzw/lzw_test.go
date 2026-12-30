@@ -6,7 +6,10 @@ package lzw
 import (
 	"bytes"
 	"io"
+	"os/exec"
 	"testing"
+
+	"github.com/scriptk1d/packvector/pkg/codec"
 )
 
 func TestUnixZDecoderBlockMode(t *testing.T) {
@@ -303,5 +306,240 @@ func TestUnixZDecoderClearCodeAndGzipInterop(t *testing.T) {
 		if !bytes.Equal(got, src) {
 			t.Fatalf("interval %d mismatch: got %d bytes, want %d bytes", interval, len(got), len(src))
 		}
+	}
+}
+
+func TestUnixZWriterEmptyAndSmallInputs(t *testing.T) {
+	sc, ok := codec.Get("compress")
+	if !ok || sc.ID() != "compress" {
+		t.Fatalf("compress codec not registered: ok=%v", ok)
+	}
+	if _, err := sc.NewWriter(nil, codec.Options{}); err == nil {
+		t.Fatal("expected error for nil writer")
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty", data: nil},
+		{name: "single_byte", data: []byte{'Z'}},
+		{name: "two_bytes", data: []byte{0x00, 0xff}},
+		{name: "ababab", data: []byte("ABABAB")},
+		{name: "utf8_escaped", data: []byte("prefix-\u4e2d\u6587-suffix")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w, err := sc.NewWriter(&buf, codec.Options{Level: 6})
+			if err != nil {
+				t.Fatalf("NewWriter: %v", err)
+			}
+			if _, err := w.Write(nil); err != nil {
+				t.Fatalf("Write(nil): %v", err)
+			}
+			if len(tc.data) > 0 {
+				if n, err := w.Write(tc.data); err != nil || n != len(tc.data) {
+					t.Fatalf("Write: n=%d err=%v", n, err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			// Double close must be idempotent, and write after close must error.
+			if err := w.Close(); err != nil {
+				t.Fatalf("second Close: %v", err)
+			}
+			if _, err := w.Write([]byte("x")); err == nil {
+				t.Fatal("expected error on write after close")
+			}
+
+			raw := buf.Bytes()
+			if len(raw) < 3 || raw[0] != 0x1F || raw[1] != 0x9D || raw[2] != 0x90 {
+				t.Fatalf("unexpected .Z header: %x", raw[:min(3, len(raw))])
+			}
+			if !sc.MatchMagic(raw) {
+				t.Fatal("MatchMagic returned false on encoded .Z stream")
+			}
+
+			// Verify byte-by-byte streaming produces exact identical output.
+			var byteByByte bytes.Buffer
+			wb, err := sc.NewWriter(&byteByByte, codec.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.data {
+				if _, err := wb.Write(tc.data[i : i+1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := wb.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(byteByByte.Bytes(), raw) {
+				t.Fatalf("chunked write mismatch: single=%x chunked=%x", raw, byteByByte.Bytes())
+			}
+
+			// Round-trip through unixZReader.
+			rc, err := sc.NewReader(bytes.NewReader(raw), 1)
+			if err != nil {
+				t.Fatalf("NewReader: %v", err)
+			}
+			got, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if !bytes.Equal(got, tc.data) {
+				t.Fatalf("round-trip mismatch: got %x want %x", got, tc.data)
+			}
+		})
+	}
+}
+
+func TestUnixZWriterRoundTripAndClearAdaptation(t *testing.T) {
+	drv := Driver{}
+
+	// 1. Highly compressible payload across bit-width bumps (9..16 bits).
+	compressible := bytes.Repeat([]byte("PackVector-Unix-Compress-LZC-BlockMode-9-to-16-bit-Test-Line\n"), 4000)
+
+	// 2. High-entropy 384 KiB payload forcing full 65,536-entry dictionary and adaptive CLEAR.
+	highEntropy := make([]byte, 384<<10)
+	x := uint64(0x9e3779b97f4a7c15)
+	for i := range highEntropy {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		highEntropy[i] = byte(x)
+	}
+
+	// 3. Regime-switching payload: random prefix (saturates 16-bit table) -> repetitive suffix -> random tail.
+	var mixed bytes.Buffer
+	mixed.Write(highEntropy[:220<<10])
+	mixed.Write(bytes.Repeat([]byte("REGIME_SHIFT_COMPRESSIBLE_SEGMENT_0123456789ABCDEF\n"), 3000))
+	mixed.Write(highEntropy[220<<10:])
+	mixed.Write(bytes.Repeat([]byte{0xAA, 0x55}, 12000))
+
+	tests := []struct {
+		name      string
+		payload   []byte
+		checkComp bool
+	}{
+		{name: "compressible", payload: compressible, checkComp: true},
+		{name: "high_entropy_384k", payload: highEntropy, checkComp: false},
+		{name: "regime_switch_clear", payload: mixed.Bytes(), checkComp: false},
+	}
+
+	gzipPath, gzipErr := exec.LookPath("gzip")
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			w, err := drv.NewWriter(&out, codec.Options{Level: 9})
+			if err != nil {
+				t.Fatalf("NewWriter: %v", err)
+			}
+			// Feed in varied chunk sizes to verify streaming boundaries.
+			for pos := 0; pos < len(tc.payload); {
+				step := min(len(tc.payload)-pos, 4093)
+				n, wErr := w.Write(tc.payload[pos : pos+step])
+				if wErr != nil || n != step {
+					t.Fatalf("Write at %d: n=%d err=%v", pos, n, wErr)
+				}
+				pos += step
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			encoded := out.Bytes()
+			if len(encoded) < 3 || encoded[0] != 0x1F || encoded[1] != 0x9D || encoded[2] != 0x90 {
+				t.Fatalf("invalid header: %x", encoded[:min(3, len(encoded))])
+			}
+			if tc.checkComp && len(encoded) >= len(tc.payload)/2 {
+				t.Fatalf("expected strong LZW compression: raw=%d encoded=%d", len(tc.payload), len(encoded))
+			}
+
+			rc, err := drv.NewReader(bytes.NewReader(encoded), 1)
+			if err != nil {
+				t.Fatalf("NewReader: %v", err)
+			}
+			got, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if !bytes.Equal(got, tc.payload) {
+				t.Fatalf("decoded mismatch: got %d bytes, want %d bytes", len(got), len(tc.payload))
+			}
+
+			if gzipErr == nil {
+				cmd := exec.Command(gzipPath, "-dc")
+				cmd.Stdin = bytes.NewReader(encoded)
+				var gzOut, gzErrBuf bytes.Buffer
+				cmd.Stdout = &gzOut
+				cmd.Stderr = &gzErrBuf
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("system gzip -dc failed: %v (%s)", err, gzErrBuf.String())
+				}
+				if !bytes.Equal(gzOut.Bytes(), tc.payload) {
+					t.Fatalf("system gzip -dc payload mismatch: got %d bytes, want %d bytes", gzOut.Len(), len(tc.payload))
+				}
+			}
+		})
+	}
+}
+
+func TestUnixZWriterAdaptiveClearVerification(t *testing.T) {
+	highEntropy := make([]byte, 220<<10)
+	x := uint64(0xdeadbeefcafebabe)
+	for i := range highEntropy {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		highEntropy[i] = byte(x)
+	}
+	rep := bytes.Repeat([]byte("ADAPTIVE-CLEAR-BLOCK-RESET-PATTERN-0123456789\n"), 4000) // ~184 KiB
+
+	var prefixOnly bytes.Buffer
+	w1, err := (Driver{}).NewWriter(&prefixOnly, codec.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w1.Write(highEntropy)
+	_ = w1.Close()
+
+	var withRep bytes.Buffer
+	w2, err := (Driver{}).NewWriter(&withRep, codec.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w2.Write(highEntropy)
+	_, _ = w2.Write(rep)
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	delta := withRep.Len() - prefixOnly.Len()
+	// Without CLEAR, 184 KiB of unseen patterns at 16 bits/byte would expand >250 KiB;
+	// with adaptive CLEAR resetting to 9 bits and rebuilding dictionary, delta stays tiny (<30 KiB).
+	if delta > 30<<10 {
+		t.Fatalf("expected adaptive CLEAR to compress repetitive tail efficiently, delta=%d bytes (prefix=%d total=%d)",
+			delta, prefixOnly.Len(), withRep.Len())
+	}
+
+	rc, err := (Driver{}).NewReader(bytes.NewReader(withRep.Bytes()), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(bytes.Clone(highEntropy), rep...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("round-trip mismatch: got %d want %d", len(got), len(want))
 	}
 }

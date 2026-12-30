@@ -14,9 +14,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/bits"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 
@@ -355,28 +358,126 @@ func wimMethodLabel(flags uint32, res wimResShort) string {
 	}
 }
 
-func readWIMResource(r io.ReaderAt, totalSize int64, res wimResShort, flags uint32, chunkSize int) ([]byte, error) {
+var wimBufPools [13]sync.Pool // classes 0..12 => 4 KiB .. 16 MiB
+
+func wimBufClass(n int) int {
+	if n <= (4 << 10) {
+		return 0
+	}
+	c := bits.Len(uint(n-1)) - 12
+	if c < 0 {
+		return 0
+	}
+	if c >= len(wimBufPools) {
+		return -1
+	}
+	return c
+}
+
+func getWIMBuf(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	cls := wimBufClass(n)
+	if cls < 0 {
+		return make([]byte, n)
+	}
+	capSize := (4 << 10) << uint(cls)
+	if p := wimBufPools[cls].Get(); p != nil {
+		b := *p.(*[]byte)
+		if cap(b) >= n {
+			return b[:n]
+		}
+	}
+	return make([]byte, n, capSize)
+}
+
+func putWIMBuf(b []byte) {
+	c := cap(b)
+	if c < (4<<10) || c > (16<<20) {
+		return
+	}
+	// Only return buffers with exact power-of-2 bucket capacity.
+	if c&(c-1) != 0 {
+		return
+	}
+	cls := bits.TrailingZeros(uint(c)) - 12
+	if cls >= 0 && cls < len(wimBufPools) {
+		bp := new([]byte)
+		*bp = b[:0]
+		wimBufPools[cls].Put(bp)
+	}
+}
+
+type wimPooledReadCloser struct {
+	br     bytes.Reader
+	buf    []byte
+	closed bool
+}
+
+var wimRCReaderPool = sync.Pool{
+	New: func() any {
+		return new(wimPooledReadCloser)
+	},
+}
+
+func (w *wimPooledReadCloser) Read(p []byte) (int, error) {
+	return w.br.Read(p)
+}
+
+func (w *wimPooledReadCloser) Seek(offset int64, whence int) (int64, error) {
+	return w.br.Seek(offset, whence)
+}
+
+func (w *wimPooledReadCloser) Close() error {
+	if !w.closed {
+		w.closed = true
+		w.br.Reset(nil)
+		buf := w.buf
+		w.buf = nil
+		putWIMBuf(buf)
+		wimRCReaderPool.Put(w)
+	}
+	return nil
+}
+
+func readFullAt(r io.ReaderAt, dst []byte, off int64) (int, error) {
+	read := 0
+	for read < len(dst) {
+		n, err := r.ReadAt(dst[read:], off+int64(read))
+		read += n
+		if err != nil {
+			if err == io.EOF && read == len(dst) {
+				return read, nil
+			}
+			return read, err
+		}
+		if n == 0 {
+			return read, io.ErrUnexpectedEOF
+		}
+	}
+	return read, nil
+}
+
+func readWIMResourceInto(r io.ReaderAt, totalSize int64, res wimResShort, flags uint32, chunkSize int, out []byte) error {
 	if res.origSize == 0 {
-		return nil, nil
+		return nil
 	}
 	if res.offset < 0 || res.size < 0 || res.offset+res.size > totalSize {
-		return nil, vfs.ErrCorruptArchive
+		return vfs.ErrCorruptArchive
 	}
 	if res.flags&wimResFlagComp == 0 || res.size == res.origSize {
-		buf := make([]byte, res.origSize)
-		if _, err := r.ReadAt(buf, res.offset); err != nil {
-			return nil, err
-		}
-		return buf, nil
+		_, err := readFullAt(r, out, res.offset)
+		return err
 	}
-
-	raw := make([]byte, res.size)
-	if _, err := r.ReadAt(raw, res.offset); err != nil {
-		return nil, err
-	}
-
 	if flags&wimFlagLZMS != 0 {
-		return nil, fmt.Errorf("wim: LZMS solid stream compression requires non-solid WIM conversion")
+		return fmt.Errorf("wim: LZMS solid stream compression requires non-solid WIM conversion")
+	}
+
+	raw := getWIMBuf(int(res.size))
+	defer putWIMBuf(raw)
+	if _, err := readFullAt(r, raw, res.offset); err != nil {
+		return err
 	}
 
 	numChunks := int((res.origSize + int64(chunkSize) - 1) / int64(chunkSize))
@@ -386,11 +487,23 @@ func readWIMResource(r io.ReaderAt, totalSize int64, res wimResShort, flags uint
 	}
 	tableLen := (numChunks - 1) * entrySize
 	if tableLen > len(raw) {
-		return nil, vfs.ErrCorruptArchive
+		return vfs.ErrCorruptArchive
 	}
 
-	offsets := make([]int64, numChunks+1)
-	offsets[0] = int64(tableLen)
+	isXPRESS := flags&wimFlagXPRESS != 0 || flags&wimFlagXPRESS2 != 0
+	isLZX := flags&wimFlagLZX != 0
+	if !isXPRESS && !isLZX {
+		return fmt.Errorf("wim: unknown compression flags %#x", flags)
+	}
+
+	var stackOffs [65]int
+	var offsets []int
+	if numChunks+1 <= len(stackOffs) {
+		offsets = stackOffs[:numChunks+1]
+	} else {
+		offsets = make([]int, numChunks+1)
+	}
+	offsets[0] = tableLen
 	for i := range numChunks - 1 {
 		var endOff int64
 		if entrySize == 4 {
@@ -398,44 +511,104 @@ func readWIMResource(r io.ReaderAt, totalSize int64, res wimResShort, flags uint
 		} else {
 			endOff = int64(binary.LittleEndian.Uint64(raw[i*8 : i*8+8]))
 		}
-		offsets[i+1] = int64(tableLen) + endOff
+		offsets[i+1] = tableLen + int(endOff)
 	}
-	offsets[numChunks] = int64(len(raw))
+	offsets[numChunks] = len(raw)
 
-	out := make([]byte, 0, res.origSize)
+	// Validate chunk spans before decoding.
 	for i := range numChunks {
 		start := offsets[i]
 		end := offsets[i+1]
-		if start < int64(tableLen) || end < start || end > int64(len(raw)) {
-			return nil, vfs.ErrCorruptArchive
+		if start < tableLen || end < start || end > len(raw) {
+			return vfs.ErrCorruptArchive
 		}
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if isXPRESS && numChunks >= 32 && workers > 1 {
+		workerCount := min(workers, numChunks)
+		var next atomic.Int64
+		var errOnce sync.Once
+		var firstErr error
+		var wg sync.WaitGroup
+		wg.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer wg.Done()
+				st := getXpressDecodeState()
+				defer putXpressDecodeState(st)
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= numChunks {
+						return
+					}
+					start := offsets[i]
+					end := offsets[i+1]
+					outOff := i * chunkSize
+					wantLen := chunkSize
+					if i == numChunks-1 {
+						wantLen = int(res.origSize - int64(i)*int64(chunkSize))
+					}
+					chunkRaw := raw[start:end]
+					dst := out[outOff : outOff+wantLen]
+					if len(chunkRaw) == wantLen {
+						copy(dst, chunkRaw)
+						continue
+					}
+					if err := decompressXPRESSInto(dst, chunkRaw, st); err != nil {
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return firstErr
+	}
+
+	var st *xpressDecodeState
+	if isXPRESS {
+		st = getXpressDecodeState()
+		defer putXpressDecodeState(st)
+	}
+	outOff := 0
+	for i := range numChunks {
+		start := offsets[i]
+		end := offsets[i+1]
 		wantLen := chunkSize
 		if i == numChunks-1 {
-			rem := int(res.origSize - int64(i)*int64(chunkSize))
-			wantLen = rem
+			wantLen = int(res.origSize - int64(i)*int64(chunkSize))
 		}
 		chunkRaw := raw[start:end]
+		dst := out[outOff : outOff+wantLen]
 		if len(chunkRaw) == wantLen {
-			out = append(out, chunkRaw...)
+			copy(dst, chunkRaw)
+			outOff += wantLen
 			continue
 		}
+		if isLZX {
+			dec, err := decompressLZXChunk(chunkRaw, wantLen)
+			if err != nil {
+				return err
+			}
+			copy(dst, dec)
+		} else {
+			if err := decompressXPRESSInto(dst, chunkRaw, st); err != nil {
+				return err
+			}
+		}
+		outOff += wantLen
+	}
+	return nil
+}
 
-		var (
-			dec []byte
-			err error
-		)
-		switch {
-		case flags&wimFlagLZX != 0:
-			dec, err = decompressLZXChunk(chunkRaw, wantLen)
-		case flags&wimFlagXPRESS != 0 || flags&wimFlagXPRESS2 != 0:
-			dec, err = decompressXPRESS(chunkRaw, wantLen)
-		default:
-			return nil, fmt.Errorf("wim: unknown compression flags %#x", flags)
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, dec...)
+func readWIMResource(r io.ReaderAt, totalSize int64, res wimResShort, flags uint32, chunkSize int) ([]byte, error) {
+	if res.origSize == 0 {
+		return nil, nil
+	}
+	out := make([]byte, res.origSize)
+	if err := readWIMResourceInto(r, totalSize, res, flags, chunkSize, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -479,16 +652,28 @@ func (wr *wimReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadClos
 	if int(id) >= len(wr.entries) {
 		return nil, vfs.ErrEntryNotFound
 	}
-	e := wr.entries[id]
+	e := &wr.entries[id]
 	if e.IsDir() || e.UncompressedSize == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	res := wr.locs[id]
-	data, err := readWIMResource(wr.r, wr.size, res, wr.flags, wr.chunkSize)
-	if err != nil {
+	if res.origSize == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	out := getWIMBuf(int(res.origSize))
+	if err := readWIMResourceInto(wr.r, wr.size, res, wr.flags, wr.chunkSize, out); err != nil {
+		putWIMBuf(out)
 		return nil, err
 	}
-	return io.NopCloser(bytes.NewReader(data)), nil
+	rc := wimRCReaderPool.Get().(*wimPooledReadCloser)
+	rc.buf = out
+	rc.closed = false
+	rc.br.Reset(out)
+	return rc, nil
+}
+
+type bufferedEntrySink interface {
+	ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry, payload []byte) error
 }
 
 func (wr *wimReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
@@ -498,6 +683,8 @@ func (wr *wimReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, si
 			targets[i] = vfs.EntryID(i)
 		}
 	}
+
+	var regular []vfs.EntryID
 	for _, id := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -505,24 +692,133 @@ func (wr *wimReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, si
 		if int(id) >= len(wr.entries) {
 			continue
 		}
-		entry := wr.entries[id]
+		entry := &wr.entries[id]
 		if entry.IsDir() {
-			if err := sink.ConsumeEntry(ctx, &entry, nil); err != nil {
+			if err := sink.ConsumeEntry(ctx, entry, nil); err != nil {
 				return err
 			}
 			continue
 		}
-		rc, err := wr.OpenEntry(ctx, id)
-		if err != nil {
-			return err
-		}
-		err = sink.ConsumeEntry(ctx, &entry, rc)
-		_ = rc.Close()
-		if err != nil {
-			return err
-		}
+		regular = append(regular, id)
 	}
-	return nil
+	if len(regular) == 0 {
+		return nil
+	}
+
+	bsink, hasBufSink := sink.(bufferedEntrySink)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+
+	if !sink.ThreadSafe() || len(regular) == 1 || workers == 1 {
+		var br bytes.Reader
+		for _, id := range regular {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			entry := &wr.entries[id]
+			res := wr.locs[id]
+			if res.origSize == 0 {
+				if hasBufSink {
+					if err := bsink.ConsumeBufferedEntry(ctx, entry, nil); err != nil {
+						return err
+					}
+				} else {
+					br.Reset(nil)
+					if err := sink.ConsumeEntry(ctx, entry, &br); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			out := getWIMBuf(int(res.origSize))
+			err := readWIMResourceInto(wr.r, wr.size, res, wr.flags, wr.chunkSize, out)
+			if err == nil {
+				if hasBufSink {
+					err = bsink.ConsumeBufferedEntry(ctx, entry, out)
+				} else {
+					br.Reset(out)
+					err = sink.ConsumeEntry(ctx, entry, &br)
+				}
+			}
+			putWIMBuf(out)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	workerCount := min(workers, len(regular))
+	var next atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel(err)
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer wg.Done()
+			var br bytes.Reader
+			for {
+				if runCtx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(regular) {
+					return
+				}
+				id := regular[i]
+				entry := &wr.entries[id]
+				res := wr.locs[id]
+				if res.origSize == 0 {
+					if hasBufSink {
+						if err := bsink.ConsumeBufferedEntry(runCtx, entry, nil); err != nil {
+							recordErr(err)
+							return
+						}
+					} else {
+						br.Reset(nil)
+						if err := sink.ConsumeEntry(runCtx, entry, &br); err != nil {
+							recordErr(err)
+							return
+						}
+					}
+					continue
+				}
+				out := getWIMBuf(int(res.origSize))
+				err := readWIMResourceInto(wr.r, wr.size, res, wr.flags, wr.chunkSize, out)
+				if err != nil {
+					putWIMBuf(out)
+					recordErr(err)
+					return
+				}
+				if hasBufSink {
+					err = bsink.ConsumeBufferedEntry(runCtx, entry, out)
+				} else {
+					br.Reset(out)
+					err = sink.ConsumeEntry(runCtx, entry, &br)
+				}
+				putWIMBuf(out)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func (Driver) WriterCaps() (vfs.WriterCaps, bool) {

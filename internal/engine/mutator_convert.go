@@ -72,7 +72,9 @@ func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 	lowerDisk := strings.ToLower(diskPath)
 	switch {
 	case strings.HasSuffix(lowerDisk, ".tar.z") || strings.HasSuffix(lowerDisk, ".taz"):
-		return "tar", vfs.WriteOptions{CodecID: "lzw"}
+		return "tar", vfs.WriteOptions{CodecID: "compress"}
+	case strings.HasSuffix(lowerDisk, ".tar.lzma") || strings.HasSuffix(lowerDisk, ".tlz"):
+		return "tar", vfs.WriteOptions{CodecID: "lzma", Level: 5}
 	case fid == "zip":
 		codec := "deflate"
 		for i := range min(len(entries), 64) {
@@ -150,6 +152,83 @@ func inferRewriteFormat(diskPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 		return "cab", vfs.WriteOptions{CodecID: codec, Level: lvl}
 	case fid == "iso":
 		return "iso", vfs.WriteOptions{}
+	case fid == "udf":
+		return "udf", vfs.WriteOptions{}
+	case fid == "xar":
+		codec, lvl := "zlib", 6
+		for i := range min(len(entries), 32) {
+			m := strings.ToLower(entries[i].Method)
+			switch {
+			case strings.Contains(m, "xz"):
+				codec, lvl = "xz", 5
+			case strings.Contains(m, "bzip2"):
+				codec, lvl = "bzip2", 5
+			case strings.Contains(m, "store") || strings.Contains(m, "none"):
+				codec, lvl = "store", 0
+			}
+			if codec != "zlib" {
+				break
+			}
+		}
+		return "xar", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "deb":
+		codec, lvl := "zstd", 3
+		for i := range min(len(entries), 32) {
+			m := strings.ToLower(entries[i].Method)
+			switch {
+			case strings.Contains(m, "gzip"):
+				codec, lvl = "gzip", 5
+			case strings.Contains(m, "xz"):
+				codec, lvl = "xz", 5
+			case strings.Contains(m, "store") || strings.Contains(m, "none"):
+				codec, lvl = "store", 0
+			}
+			if codec != "zstd" {
+				break
+			}
+		}
+		return "deb", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "lzh":
+		codec, lvl := "", 5
+		for i := range min(len(entries), 32) {
+			m := strings.ToLower(entries[i].Method)
+			if strings.Contains(m, "lh0") || strings.Contains(m, "store") {
+				codec, lvl = "store", 0
+				break
+			}
+		}
+		return "lzh", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "arj":
+		codec, lvl := "", 5
+		for i := range min(len(entries), 32) {
+			m := strings.ToLower(entries[i].Method)
+			if strings.Contains(m, "m0") || strings.Contains(m, "store") {
+				codec, lvl = "store", 0
+				break
+			}
+		}
+		return "arj", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "squashfs":
+		codec, lvl := "gzip", 5
+		for i := range min(len(entries), 32) {
+			m := strings.ToLower(entries[i].Method)
+			switch {
+			case strings.Contains(m, "zstd"):
+				codec, lvl = "zstd", 5
+			case strings.Contains(m, "xz"):
+				codec, lvl = "xz", 5
+			case strings.Contains(m, "lz4"):
+				codec, lvl = "lz4", 5
+			case strings.Contains(m, "store") || strings.Contains(m, "none"):
+				codec, lvl = "store", 0
+			}
+			if codec != "gzip" {
+				break
+			}
+		}
+		return "squashfs", vfs.WriteOptions{CodecID: codec, Level: lvl}
+	case fid == "cfb", fid == "erofs", fid == "ext4", fid == "fat", fid == "exfat", fid == "hfsplus":
+		return fid, vfs.WriteOptions{}
 	case fid == "tar":
 		return "tar", vfs.WriteOptions{}
 	case strings.HasPrefix(fid, "tar."):
@@ -586,10 +665,46 @@ type streamRewriteSink struct {
 	lastEmitNs   atomic.Int64
 	tel          *Telemetry
 	onProg       LoadProgressFunc
+	copyBuf      []byte
 	mu           sync.Mutex
 }
 
 func (s *streamRewriteSink) ThreadSafe() bool { return false }
+
+func (s *streamRewriteSink) close() {
+	if s.copyBuf != nil {
+		vfs.PutLargeBuf(s.copyBuf)
+		s.copyBuf = nil
+	}
+}
+
+func copyBufferDirect(dst io.Writer, src io.Reader, buf []byte) (int64, error) {
+	var total int64
+	for {
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			for off := 0; off < n; {
+				nw, wErr := dst.Write(buf[off:n])
+				if nw > 0 {
+					off += nw
+					total += int64(nw)
+				}
+				if wErr != nil {
+					return total, wErr
+				}
+				if nw == 0 {
+					return total, io.ErrShortWrite
+				}
+			}
+		}
+		if rErr == io.EOF {
+			return total, nil
+		}
+		if rErr != nil {
+			return total, rErr
+		}
+	}
+}
 
 func (s *streamRewriteSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
@@ -609,9 +724,10 @@ func (s *streamRewriteSink) ConsumeEntry(ctx context.Context, entry *vfs.Entry, 
 	}
 	var copied int64
 	if r != nil && !entry.IsDir() && !entry.IsSymlink() && !entry.IsHardlink() {
-		buf := vfs.GetLargeBuf()
-		n, cpErr := io.CopyBuffer(ew, r, buf)
-		vfs.PutLargeBuf(buf)
+		if s.copyBuf == nil {
+			s.copyBuf = vfs.GetLargeBuf()
+		}
+		n, cpErr := copyBufferDirect(ew, r, s.copyBuf)
 		copied = n
 		if cpErr != nil {
 			_ = ew.Close()

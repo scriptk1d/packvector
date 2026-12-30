@@ -626,3 +626,231 @@ func TestByteHistogram256UniformRunsAndPeakWindowEntropy(t *testing.T) {
 		t.Fatalf("PeakWindowEntropy short slice mismatch: got %f want %f", got, want)
 	}
 }
+
+func TestAllKernelsLengthsUpTo65539AndUnalignedOffsets(t *testing.T) {
+	lengths := make([]int, 0, 400)
+	for n := 0; n <= 260; n++ {
+		lengths = append(lengths, n)
+	}
+	for p := 512; p <= 65536; p *= 2 {
+		for d := -33; d <= 33; d += 16 {
+			lengths = append(lengths, p+d, p+d+1)
+		}
+		lengths = append(lengths, p-1, p, p+1, p+3)
+	}
+	for n := 65500; n <= 65539; n++ {
+		lengths = append(lengths, n)
+	}
+
+	const canary = 0xA5
+	low, high := BuildGF256Tables(0x5b)
+	offsets := []int{0, 1, 7}
+
+	// Preallocate backing buffers once for fast unaligned sub-slice testing.
+	const maxBuf = 65539 + 64
+	srcBacking := make([]byte, maxBuf)
+	bBacking := make([]byte, maxBuf)
+	dstBacking := make([]byte, maxBuf)
+	zeroBacking := make([]byte, maxBuf)
+	asciiBacking := make([]byte, maxBuf)
+	for i := range maxBuf {
+		srcBacking[i] = byte((i*47 + 19) & 0xff)
+		if srcBacking[i] == 0 {
+			srcBacking[i] = 1
+		}
+		bBacking[i] = byte((i*83 + 7) & 0xff)
+		asciiBacking[i] = ' ' + byte(i%95)
+	}
+
+	for _, off := range offsets {
+		for _, n := range lengths {
+			src := srcBacking[off : off+n]
+			b := bBacking[off : off+n]
+			ascii := asciiBacking[off : off+n]
+
+			// Guard sentinel bytes around dst slice [off : off+n].
+			copy(dstBacking[off:off+n], b)
+			if off > 0 {
+				dstBacking[off-1] = canary
+			}
+			dstBacking[off+n] = canary
+
+			gotAdd := dstBacking[off : off+n]
+			wantAdd := bytes.Clone(b)
+			MulAddGF256(gotAdd, src, &low, &high)
+			mulAddGF256Scalar(wantAdd, src, &low, &high)
+			if !bytes.Equal(gotAdd, wantAdd) {
+				t.Fatalf("MulAddGF256 mismatch at off=%d len=%d", off, n)
+			}
+			if (off > 0 && dstBacking[off-1] != canary) || dstBacking[off+n] != canary {
+				t.Fatalf("MulAddGF256 canary overwrite at off=%d len=%d", off, n)
+			}
+
+			// MulGF256
+			if off > 0 {
+				dstBacking[off-1] = canary
+			}
+			dstBacking[off+n] = canary
+			gotMul := dstBacking[off : off+n]
+			wantMul := make([]byte, n)
+			MulGF256(gotMul, src, &low, &high)
+			mulGF256Scalar(wantMul, src, &low, &high)
+			if !bytes.Equal(gotMul, wantMul) {
+				t.Fatalf("MulGF256 mismatch at off=%d len=%d", off, n)
+			}
+			if (off > 0 && dstBacking[off-1] != canary) || dstBacking[off+n] != canary {
+				t.Fatalf("MulGF256 canary overwrite at off=%d len=%d", off, n)
+			}
+
+			// XorBytes
+			gotXor := dstBacking[off : off+n]
+			wantXor := make([]byte, n)
+			XorBytes(gotXor, src, b)
+			xorBytesScalar(wantXor, src, b)
+			if !bytes.Equal(gotXor, wantXor) {
+				t.Fatalf("XorBytes mismatch at off=%d len=%d", off, n)
+			}
+			if (off > 0 && dstBacking[off-1] != canary) || dstBacking[off+n] != canary {
+				t.Fatalf("XorBytes canary overwrite at off=%d len=%d", off, n)
+			}
+
+			// ToLowerASCII
+			gotLower := dstBacking[off : off+n]
+			wantLower := make([]byte, n)
+			ToLowerASCII(gotLower, src)
+			toLowerASCIIScalar(wantLower, src)
+			if !bytes.Equal(gotLower, wantLower) {
+				t.Fatalf("ToLowerASCII mismatch at off=%d len=%d", off, n)
+			}
+			if (off > 0 && dstBacking[off-1] != canary) || dstBacking[off+n] != canary {
+				t.Fatalf("ToLowerASCII canary overwrite at off=%d len=%d", off, n)
+			}
+
+			// HasZeroByte (non-zero full scan, then tail zero)
+			if HasZeroByte(src) {
+				t.Fatalf("HasZeroByte false positive at off=%d len=%d", off, n)
+			}
+			if n > 0 {
+				saved := src[n-1]
+				src[n-1] = 0
+				if !HasZeroByte(src) {
+					t.Fatalf("HasZeroByte false negative at tail off=%d len=%d", off, n)
+				}
+				src[n-1] = saved
+			}
+
+			// IsAllZero (full zero scan, then tail non-zero)
+			z := zeroBacking[off : off+n]
+			if !IsAllZero(z) {
+				t.Fatalf("IsAllZero false negative at off=%d len=%d", off, n)
+			}
+			if n > 0 {
+				z[n-1] = 1
+				if IsAllZero(z) {
+					t.Fatalf("IsAllZero false positive at off=%d len=%d", off, n)
+				}
+				z[n-1] = 0
+			}
+
+			// CountByte, EqualPrefixLen, IsValidASCII, HasControlOrNonASCII
+			if got, want := CountByte(src, 0x2a), countByteScalar(src, 0x2a); got != want {
+				t.Fatalf("CountByte mismatch at off=%d len=%d: got %d want %d", off, n, got, want)
+			}
+			if got := EqualPrefixLen(src, src); got != n {
+				t.Fatalf("EqualPrefixLen mismatch at off=%d len=%d: got %d", off, n, got)
+			}
+			if n > 0 {
+				copy(dstBacking[off:off+n], src)
+				dstBacking[off+n-1] ^= 0x01
+				if got := EqualPrefixLen(src, dstBacking[off:off+n]); got != n-1 {
+					t.Fatalf("EqualPrefixLen tail-diff mismatch at off=%d len=%d: got %d want %d", off, n, got, n-1)
+				}
+			}
+			if !IsValidASCII(ascii) {
+				t.Fatalf("IsValidASCII false negative at off=%d len=%d", off, n)
+			}
+			if HasControlOrNonASCII(ascii) {
+				t.Fatalf("HasControlOrNonASCII false positive at off=%d len=%d", off, n)
+			}
+			if n > 0 {
+				saved := ascii[n-1]
+				ascii[n-1] = 0x80
+				if IsValidASCII(ascii) {
+					t.Fatalf("IsValidASCII false positive at tail off=%d len=%d", off, n)
+				}
+				if !HasControlOrNonASCII(ascii) {
+					t.Fatalf("HasControlOrNonASCII false negative at tail off=%d len=%d", off, n)
+				}
+				ascii[n-1] = saved
+			}
+		}
+	}
+}
+
+func TestShannonEntropyBitExactScalarOracle(t *testing.T) {
+	shannonScalar := func(data []byte) float64 {
+		if len(data) == 0 {
+			return 0
+		}
+		var counts [256]uint64
+		for _, b := range data {
+			counts[b]++
+		}
+		invN := 1.0 / float64(len(data))
+		var ent float64
+		for _, c := range counts {
+			if c == 0 {
+				continue
+			}
+			p := float64(c) * invN
+			ent -= p * math.Log2(p)
+		}
+		return ent
+	}
+
+	lengths := []int{0, 1, 2, 3, 4, 7, 15, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 257, 513, 1023, 1025, 4099, 65539}
+	for _, n := range lengths {
+		inputs := [][]byte{
+			bytes.Repeat([]byte{'A'}, n),
+			bytes.Repeat([]byte("AB"), (n/2)+1)[:n],
+			bytes.Repeat([]byte("ABCD"), (n/4)+1)[:n],
+		}
+		pseudo := make([]byte, n)
+		for i := range pseudo {
+			pseudo[i] = byte((i*73 + 19) & 0xff)
+		}
+		inputs = append(inputs, pseudo)
+
+		for idx, buf := range inputs {
+			got := ShannonEntropy(buf)
+			want := shannonScalar(buf)
+			if math.Float64bits(got) != math.Float64bits(want) {
+				t.Fatalf("ShannonEntropy not bit-exact for pattern=%d len=%d: got %v (0x%016x) want %v (0x%016x)",
+					idx, n, got, math.Float64bits(got), want, math.Float64bits(want))
+			}
+		}
+	}
+}
+
+func BenchmarkShannonEntropy_Repeated_64K(b *testing.B) {
+	data := bytes.Repeat([]byte("ABCD"), (64<<10)/4)
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for range b.N {
+		_ = ShannonEntropy(data)
+	}
+}
+
+func BenchmarkByteHistogram256_64K(b *testing.B) {
+	data := make([]byte, 64<<10)
+	for i := range data {
+		data[i] = byte((i*73 + 19) & 0xff)
+	}
+	var counts [256]uint64
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for range b.N {
+		clear(counts[:])
+		ByteHistogram256(data, &counts)
+	}
+}

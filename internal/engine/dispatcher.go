@@ -58,6 +58,7 @@ type ExtractResult struct {
 	SkippedThreats   int64
 	SkippedConflicts int64
 	BrokenFiles      int64
+	UnwrappedCount   int
 	SourceCleaned    bool
 }
 
@@ -260,12 +261,14 @@ func ExecuteExtract(ctx context.Context, r vfs.ArchiveReader, job ExtractJob) (E
 
 	wOpts := job.WriterOpts
 	origProgress := wOpts.OnProgress
-	wOpts.OnProgress = func(bytesDelta, filesDelta int64) {
-		if job.Telemetry != nil {
-			job.Telemetry.Add(bytesDelta, filesDelta)
-		}
-		if origProgress != nil {
-			origProgress(bytesDelta, filesDelta)
+	if job.Telemetry != nil || origProgress != nil {
+		wOpts.OnProgress = func(bytesDelta, filesDelta int64) {
+			if job.Telemetry != nil {
+				job.Telemetry.Add(bytesDelta, filesDelta)
+			}
+			if origProgress != nil {
+				origProgress(bytesDelta, filesDelta)
+			}
 		}
 	}
 

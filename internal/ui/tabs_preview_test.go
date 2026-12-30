@@ -221,3 +221,26 @@ func TestStep7LocalizationKeysPresentAcrossAllLocales(t *testing.T) {
 		}
 	}
 }
+
+func TestRecentAndPinnedArchivesStateAndSorting(t *testing.T) {
+	wb := ui.NewWorkbench("", ui.ViewBrowser)
+	defer wb.Close()
+
+	wb.RecordRecentArchive("/tmp/alpha.zip", "zip", 1024)
+	wb.RecordRecentArchive("/tmp/beta.7z", "7z", 2048)
+	wb.TogglePinRecentArchive("/tmp/alpha.zip")
+
+	got := wb.RecentArchives.Peek()
+	if len(got) != 2 || got[0].Path != filepath.Clean("/tmp/alpha.zip") || !got[0].Pinned {
+		t.Fatalf("expected pinned alpha.zip sorted first, got %+v", got)
+	}
+	wb.RemoveRecentArchive("/tmp/beta.7z")
+	got = wb.RecentArchives.Peek()
+	if len(got) != 1 || got[0].Path != filepath.Clean("/tmp/alpha.zip") {
+		t.Fatalf("expected alpha.zip remaining after removal, got %+v", got)
+	}
+	wb.ClearRecentArchives()
+	if len(wb.RecentArchives.Peek()) != 0 {
+		t.Fatalf("expected cleared recent list")
+	}
+}

@@ -68,10 +68,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "erofs",
+		MinLevel:       0,
+		MaxLevel:       0,
+		DefaultLevel:   0,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newEROFSWriter(ctx, w, opts)
 }
 
 func isValidEROFSSuperblock(sb []byte) bool {
@@ -236,8 +244,9 @@ func (er *erofsReader) readInode(nid uint64) (erofsInode, error) {
 		node.uid = int(binary.LittleEndian.Uint32(ext[24:28]))
 		node.gid = int(binary.LittleEndian.Uint32(ext[28:32]))
 		mtimeSec := int64(binary.LittleEndian.Uint64(ext[32:40]))
+		mtimeNsec := int64(binary.LittleEndian.Uint32(ext[40:44]))
 		if mtimeSec > 0 {
-			node.mtime = time.Unix(mtimeSec, 0).UTC()
+			node.mtime = time.Unix(mtimeSec, mtimeNsec).UTC()
 		}
 	}
 	if node.size < 0 {
@@ -429,6 +438,9 @@ func (er *erofsReader) walkDir(prefix string, nid uint64, depth int, visited map
 			}
 			if childNode.mode&0o2000 != 0 {
 				perm |= fs.ModeSetgid
+			}
+			if childNode.mode&0o1000 != 0 {
+				perm |= fs.ModeSticky
 			}
 
 			var fsMode fs.FileMode

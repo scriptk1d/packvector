@@ -447,6 +447,17 @@ func speedPresetToLevel(code string) int {
 	}
 }
 
+func resolveSplitVolumeBytes(preset, customMB string) int64 {
+	if strings.EqualFold(strings.TrimSpace(preset), "custom") {
+		mb, err := strconv.ParseInt(strings.TrimSpace(customMB), 10, 64)
+		if err != nil || mb <= 0 {
+			return 0
+		}
+		return mb << 20
+	}
+	return parseSplitVolumeBytes(preset)
+}
+
 // parseSplitVolumeBytes translates a human preset ("0", "100M", "700M", "2G", "4G"/"4092M", "4480M") into byte size.
 // Note: "4G" and "4092M" use 4092 MiB (FAT32-safe limit < 4 GiB).
 func parseSplitVolumeBytes(code string) int64 {

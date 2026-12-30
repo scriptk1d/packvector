@@ -309,19 +309,23 @@ func (wb *Workbench) RenderRootView() {
 							hasArc := wb.Session.HasActive()
 							writable, _, _ := wb.Session.CanMutateInPlace()
 							m.Item(wb.tPeek("menu.open_archive")).OnClick(func() { wb.TriggerNativeOpenArchive() })
-							m.Submenu("Open Recent", func(sub *ui.Menu) {
+							m.Submenu(wb.tPeek("recent.title"), func(sub *ui.Menu) {
 								recents := wb.RecentArchives.Peek()
 								if len(recents) == 0 {
-									sub.Item("(Empty)").Disabled(true)
+									sub.Item(wb.tPeek("recent.empty")).Disabled(true)
 								} else {
 									for _, rec := range recents {
 										rCopy := rec
-										sub.Item(rCopy.Name).OnClick(func() {
+										lbl := rCopy.Name
+										if rCopy.Pinned {
+											lbl = "[Pinned] " + lbl
+										}
+										sub.Item(lbl).OnClick(func() {
 											wb.OpenArchivePathAsync(rCopy.Path)
 										})
 									}
 									sub.Separator()
-									sub.Item("Clear Recent").OnClick(func() {
+									sub.Item(wb.tPeek("recent.remove") + " All").OnClick(func() {
 										wb.ClearRecentArchives()
 									})
 								}

@@ -70,7 +70,7 @@ func (wb *Workbench) TriggerAddFolderToArchive(targetArchiveDir string) {
 	}()
 }
 
-// AddQueuedPackSourcesToActiveArchive inserts items queued in PackModal directly into the open writable archive.
+// AddQueuedPackSourcesToActiveArchive inserts or merges items queued in PackModal into the open writable archive.
 func (wb *Workbench) AddQueuedPackSourcesToActiveArchive() {
 	sources := slices.Clone(wb.PackSources.Peek())
 	if len(sources) == 0 {
@@ -81,18 +81,45 @@ func (wb *Workbench) AddQueuedPackSourcesToActiveArchive() {
 	for i, s := range sources {
 		paths[i] = s.Path
 	}
+	modeStr := "replace"
+	if wb.PackAddMode != nil && strings.TrimSpace(wb.PackAddMode.Peek()) != "" {
+		modeStr = wb.PackAddMode.Peek()
+	}
+	mode, err := engine.NormalizeAddMode(modeStr)
+	if err != nil {
+		mode = engine.AddModeReplace
+	}
+	var excl []string
+	if wb.PackExclude != nil {
+		excl = parsePatternList(wb.PackExclude.Peek())
+	}
 	wb.PackModal.Set(false)
 	wb.PackSources.Set(nil)
-	wb.runAddPathsToActiveAsync(wb.CurrentDir.Peek(), paths)
+	wb.runMergePathsToActiveAsync(wb.CurrentDir.Peek(), paths, mode, excl)
 }
 
 func (wb *Workbench) runAddPathsToActiveAsync(targetArchiveDir string, diskPaths []string) {
+	wb.runMergePathsToActiveAsync(targetArchiveDir, diskPaths, engine.AddModeReplace, nil)
+}
+
+func (wb *Workbench) runMergePathsToActiveAsync(
+	targetArchiveDir string,
+	diskPaths []string,
+	mode engine.AddMode,
+	excludes []string,
+) {
 	prevDir := wb.CurrentDir.Peek()
 	ctx, seq := wb.beginLoadOperation(wb.tPeek("load.adding_files"), wb.tPeek("load.preparing_rewrite"))
 
 	run := func() {
-		added, err := wb.Session.AddPathsToActive(ctx, targetArchiveDir, diskPaths, wb.InteractivePasswordProvider(), func(p engine.LoadProgress) {
-			wb.updateLoadProgress(seq, p)
+		res, err := wb.Session.AddPathsWithOptions(ctx, diskPaths, engine.AddOptions{
+			ArchiveDir:      targetArchiveDir,
+			Mode:            mode,
+			ExcludePatterns: excludes,
+			Password:        wb.InteractivePasswordProvider(),
+			OnProgress: func(p engine.LoadProgress) {
+				wb.updateLoadProgress(seq, p)
+			},
 		})
 		if !wb.finishLoadOperation(seq) {
 			return
@@ -105,7 +132,19 @@ func (wb *Workbench) runAddPathsToActiveAsync(targetArchiveDir string, diskPaths
 				return
 			}
 			wb.afterLayerChangedKeepHistory(prevDir)
-			wb.ToastMgr.Push(wb.tPeek("toast.archive_updated.title"), wb.tPeek("toast.added_items.msg", added), feedback.ToneSuccess)
+			if mode != engine.AddModeReplace {
+				wb.ToastMgr.Push(
+					wb.tPeek("toast.archive_updated.title"),
+					wb.tPeek("toast.merged_items.msg", res.Added, res.Updated, res.Skipped, res.Removed),
+					feedback.ToneSuccess,
+				)
+			} else {
+				wb.ToastMgr.Push(
+					wb.tPeek("toast.archive_updated.title"),
+					wb.tPeek("toast.added_items.msg", res.Added+res.Updated),
+					feedback.ToneSuccess,
+				)
+			}
 		})
 	}
 	if wb.MainWin == nil {
@@ -293,7 +332,16 @@ func (wb *Workbench) OpenEncryptConvertModal(preferPassword bool) {
 		wb.EncryptInPlace.Set(false)
 	}
 	wb.EncryptSpeed.Set(wb.SettingDefaultSpeed.Peek())
+	if wb.EncryptCodec != nil {
+		wb.EncryptCodec.Set("")
+	}
+	if wb.EncryptFilter != nil {
+		wb.EncryptFilter.Set("auto")
+	}
 	wb.EncryptSplitSize.Set(wb.SettingDefaultSplit.Peek())
+	if wb.EncryptSplitCustomMB != nil {
+		wb.EncryptSplitCustomMB.Set("100")
+	}
 	if wb.EncryptSplitSize.Peek() != "0" {
 		wb.EncryptInPlace.Set(false)
 	}
@@ -321,31 +369,31 @@ func (wb *Workbench) ExecuteEncryptConvertModal() {
 		}
 	}
 	inPlace := wb.EncryptInPlace.Peek()
-	splitBytes := parseSplitVolumeBytes(wb.EncryptSplitSize.Peek())
+	customSplit := ""
+	if wb.EncryptSplitCustomMB != nil {
+		customSplit = wb.EncryptSplitCustomMB.Peek()
+	}
+	splitBytes := resolveSplitVolumeBytes(wb.EncryptSplitSize.Peek(), customSplit)
 	if splitBytes > 0 || (!strings.HasPrefix(fmtKey, "zip") && !is7z) {
 		inPlace = false
 	}
 
 	lvl := speedPresetToLevel(wb.EncryptSpeed.Peek())
 	workers, _ := strconv.Atoi(wb.SettingWorkerThreads.Peek())
-	var formatID, codecID, outExt string
-	switch fmtKey {
-	case "zip.zst":
-		formatID, codecID, outExt = "zip", "zstd", ".zip"
-	case "7z":
-		formatID, codecID, outExt = "7z", "lzma2", ".7z"
-	case "tar.zst":
-		formatID, codecID, outExt = "tar", "zstd", ".tar.zst"
-	case "tar.xz":
-		formatID, codecID, outExt = "tar", "xz", ".tar.xz"
-	case "tar.gz":
-		formatID, codecID, outExt = "tar", "gzip", ".tar.gz"
-	default:
-		formatID, codecID, outExt = "zip", "deflate", ".zip"
+	overrideCodec := ""
+	if wb.EncryptCodec != nil {
+		overrideCodec = wb.EncryptCodec.Peek()
 	}
+	spec := resolvePackFormatSpec(fmtKey, overrideCodec)
+	formatID, codecID, outExt := spec.formatID, spec.defaultCodec, spec.outExt
 
+	filter7z := ""
+	if is7z && wb.EncryptFilter != nil {
+		filter7z = wb.EncryptFilter.Peek()
+	}
 	wOpts := vfs.WriteOptions{
 		CodecID:        codecID,
+		Filter:         filter7z,
 		Level:          lvl,
 		Concurrency:    max(workers, 0),
 		Solid:          is7z && (wb.EncryptSolid == nil || wb.EncryptSolid.Peek()),

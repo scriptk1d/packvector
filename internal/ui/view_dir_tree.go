@@ -5,10 +5,13 @@ package ui
 
 import (
 	"slices"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/scriptk1d/nothing/badge"
+	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/transfer"
 
@@ -72,6 +75,128 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 							renderSquareToolbarButton(wb.tPeek("welcome.settings_btn"), wb.tPeek("welcome.settings.tip"), icons.Settings, false, func() {
 								wb.ApplyWorkspacePreset(ViewSettings)
 							})
+						})
+					})
+
+					// Recent & Pinned Archives quick-access list
+					ui.Dynamic(func() {
+						_ = wb.Language.Get()
+						recents := wb.RecentArchives.Get()
+						if len(recents) == 0 {
+							return
+						}
+						maxShow := min(len(recents), 6)
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.Margin(6, 0, 0, 0),
+							s.Padding(10, 0, 0, 0),
+							s.BorderWidth(1, 0, 0, 0),
+							s.BorderColor(s.Palette.Border),
+							s.Gap(6),
+						).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+								ui.Text(wb.tPeek("recent.title")).
+									Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.ButtonBase().
+									Label("Clear Recent").
+									Style(
+										s.Padding(2, 6),
+										s.Radius(0),
+										s.Cursor(s.CursorPointer),
+										s.Hover(s.Background(s.Palette.SurfaceHover)),
+									).
+									OnClick(func() { wb.ClearRecentArchives() }).
+									Children(func() {
+										ui.Text(wb.tPeek("recent.remove")).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+									})
+							})
+							for _, item := range recents[:maxShow] {
+								it := item
+								pinTone := s.Palette.TextMuted
+								if it.Pinned {
+									pinTone = s.Palette.Accent
+								}
+								ui.Row().
+									Style(
+										s.Width(s.Fill),
+										s.Height(28),
+										s.Padding(0, 4, 0, 8),
+										s.Gap(4),
+										s.Align(s.Center),
+										s.Background(s.Palette.Background),
+										s.BorderWidth(1),
+										s.BorderColor(s.Palette.Border),
+									).
+									Children(func() {
+										ui.ButtonBase().
+											Label(it.Name).
+											Tooltip(it.Path).
+											Style(
+												s.Grow(1),
+												s.MinWidth(0),
+												s.Height(26),
+												s.Padding(0, 4),
+												s.Gap(8),
+												s.Align(s.Center),
+												s.Radius(0),
+												s.Cursor(s.CursorPointer),
+												s.Hover(s.Background(s.Palette.SurfaceHover)),
+											).
+											OnClick(func() {
+												wb.OpenArchivePathAsync(it.Path)
+											}).
+											Children(func() {
+												ui.Icon(icons.ArchiveZip).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.Shrink(0))
+												ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+													ui.Text(it.Name).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+												})
+												if it.FormatID != "" {
+													badge.Pill(strings.ToUpper(it.FormatID), badge.ToneNeutral)
+												}
+												if it.SizeBytes > 0 {
+													ui.Text(explorer.FormatSize(it.SizeBytes)).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+												}
+											})
+										ui.ButtonBase().
+											Label("Pin Recent").
+											Tooltip(wb.tPeek("recent.pin")).
+											Style(
+												s.Width(22),
+												s.Height(22),
+												s.Align(s.Center),
+												s.Justify(s.Center),
+												s.Radius(0),
+												s.Cursor(s.CursorPointer),
+												s.Hover(s.Background(s.Palette.SurfaceHover)),
+												s.Shrink(0),
+											).
+											OnClick(func() {
+												wb.TogglePinRecentArchive(it.Path)
+											}).
+											Children(func() {
+												ui.Icon(icons.ChevronUp).Style(s.Width(11), s.Height(11), s.TextColor(pinTone))
+											})
+										ui.ButtonBase().
+											Label("Remove Recent").
+											Tooltip(wb.tPeek("recent.remove")).
+											Style(
+												s.Width(22),
+												s.Height(22),
+												s.Align(s.Center),
+												s.Justify(s.Center),
+												s.Radius(0),
+												s.Cursor(s.CursorPointer),
+												s.Hover(s.Background(s.Palette.SurfaceHover)),
+												s.Shrink(0),
+											).
+											OnClick(func() {
+												wb.RemoveRecentArchive(it.Path)
+											}).
+											Children(func() {
+												ui.Icon(icons.Close).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.TextMuted))
+											})
+									})
+							}
 						})
 					})
 				})

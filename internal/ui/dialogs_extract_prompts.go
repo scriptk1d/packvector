@@ -224,6 +224,14 @@ func (wb *Workbench) runWorkbenchExtractWithOptions(
 	wb.StatusText.Set(wb.tPeek("status.extracting", meta.Name, dest))
 	xferCtx, xferSeq := wb.BeginTransfer("extract", meta.Name, "-> "+dest, totalBytes, int64(meta.RegularFiles))
 
+	var incPats, excPats []string
+	if wb.ExtractInclude != nil {
+		incPats = parsePatternList(wb.ExtractInclude.Peek())
+	}
+	if wb.ExtractExclude != nil {
+		excPats = parsePatternList(wb.ExtractExclude.Peek())
+	}
+
 	var lastUIEmitNs atomic.Int64
 	run := func() {
 		start := time.Now()
@@ -231,10 +239,15 @@ func (wb *Workbench) runWorkbenchExtractWithOptions(
 			DestDir:         dest,
 			UseSmartDir:     smart,
 			Targets:         targets,
+			IncludePatterns: incPats,
+			ExcludePatterns: excPats,
 			FlattenPaths:    flatPaths,
 			StripComponents: stripComponents,
 			TrimPrefix:      trimPrefix,
 			SourceCleanup:   deleteSource,
+			UnwrapNested:    wb.ExtractUnwrapNested != nil && wb.ExtractUnwrapNested.Peek(),
+			MaxNestedDepth:  4,
+			NestedPassword:  wb.InteractivePasswordProvider(),
 			WriterOpts: security.RootWriterOptions{
 				StrictThreats:  strict,
 				FastOverwrite:  policy == security.ConflictPolicyOverwriteAll,
@@ -302,8 +315,9 @@ func (wb *Workbench) renderExtractModal() {
 				ui.Column().
 					OnClick(func() {}).
 					Style(
-						s.Width(600),
+						s.Width(620),
 						s.MaxWidth(s.Percent(94)),
+						s.MaxHeight(s.Percent(92)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
 						s.BorderWidth(1),
@@ -326,7 +340,7 @@ func (wb *Workbench) renderExtractModal() {
 								renderSquareHeaderBtn("", icons.Close, wb.tPeek("search.close"), func() { wb.ExtractModal.Set(false) })
 							})
 
-							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10), s.Grow(1), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
 								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 									ui.Text(wb.tPeek("extract.dest_label")).
 										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
@@ -371,10 +385,46 @@ func (wb *Workbench) renderExtractModal() {
 										{Key: "relative", Label: wb.tPeek("extract.path.relative")},
 										{Key: "flat", Label: wb.tPeek("extract.path.flat")},
 									}, wb.ExtractPathMode, nil)
+									if wb.ExtractPathMode.Get() != "flat" && wb.ExtractStripText != nil {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+											ui.Text(wb.tPeek("extract.strip_label")).
+												Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+											ui.Box().Style(s.Width(72)).Children(func() {
+												input.Text(wb.ExtractStripText, input.TextOptions{
+													Placeholder: "0",
+													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+												})
+											})
+										})
+									}
 								})
+
+								if wb.ExtractInclude != nil && wb.ExtractExclude != nil {
+									ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+										ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(4)).Children(func() {
+											ui.Text(wb.tPeek("extract.include_label")).
+												Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+											input.Text(wb.ExtractInclude, input.TextOptions{
+												Placeholder: wb.tPeek("extract.include_ph"),
+												OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+											})
+										})
+										ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(4)).Children(func() {
+											ui.Text(wb.tPeek("pack.exclude_label")).
+												Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+											input.Text(wb.ExtractExclude, input.TextOptions{
+												Placeholder: wb.tPeek("pack.exclude_ph"),
+												OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+											})
+										})
+									})
+								}
 
 								ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(8, 10), s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 									renderSquareSwitch(wb.ExtractSmartRoot, wb.tPeek("extract.smart_root"), nil)
+									if wb.ExtractUnwrapNested != nil {
+										renderSquareSwitch(wb.ExtractUnwrapNested, wb.tPeek("extract.unwrap_nested"), nil)
+									}
 									renderSquareSwitch(wb.ExtractKeepBroken, wb.tPeek("extract.keep_broken"), nil)
 									renderSquareSwitch(wb.ExtractDeleteSource, wb.tPeek("extract.delete_source"), nil)
 								})

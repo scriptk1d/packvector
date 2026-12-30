@@ -341,3 +341,7 @@ func hasControlOrNonASCIIArch(data []byte) bool {
 	}
 	return hasControlOrNonASCIIScalar(data[i:])
 }
+
+func byteHistogram256Arch(data []byte, counts *[256]uint64) {
+	byteHistogram256Scalar(data, counts)
+}

@@ -56,19 +56,48 @@ func checkLayerWritable(hintPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 	if caps.IsSFX {
 		return false, caps.FormatID, "self-extracting (SFX) archives cannot be modified in-place (use Convert / Encrypt)"
 	}
+	lowerHint := strings.ToLower(hintPath)
+	for _, wrappedExt := range []string{".vhd", ".vhdx", ".qcow2", ".vmdk", ".dmg", ".simg", ".appimage"} {
+		if strings.HasSuffix(lowerHint, wrappedExt) {
+			return false, caps.FormatID, fmt.Sprintf("wrapped %s disk/app container cannot be modified in-place (use Convert / Encrypt to export as a standalone archive or image)", strings.ToUpper(strings.TrimPrefix(wrappedExt, ".")))
+		}
+	}
 	baseFmt, wOpts := inferRewriteFormat(hintPath, caps, entries)
 	if baseFmt != "7z" && baseFmt != "zip" {
 		switch strings.ToLower(wOpts.CodecID) {
-		case "lzw", "compress", "lzma", "lz", "lzip":
+		case "lz", "lzip":
 			return false, caps.FormatID, fmt.Sprintf("%s uses read-only %s compression (use Convert / Encrypt to save as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID), strings.ToUpper(wOpts.CodecID))
 		}
 	}
 	switch baseFmt {
-	case "zip", "7z", "tar", "cpio", "ar", "wim", "iso", "cab":
+	case "zip", "7z", "tar", "cpio", "ar", "wim", "iso", "cab",
+		"xar", "deb", "lzh", "arj", "cfb",
+		"squashfs", "erofs", "ext4", "fat", "exfat", "udf", "hfsplus":
 		return true, caps.FormatID, ""
 	default:
 		return false, caps.FormatID, fmt.Sprintf("%s container is read-only (use Convert / Encrypt to repack as .zip, .7z, or .tar.zst)", strings.ToUpper(caps.FormatID))
 	}
+}
+
+func isPartitionedDiskImg(diskPath string) bool {
+	if !strings.HasSuffix(strings.ToLower(diskPath), ".img") {
+		return false
+	}
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() <= 0 {
+		return false
+	}
+	for _, sp := range vfs.DiscoverDiskPartitions(f, st.Size()) {
+		if sp.Offset > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func verifyLayerEntryPassword(
@@ -219,7 +248,19 @@ func rewriteLayerToFile(
 	tel.BeginTask(max(totalRaw, 1), int64(max(totalItems, 1)))
 	defer tel.EndTask()
 
-	aw, err := vfs.DefaultRegistry.Create(ctx, formatID, dstFile, wOpts)
+	if formatID == "tar" && wOpts.CodecID == "zstd" && wOpts.Concurrency == 0 && totalRaw <= 32<<20 {
+		wOpts.Concurrency = 1
+	}
+	var outWriter io.Writer = dstFile
+	var bwCloser *bufferedFileWriteCloser
+	if formatID != "tar" {
+		bw := newPooledBufferedWriter(dstFile)
+		bwCloser = bw
+		defer bw.discard()
+		outWriter = bw
+	}
+
+	aw, err := vfs.DefaultRegistry.Create(ctx, formatID, outWriter, wOpts)
 	if err != nil {
 		return err
 	}
@@ -236,6 +277,7 @@ func rewriteLayerToFile(
 		tel:        tel,
 		onProg:     onProg,
 	}
+	defer sink.close()
 
 	if len(keepIDs) > 0 {
 		rawCopier, canRawCopy := aw.(vfs.RawEntryCopier)
@@ -360,7 +402,7 @@ func rewriteLayerToFile(
 						_ = aw.Close()
 						return oErr
 					}
-					n, cpErr := io.CopyBuffer(ew, sf, buf)
+					n, cpErr := copyBufferDirect(ew, sf, buf)
 					_ = sf.Close()
 					if cpErr != nil {
 						_ = ew.Close()
@@ -384,6 +426,11 @@ func rewriteLayerToFile(
 
 	if err := aw.Close(); err != nil {
 		return err
+	}
+	if bwCloser != nil {
+		if err := bwCloser.flushOnly(); err != nil {
+			return err
+		}
 	}
 	return dstFile.Sync()
 }

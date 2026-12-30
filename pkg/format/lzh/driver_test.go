@@ -194,3 +194,87 @@ func TestLZHStoreLH5ShiftJISAndCRC16(t *testing.T) {
 		t.Fatalf("expected ErrCorruptArchive on corrupted LZH CRC-16, got %v", rErr)
 	}
 }
+
+func TestUpdateCRC16Parity(t *testing.T) {
+	rng := uint32(0x12345678)
+	buf := make([]byte, 2048)
+	for i := range buf {
+		rng = rng*1664525 + 1013904223
+		buf[i] = byte(rng >> 24)
+	}
+	for n := 0; n <= 128; n++ {
+		want := computeCRC16ARC(buf[:n])
+		got := updateCRC16(0, buf[:n])
+		if got != want {
+			t.Fatalf("CRC-16 mismatch at len %d: want %04X got %04X", n, want, got)
+		}
+	}
+	wantFull := computeCRC16ARC(buf)
+	gotFull := updateCRC16(0, buf)
+	if gotFull != wantFull {
+		t.Fatalf("CRC-16 mismatch at 2048: want %04X got %04X", wantFull, gotFull)
+	}
+}
+
+type lzhDiscardSink struct{}
+
+func (lzhDiscardSink) ThreadSafe() bool { return true }
+func (lzhDiscardSink) ConsumeEntry(_ context.Context, _ *vfs.Entry, r io.Reader) error {
+	if r != nil {
+		_, err := io.Copy(io.Discard, r)
+		return err
+	}
+	return nil
+}
+func (lzhDiscardSink) ConsumeBufferedEntry(_ context.Context, _ *vfs.Entry, _ []byte) error {
+	return nil
+}
+
+func BenchmarkLZHExtractBatch8MiB(b *testing.B) {
+	ctx := context.Background()
+	const numFiles = 16
+	const fileSize = (8 << 20) / numFiles
+	payload := bytes.Repeat([]byte("PackVector-LZH-LH5-Benchmark-Line-0123456789ABCDEF\n"), 12000)[:fileSize]
+
+	var arc bytes.Buffer
+	aw, err := (Driver{}).Create(ctx, &arc, vfs.WriteOptions{Level: 5})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ch := make(chan vfs.BatchItem, numFiles)
+	for i := range numFiles {
+		ch <- vfs.BatchItem{
+			Header: vfs.EntryHeader{
+				Path:             "dir/file_" + string(rune('a'+i)) + ".dat",
+				UncompressedSize: int64(len(payload)),
+				Mode:             0o644,
+			},
+			Open: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(payload)), nil
+			},
+		}
+	}
+	close(ch)
+	if err := aw.(vfs.BatchArchiveWriter).WriteBatch(ctx, ch, nil); err != nil {
+		b.Fatal(err)
+	}
+	if err := aw.Close(); err != nil {
+		b.Fatal(err)
+	}
+	rawArc := arc.Bytes()
+	var sink lzhDiscardSink
+
+	b.SetBytes(8 << 20)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		ar, err := (Driver{}).Open(ctx, bytes.NewReader(rawArc), vfs.OpenOptions{Name: "bench.lzh", Size: int64(len(rawArc))})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := ar.ExtractBatch(ctx, nil, sink); err != nil {
+			b.Fatal(err)
+		}
+		_ = ar.Close()
+	}
+}

@@ -10,13 +10,30 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/scriptk1d/packvector/internal/cli"
 
 	_ "github.com/scriptk1d/packvector/pkg/codec/deflate"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
+	_ "github.com/scriptk1d/packvector/pkg/codec/lzw"
+	_ "github.com/scriptk1d/packvector/pkg/codec/xz"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
+	_ "github.com/scriptk1d/packvector/pkg/format/ar"
+	_ "github.com/scriptk1d/packvector/pkg/format/arj"
+	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
+	_ "github.com/scriptk1d/packvector/pkg/format/deb"
+	_ "github.com/scriptk1d/packvector/pkg/format/erofs"
+	_ "github.com/scriptk1d/packvector/pkg/format/exfat"
+	_ "github.com/scriptk1d/packvector/pkg/format/ext4"
+	_ "github.com/scriptk1d/packvector/pkg/format/fat"
+	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
+	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
+	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
+	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
+	_ "github.com/scriptk1d/packvector/pkg/format/udf"
+	_ "github.com/scriptk1d/packvector/pkg/format/xar"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )
 
@@ -231,5 +248,179 @@ func TestCLICommercialSubcommandsAndFlags(t *testing.T) {
 	}
 	if code, out, _ := run("-v"); code != 0 || !strings.Contains(out, "PackVector") {
 		t.Fatalf("-v flag failed: code=%d out=%q", code, out)
+	}
+
+	// Shell autocompletion generator
+	if !cli.IsSubcommand("completion") {
+		t.Fatal("expected completion to be recognized as CLI subcommand")
+	}
+	for _, tc := range []struct {
+		shell string
+		want  string
+	}{
+		{"bash", "_packvector_completions"},
+		{"zsh", "#compdef packvector"},
+		{"fish", "complete -c packvector"},
+		{"powershell", "Register-ArgumentCompleter"},
+	} {
+		code, out, errOut := run("completion", tc.shell)
+		if code != 0 || !strings.Contains(out, tc.want) {
+			t.Fatalf("completion %s failed (%d): out=%q err=%q", tc.shell, code, out, errOut)
+		}
+	}
+	if code, _, _ := run("completion", "nushell-invalid"); code != 2 {
+		t.Fatalf("expected exit 2 on unsupported shell, got %d", code)
+	}
+}
+
+func TestCLIFilterSmartUpdateAndRecursiveExtract(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := cli.Run(ctx, args, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	// 1. CLI pack -filter delta -> .7z, convert -filter bcj -> .7z
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseT := time.Now().Add(-time.Hour).Truncate(2 * time.Second)
+	writeTimed := func(name, content string, mt time.Time) string {
+		p := filepath.Join(ws, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeTimed("keep.txt", "v1-keep", baseT)
+	writeTimed("grow.txt", "v1-grow", baseT)
+	writeTimed("orphan.txt", "delete-on-sync", baseT)
+
+	delta7z := filepath.Join(tmp, "delta.7z")
+	if code, _, errOut := run("pack", "-o", delta7z, "-filter", "delta", ws); code != 0 {
+		t.Fatalf("pack -filter delta failed (%d): %s", code, errOut)
+	}
+	if code, _, errOut := run("test", delta7z); code != 0 {
+		t.Fatalf("test delta.7z failed (%d): %s", code, errOut)
+	}
+	bcj7z := filepath.Join(tmp, "bcj.7z")
+	if code, _, errOut := run("convert", "-o", bcj7z, "-filter", "bcj", delta7z); code != 0 {
+		t.Fatalf("convert -filter bcj failed (%d): %s", code, errOut)
+	}
+	if code, _, errOut := run("test", bcj7z); code != 0 {
+		t.Fatalf("test bcj.7z failed (%d): %s", code, errOut)
+	}
+
+	// 2. CLI add -mode update/freshen/sync with -x exclude filter
+	workZip := filepath.Join(tmp, "work.zip")
+	if code, _, errOut := run("pack", "-o", workZip, ws); code != 0 {
+		t.Fatalf("pack work.zip failed (%d): %s", code, errOut)
+	}
+	writeTimed("keep.txt", "stale-skip", baseT.Add(-time.Hour))
+	writeTimed("grow.txt", "v2-updated", baseT.Add(time.Minute))
+	writeTimed("new.txt", "v2-new", baseT.Add(time.Minute))
+	writeTimed("skip.tmp", "excluded", baseT.Add(time.Minute))
+
+	code, out, errOut := run("add", "-mode", "update", "-x", "*.tmp", workZip, ws)
+	if code != 0 || !strings.Contains(out, "added=1, updated=1, skipped=2, removed=0") {
+		t.Fatalf("add -mode update failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if code, _, _ := run("add", "-mode", "badmode", workZip, ws); code != 2 {
+		t.Fatalf("expected exit 2 for invalid -mode, got %d", code)
+	}
+	_ = os.Remove(filepath.Join(ws, "orphan.txt"))
+	code, out, errOut = run("add", "-mode", "sync", "-x", "*.tmp", workZip, ws)
+	if code != 0 || !strings.Contains(out, "removed=1") {
+		t.Fatalf("add -mode sync failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if code, out, _ := run("ls", workZip); code != 0 || strings.Contains(out, "orphan.txt") || strings.Contains(out, "skip.tmp") {
+		t.Fatalf("ls workZip unexpected entries:\n%s", out)
+	}
+
+	// 3. CLI extract -recursive across nested outer.tar.zst -> inner (work.zip + delta.7z)
+	outerTarZst := filepath.Join(tmp, "outer.tar.zst")
+	if code, _, errOut := run("pack", "-o", outerTarZst, workZip, delta7z); code != 0 {
+		t.Fatalf("pack outer.tar.zst failed (%d): %s", code, errOut)
+	}
+	unwrapDir := filepath.Join(tmp, "unwrap_out")
+	code, out, errOut = run("extract", "-o", unwrapDir, "-smart-root=false", "-recursive", "-max-depth", "3", outerTarZst)
+	if code != 0 || !strings.Contains(out, "unwrapped=2") {
+		t.Fatalf("extract -recursive failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	gotGrow, err := os.ReadFile(filepath.Join(unwrapDir, "ws", "grow.txt"))
+	if err != nil || string(gotGrow) != "v2-updated" {
+		t.Fatalf("unwrapped ws/grow.txt mismatch: err=%v got=%q", err, string(gotGrow))
+	}
+
+	// 4. CLI pack -flat -test, -separate, and -delete-after
+	ephemFile := filepath.Join(tmp, "burn.txt")
+	_ = os.WriteFile(ephemFile, []byte("verified-and-cleaned"), 0o644)
+	verifiedZip := filepath.Join(tmp, "verified_flat.zip")
+	code, out, errOut = run("pack", "-o", verifiedZip, "-flat", "-test", "-delete-after", ephemFile)
+	if code != 0 || !strings.Contains(out, "verified=true") {
+		t.Fatalf("pack -flat -test -delete-after failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	if _, statErr := os.Stat(ephemFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected burn.txt deleted after verified pack")
+	}
+
+	sepDir := filepath.Join(tmp, "cli_sep")
+	_ = os.MkdirAll(sepDir, 0o755)
+	if code, _, errOut := run("pack", "-separate", "-format", "zip", "-o", sepDir, verifiedZip, workZip); code != 0 {
+		t.Fatalf("pack -separate failed (%d): %s", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(sepDir, "verified_flat.zip")); err != nil {
+		t.Fatalf("missing separate verified_flat.zip: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sepDir, "work.zip")); err != nil {
+		t.Fatalf("missing separate work.zip: %v", err)
+	}
+
+	// 5. CLI pack, mutate (add), test, and convert across newly writable archive & filesystem formats.
+	sqfsPath := filepath.Join(tmp, "image.squashfs")
+	if code, _, _ := run("pack", "-o", sqfsPath, "-codec", "zstd", "-test", ephemFile+"_missing_ignore", verifiedZip); code == 0 {
+		t.Fatalf("expected error on missing input")
+	}
+	if code, out, errOut := run("pack", "-o", sqfsPath, "-codec", "zstd", "-test", ws); code != 0 || !strings.Contains(out, "verified=true") {
+		t.Fatalf("CLI pack squashfs failed (%d): out=%q err=%q", code, out, errOut)
+	}
+	extraFile := filepath.Join(tmp, "cli_extra.txt")
+	_ = os.WriteFile(extraFile, []byte("cli-new-payload"), 0o644)
+	if code, _, errOut := run("add", "-prefix", "ws", sqfsPath, extraFile); code != 0 {
+		t.Fatalf("CLI add to squashfs failed (%d): %s", code, errOut)
+	}
+	for _, tc := range []struct {
+		outName string
+		codec   string
+	}{
+		{"cli_pkg.deb", "zstd"},
+		{"cli_fs.ext4", ""},
+		{"cli_arc.xar", "zlib"},
+		{"cli_arc.lzh", ""},
+		{"cli_disk.udf", ""},
+		{"cli_unix.tar.Z", ""},
+	} {
+		target := filepath.Join(tmp, tc.outName)
+		args := []string{"convert", "-o", target}
+		if tc.codec != "" {
+			args = append(args, "-codec", tc.codec)
+		}
+		args = append(args, sqfsPath)
+		if code, _, errOut := run(args...); code != 0 {
+			t.Fatalf("CLI convert squashfs -> %s failed (%d): %s", tc.outName, code, errOut)
+		}
+		if code, out, errOut := run("test", target); code != 0 || !strings.Contains(out, "OK:") {
+			t.Fatalf("CLI test %s failed (%d): out=%q err=%q", tc.outName, code, out, errOut)
+		}
+		if code, out, errOut := run("ls", target); code != 0 || !strings.Contains(out, "cli_extra.txt") {
+			t.Fatalf("CLI ls %s missing cli_extra.txt (%d): out=%q err=%q", tc.outName, code, out, errOut)
+		}
 	}
 }

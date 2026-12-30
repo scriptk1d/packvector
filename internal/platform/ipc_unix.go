@@ -7,8 +7,10 @@ package platform
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -22,7 +24,14 @@ func ipcSocketPath(stateDir string) string {
 	if strings.TrimSpace(stateDir) == "" {
 		stateDir = DefaultIPCStateDir()
 	}
-	return filepath.Join(stateDir, "instance.sock")
+	cleanDir := filepath.Clean(stateDir)
+	cand := filepath.Join(cleanDir, "instance.sock")
+	if len(cand) <= 96 {
+		return cand
+	}
+	// sockaddr_un.sun_path is limited to 104 bytes on macOS/BSD and 108 bytes on Linux.
+	sum := sha256.Sum256([]byte(cleanDir))
+	return filepath.Join("/tmp", fmt.Sprintf("pv-ipc-%d", os.Getuid()), fmt.Sprintf("%x.sock", sum[:8]))
 }
 
 // TrySendIPC attempts to forward msg to an already-running PackVector GUI instance over its

@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
+// Copyright (c) 2026 scriptk1d
+
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+DATA pbkdfBSWAP32<>+0(SB)/4, $0x00010203
+DATA pbkdfBSWAP32<>+4(SB)/4, $0x04050607
+DATA pbkdfBSWAP32<>+8(SB)/4, $0x08090a0b
+DATA pbkdfBSWAP32<>+12(SB)/4, $0x0c0d0e0f
+GLOBL pbkdfBSWAP32<>(SB), RODATA|NOPTR, $16
+
+DATA pbkdfConst80<>+0(SB)/4, $0x80000000
+GLOBL pbkdfConst80<>(SB), RODATA|NOPTR, $4
+
+DATA pbkdfConst2A0<>+0(SB)/4, $0x000002a0
+GLOBL pbkdfConst2A0<>(SB), RODATA|NOPTR, $4
+
+DATA pbkdfK0<>+0(SB)/4, $0x5a827999
+GLOBL pbkdfK0<>(SB), RODATA|NOPTR, $4
+
+DATA pbkdfK1<>+0(SB)/4, $0x6ed9eba1
+GLOBL pbkdfK1<>(SB), RODATA|NOPTR, $4
+
+DATA pbkdfK2<>+0(SB)/4, $0x8f1bbcdc
+GLOBL pbkdfK2<>(SB), RODATA|NOPTR, $4
+
+DATA pbkdfK3<>+0(SB)/4, $0xca62c1d6
+GLOBL pbkdfK3<>(SB), RODATA|NOPTR, $4
+
+#define W0  0(SP)
+#define W1  16(SP)
+#define W2  32(SP)
+#define W3  48(SP)
+#define W4  64(SP)
+#define W5  80(SP)
+#define W6  96(SP)
+#define W7  112(SP)
+#define W8  128(SP)
+#define W9  144(SP)
+#define W10 160(SP)
+#define W11 176(SP)
+#define W12 192(SP)
+#define W13 208(SP)
+#define W14 224(SP)
+#define W15 240(SP)
+
+#define T0 256(SP)
+#define T1 272(SP)
+#define T2 288(SP)
+#define T3 304(SP)
+#define T4 320(SP)
+
+#define IPAD0 336(SP)
+#define IPAD1 352(SP)
+#define IPAD2 368(SP)
+#define IPAD3 384(SP)
+#define IPAD4 400(SP)
+
+#define OPAD0 416(SP)
+#define OPAD1 432(SP)
+#define OPAD2 448(SP)
+#define OPAD3 464(SP)
+#define OPAD4 480(SP)
+
+// W[t] = ROTL32(W[t-3] ^ W[t-8] ^ W[t-14] ^ W[t-16], 1); result remains in X8.
+#define MSG_EXP(w0, w2, w8, w13) \
+	VMOVDQU w0, X8; \
+	VPXOR   w2, X8, X8; \
+	VPXOR   w8, X8, X8; \
+	VPXOR   w13, X8, X8; \
+	VPSLLD  $1, X8, X9; \
+	VPSRLD  $31, X8, X8; \
+	VPOR    X9, X8, X8; \
+	VMOVDQU X8, w0
+
+#define R00_19_W(a, b, c, d, e, w) \
+	VPSLLD $5, a, X5; \
+	VPSRLD $27, a, X6; \
+	VPOR   X6, X5, X5; \
+	VPXOR  d, c, X6; \
+	VPAND  b, X6, X6; \
+	VPXOR  d, X6, X6; \
+	VPADDD X5, e, e; \
+	VPADDD X6, e, e; \
+	VPADDD X12, e, e; \
+	VPADDD w, e, e; \
+	VPSLLD $30, b, X5; \
+	VPSRLD $2, b, X6; \
+	VPOR   X6, X5, b
+
+#define R00_19_NOW(a, b, c, d, e) \
+	VPSLLD $5, a, X5; \
+	VPSRLD $27, a, X6; \
+	VPOR   X6, X5, X5; \
+	VPXOR  d, c, X6; \
+	VPAND  b, X6, X6; \
+	VPXOR  d, X6, X6; \
+	VPADDD X5, e, e; \
+	VPADDD X6, e, e; \
+	VPADDD X12, e, e; \
+	VPSLLD $30, b, X5; \
+	VPSRLD $2, b, X6; \
+	VPOR   X6, X5, b
+
+#define R20_39_W(a, b, c, d, e, kReg) \
+	VPSLLD $5, a, X5; \
+	VPSRLD $27, a, X6; \
+	VPOR   X6, X5, X5; \
+	VPXOR  c, b, X6; \
+	VPXOR  d, X6, X6; \
+	VPADDD X5, e, e; \
+	VPADDD X6, e, e; \
+	VPADDD kReg, e, e; \
+	VPADDD X8, e, e; \
+	VPSLLD $30, b, X5; \
+	VPSRLD $2, b, X6; \
+	VPOR   X6, X5, b
+
+#define R40_59_W(a, b, c, d, e) \
+	VPSLLD $5, a, X5; \
+	VPSRLD $27, a, X6; \
+	VPOR   X6, X5, X5; \
+	VPAND  c, b, X6; \
+	VPOR   c, b, X7; \
+	VPAND  d, X7, X7; \
+	VPOR   X7, X6, X6; \
+	VPADDD X5, e, e; \
+	VPADDD X6, e, e; \
+	VPADDD X14, e, e; \
+	VPADDD X8, e, e; \
+	VPSLLD $30, b, X5; \
+	VPSRLD $2, b, X6; \
+	VPOR   X6, X5, b
+
+// func pbkdf2HMACSHA1_4xAVX2Asm(ipadState, opadState *uint32, u1 *uint32, out *byte, rounds int)
+// Computes 4 independent PBKDF2-HMAC-SHA1 blocks (c=1..4) in parallel across 4x32-bit lanes.
+// u1 is laid out as [5][4]uint32 (word-major, 4 lanes per word).
+TEXT ·pbkdf2HMACSHA1_4xAVX2Asm(SB), $512-40
+	MOVQ ipadState+0(FP), SI
+	MOVQ opadState+8(FP), DX
+	MOVQ u1+16(FP), R8
+	MOVQ out+24(FP), DI
+	MOVQ rounds+32(FP), CX
+
+	// Broadcast constants into X10..X15.
+	VPBROADCASTD pbkdfConst80<>+0(SB), X10
+	VPBROADCASTD pbkdfConst2A0<>+0(SB), X11
+	VPBROADCASTD pbkdfK0<>+0(SB), X12
+	VPBROADCASTD pbkdfK1<>+0(SB), X13
+	VPBROADCASTD pbkdfK2<>+0(SB), X14
+	VPBROADCASTD pbkdfK3<>+0(SB), X15
+
+	// Broadcast ipadState[0..4] and opadState[0..4] onto stack.
+	VPBROADCASTD 0(SI), X0
+	VPBROADCASTD 4(SI), X1
+	VPBROADCASTD 8(SI), X2
+	VPBROADCASTD 12(SI), X3
+	VPBROADCASTD 16(SI), X4
+	VMOVDQU      X0, IPAD0
+	VMOVDQU      X1, IPAD1
+	VMOVDQU      X2, IPAD2
+	VMOVDQU      X3, IPAD3
+	VMOVDQU      X4, IPAD4
+
+	VPBROADCASTD 0(DX), X0
+	VPBROADCASTD 4(DX), X1
+	VPBROADCASTD 8(DX), X2
+	VPBROADCASTD 12(DX), X3
+	VPBROADCASTD 16(DX), X4
+	VMOVDQU      X0, OPAD0
+	VMOVDQU      X1, OPAD1
+	VMOVDQU      X2, OPAD2
+	VMOVDQU      X3, OPAD3
+	VMOVDQU      X4, OPAD4
+
+	// Load initial U_1[0..4] into W[0..4] and T[0..4].
+	VMOVDQU 0(R8), X0
+	VMOVDQU 16(R8), X1
+	VMOVDQU 32(R8), X2
+	VMOVDQU 48(R8), X3
+	VMOVDQU 64(R8), X4
+	VMOVDQU X0, W0
+	VMOVDQU X1, W1
+	VMOVDQU X2, W2
+	VMOVDQU X3, W3
+	VMOVDQU X4, W4
+	VMOVDQU X0, T0
+	VMOVDQU X1, T1
+	VMOVDQU X2, T2
+	VMOVDQU X3, T3
+	VMOVDQU X4, T4
+
+	SUBQ $1, CX
+	JLE  pbkdf_write_out
+	MOVQ CX, R12
+
+	PCALIGN $32
+pbkdf_round_loop:
+	// Inner SHA-1: state = ipadState, W[0..4] = U_{i-1}
+	XORQ    R13, R13
+	VMOVDQU IPAD0, X0
+	VMOVDQU IPAD1, X1
+	VMOVDQU IPAD2, X2
+	VMOVDQU IPAD3, X3
+	VMOVDQU IPAD4, X4
+	JMP     pbkdf_compress_prep
+
+pbkdf_after_inner:
+	VPADDD  IPAD0, X0, X0
+	VPADDD  IPAD1, X1, X1
+	VPADDD  IPAD2, X2, X2
+	VPADDD  IPAD3, X3, X3
+	VPADDD  IPAD4, X4, X4
+	VMOVDQU X0, W0
+	VMOVDQU X1, W1
+	VMOVDQU X2, W2
+	VMOVDQU X3, W3
+	VMOVDQU X4, W4
+
+	// Outer SHA-1: state = opadState, W[0..4] = inner digest
+	MOVQ    $1, R13
+	VMOVDQU OPAD0, X0
+	VMOVDQU OPAD1, X1
+	VMOVDQU OPAD2, X2
+	VMOVDQU OPAD3, X3
+	VMOVDQU OPAD4, X4
+
+pbkdf_compress_prep:
+	VMOVDQU X10, W5
+	VPXOR   X5, X5, X5
+	VMOVDQU X5, W6
+	VMOVDQU X5, W7
+	VMOVDQU X5, W8
+	VMOVDQU X5, W9
+	VMOVDQU X5, W10
+	VMOVDQU X5, W11
+	VMOVDQU X5, W12
+	VMOVDQU X5, W13
+	VMOVDQU X5, W14
+	VMOVDQU X11, W15
+
+	// Rounds 0..15
+	R00_19_W(X0, X1, X2, X3, X4, W0)
+	R00_19_W(X4, X0, X1, X2, X3, W1)
+	R00_19_W(X3, X4, X0, X1, X2, W2)
+	R00_19_W(X2, X3, X4, X0, X1, W3)
+	R00_19_W(X1, X2, X3, X4, X0, W4)
+	R00_19_W(X0, X1, X2, X3, X4, X10)
+	R00_19_NOW(X4, X0, X1, X2, X3)
+	R00_19_NOW(X3, X4, X0, X1, X2)
+	R00_19_NOW(X2, X3, X4, X0, X1)
+	R00_19_NOW(X1, X2, X3, X4, X0)
+	R00_19_NOW(X0, X1, X2, X3, X4)
+	R00_19_NOW(X4, X0, X1, X2, X3)
+	R00_19_NOW(X3, X4, X0, X1, X2)
+	R00_19_NOW(X2, X3, X4, X0, X1)
+	R00_19_NOW(X1, X2, X3, X4, X0)
+	R00_19_W(X0, X1, X2, X3, X4, X11)
+
+	// Rounds 16..19
+	MSG_EXP(W0, W2, W8, W13);  R00_19_W(X4, X0, X1, X2, X3, X8)
+	MSG_EXP(W1, W3, W9, W14);  R00_19_W(X3, X4, X0, X1, X2, X8)
+	MSG_EXP(W2, W4, W10, W15); R00_19_W(X2, X3, X4, X0, X1, X8)
+	MSG_EXP(W3, W5, W11, W0);  R00_19_W(X1, X2, X3, X4, X0, X8)
+
+	// Rounds 20..39
+	MSG_EXP(W4, W6, W12, W1);  R20_39_W(X0, X1, X2, X3, X4, X13)
+	MSG_EXP(W5, W7, W13, W2);  R20_39_W(X4, X0, X1, X2, X3, X13)
+	MSG_EXP(W6, W8, W14, W3);  R20_39_W(X3, X4, X0, X1, X2, X13)
+	MSG_EXP(W7, W9, W15, W4);  R20_39_W(X2, X3, X4, X0, X1, X13)
+	MSG_EXP(W8, W10, W0, W5);  R20_39_W(X1, X2, X3, X4, X0, X13)
+	MSG_EXP(W9, W11, W1, W6);  R20_39_W(X0, X1, X2, X3, X4, X13)
+	MSG_EXP(W10, W12, W2, W7); R20_39_W(X4, X0, X1, X2, X3, X13)
+	MSG_EXP(W11, W13, W3, W8); R20_39_W(X3, X4, X0, X1, X2, X13)
+	MSG_EXP(W12, W14, W4, W9); R20_39_W(X2, X3, X4, X0, X1, X13)
+	MSG_EXP(W13, W15, W5, W10); R20_39_W(X1, X2, X3, X4, X0, X13)
+	MSG_EXP(W14, W0, W6, W11); R20_39_W(X0, X1, X2, X3, X4, X13)
+	MSG_EXP(W15, W1, W7, W12); R20_39_W(X4, X0, X1, X2, X3, X13)
+	MSG_EXP(W0, W2, W8, W13);  R20_39_W(X3, X4, X0, X1, X2, X13)
+	MSG_EXP(W1, W3, W9, W14);  R20_39_W(X2, X3, X4, X0, X1, X13)
+	MSG_EXP(W2, W4, W10, W15); R20_39_W(X1, X2, X3, X4, X0, X13)
+	MSG_EXP(W3, W5, W11, W0);  R20_39_W(X0, X1, X2, X3, X4, X13)
+	MSG_EXP(W4, W6, W12, W1);  R20_39_W(X4, X0, X1, X2, X3, X13)
+	MSG_EXP(W5, W7, W13, W2);  R20_39_W(X3, X4, X0, X1, X2, X13)
+	MSG_EXP(W6, W8, W14, W3);  R20_39_W(X2, X3, X4, X0, X1, X13)
+	MSG_EXP(W7, W9, W15, W4);  R20_39_W(X1, X2, X3, X4, X0, X13)
+
+	// Rounds 40..59
+	MSG_EXP(W8, W10, W0, W5);  R40_59_W(X0, X1, X2, X3, X4)
+	MSG_EXP(W9, W11, W1, W6);  R40_59_W(X4, X0, X1, X2, X3)
+	MSG_EXP(W10, W12, W2, W7); R40_59_W(X3, X4, X0, X1, X2)
+	MSG_EXP(W11, W13, W3, W8); R40_59_W(X2, X3, X4, X0, X1)
+	MSG_EXP(W12, W14, W4, W9); R40_59_W(X1, X2, X3, X4, X0)
+	MSG_EXP(W13, W15, W5, W10); R40_59_W(X0, X1, X2, X3, X4)
+	MSG_EXP(W14, W0, W6, W11); R40_59_W(X4, X0, X1, X2, X3)
+	MSG_EXP(W15, W1, W7, W12); R40_59_W(X3, X4, X0, X1, X2)
+	MSG_EXP(W0, W2, W8, W13);  R40_59_W(X2, X3, X4, X0, X1)
+	MSG_EXP(W1, W3, W9, W14);  R40_59_W(X1, X2, X3, X4, X0)
+	MSG_EXP(W2, W4, W10, W15); R40_59_W(X0, X1, X2, X3, X4)
+	MSG_EXP(W3, W5, W11, W0);  R40_59_W(X4, X0, X1, X2, X3)
+	MSG_EXP(W4, W6, W12, W1);  R40_59_W(X3, X4, X0, X1, X2)
+	MSG_EXP(W5, W7, W13, W2);  R40_59_W(X2, X3, X4, X0, X1)
+	MSG_EXP(W6, W8, W14, W3);  R40_59_W(X1, X2, X3, X4, X0)
+	MSG_EXP(W7, W9, W15, W4);  R40_59_W(X0, X1, X2, X3, X4)
+	MSG_EXP(W8, W10, W0, W5);  R40_59_W(X4, X0, X1, X2, X3)
+	MSG_EXP(W9, W11, W1, W6);  R40_59_W(X3, X4, X0, X1, X2)
+	MSG_EXP(W10, W12, W2, W7); R40_59_W(X2, X3, X4, X0, X1)
+	MSG_EXP(W11, W13, W3, W8); R40_59_W(X1, X2, X3, X4, X0)
+
+	// Rounds 60..79
+	MSG_EXP(W12, W14, W4, W9); R20_39_W(X0, X1, X2, X3, X4, X15)
+	MSG_EXP(W13, W15, W5, W10); R20_39_W(X4, X0, X1, X2, X3, X15)
+	MSG_EXP(W14, W0, W6, W11); R20_39_W(X3, X4, X0, X1, X2, X15)
+	MSG_EXP(W15, W1, W7, W12); R20_39_W(X2, X3, X4, X0, X1, X15)
+	MSG_EXP(W0, W2, W8, W13);  R20_39_W(X1, X2, X3, X4, X0, X15)
+	MSG_EXP(W1, W3, W9, W14);  R20_39_W(X0, X1, X2, X3, X4, X15)
+	MSG_EXP(W2, W4, W10, W15); R20_39_W(X4, X0, X1, X2, X3, X15)
+	MSG_EXP(W3, W5, W11, W0);  R20_39_W(X3, X4, X0, X1, X2, X15)
+	MSG_EXP(W4, W6, W12, W1);  R20_39_W(X2, X3, X4, X0, X1, X15)
+	MSG_EXP(W5, W7, W13, W2);  R20_39_W(X1, X2, X3, X4, X0, X15)
+	MSG_EXP(W6, W8, W14, W3);  R20_39_W(X0, X1, X2, X3, X4, X15)
+	MSG_EXP(W7, W9, W15, W4);  R20_39_W(X4, X0, X1, X2, X3, X15)
+	MSG_EXP(W8, W10, W0, W5);  R20_39_W(X3, X4, X0, X1, X2, X15)
+	MSG_EXP(W9, W11, W1, W6);  R20_39_W(X2, X3, X4, X0, X1, X15)
+	MSG_EXP(W10, W12, W2, W7); R20_39_W(X1, X2, X3, X4, X0, X15)
+	MSG_EXP(W11, W13, W3, W8); R20_39_W(X0, X1, X2, X3, X4, X15)
+	MSG_EXP(W12, W14, W4, W9); R20_39_W(X4, X0, X1, X2, X3, X15)
+	MSG_EXP(W13, W15, W5, W10); R20_39_W(X3, X4, X0, X1, X2, X15)
+	MSG_EXP(W14, W0, W6, W11); R20_39_W(X2, X3, X4, X0, X1, X15)
+	MSG_EXP(W15, W1, W7, W12); R20_39_W(X1, X2, X3, X4, X0, X15)
+
+	TESTQ R13, R13
+	JZ    pbkdf_after_inner
+
+	VPADDD  OPAD0, X0, X0
+	VPADDD  OPAD1, X1, X1
+	VPADDD  OPAD2, X2, X2
+	VPADDD  OPAD3, X3, X3
+	VPADDD  OPAD4, X4, X4
+	VMOVDQU X0, W0
+	VMOVDQU X1, W1
+	VMOVDQU X2, W2
+	VMOVDQU X3, W3
+	VMOVDQU X4, W4
+
+	VPXOR   T0, X0, X5
+	VMOVDQU X5, T0
+	VPXOR   T1, X1, X5
+	VMOVDQU X5, T1
+	VPXOR   T2, X2, X5
+	VMOVDQU X5, T2
+	VPXOR   T3, X3, X5
+	VMOVDQU X5, T3
+	VPXOR   T4, X4, X5
+	VMOVDQU X5, T4
+
+	DECQ R12
+	JNZ  pbkdf_round_loop
+
+pbkdf_write_out:
+	VMOVDQU pbkdfBSWAP32<>+0(SB), X5
+	VMOVDQU T0, X0
+	VMOVDQU T1, X1
+	VMOVDQU T2, X2
+	VMOVDQU T3, X3
+	VMOVDQU T4, X4
+	VPSHUFB X5, X0, X0
+	VPSHUFB X5, X1, X1
+	VPSHUFB X5, X2, X2
+	VPSHUFB X5, X3, X3
+	VPSHUFB X5, X4, X4
+
+	// Block 0 (c=1) -> out[0..19]
+	VPEXTRD $0, X0, 0(DI)
+	VPEXTRD $0, X1, 4(DI)
+	VPEXTRD $0, X2, 8(DI)
+	VPEXTRD $0, X3, 12(DI)
+	VPEXTRD $0, X4, 16(DI)
+
+	// Block 1 (c=2) -> out[20..39]
+	VPEXTRD $1, X0, 20(DI)
+	VPEXTRD $1, X1, 24(DI)
+	VPEXTRD $1, X2, 28(DI)
+	VPEXTRD $1, X3, 32(DI)
+	VPEXTRD $1, X4, 36(DI)
+
+	// Block 2 (c=3) -> out[40..59]
+	VPEXTRD $2, X0, 40(DI)
+	VPEXTRD $2, X1, 44(DI)
+	VPEXTRD $2, X2, 48(DI)
+	VPEXTRD $2, X3, 52(DI)
+	VPEXTRD $2, X4, 56(DI)
+
+	// Block 3 (c=4) -> out[60..79]
+	VPEXTRD $3, X0, 60(DI)
+	VPEXTRD $3, X1, 64(DI)
+	VPEXTRD $3, X2, 68(DI)
+	VPEXTRD $3, X3, 72(DI)
+	VPEXTRD $3, X4, 76(DI)
+
+	// Clear sensitive key material from stack and vector registers.
+	VPXOR   X0, X0, X0
+	VPXOR   X1, X1, X1
+	VPXOR   X2, X2, X2
+	VPXOR   X3, X3, X3
+	VPXOR   X4, X4, X4
+	VPXOR   X5, X5, X5
+	VPXOR   X6, X6, X6
+	VPXOR   X7, X7, X7
+	VPXOR   X8, X8, X8
+	VPXOR   X9, X9, X9
+	VPXOR   X10, X10, X10
+	VPXOR   X11, X11, X11
+	VPXOR   X12, X12, X12
+	VPXOR   X13, X13, X13
+	VPXOR   X14, X14, X14
+	VPXOR   X15, X15, X15
+	MOVQ    $31, AX
+	LEAQ    (SP), SI
+
+pbkdf_zero_stack:
+	VMOVDQU X0, (SI)
+	ADDQ    $16, SI
+	DECQ    AX
+	JNZ     pbkdf_zero_stack
+
+	VZEROUPPER
+	RET

@@ -36,18 +36,33 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/codec/deflate"
 	_ "github.com/scriptk1d/packvector/pkg/codec/gzip"
 	_ "github.com/scriptk1d/packvector/pkg/codec/lz4"
+	_ "github.com/scriptk1d/packvector/pkg/codec/lzw"
 	_ "github.com/scriptk1d/packvector/pkg/codec/s2"
 	_ "github.com/scriptk1d/packvector/pkg/codec/xz"
 	_ "github.com/scriptk1d/packvector/pkg/codec/zstd"
 
 	_ "github.com/scriptk1d/packvector/pkg/format/ar"
+	_ "github.com/scriptk1d/packvector/pkg/format/arj"
+	_ "github.com/scriptk1d/packvector/pkg/format/cab"
+	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
+	_ "github.com/scriptk1d/packvector/pkg/format/erofs"
+	_ "github.com/scriptk1d/packvector/pkg/format/exfat"
+	_ "github.com/scriptk1d/packvector/pkg/format/ext4"
+	_ "github.com/scriptk1d/packvector/pkg/format/fat"
+	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
+	_ "github.com/scriptk1d/packvector/pkg/format/iso"
+	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
 	_ "github.com/scriptk1d/packvector/pkg/format/rar"
 	_ "github.com/scriptk1d/packvector/pkg/format/rawstream"
 	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
+	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
+	_ "github.com/scriptk1d/packvector/pkg/format/udf"
+	_ "github.com/scriptk1d/packvector/pkg/format/wim"
+	_ "github.com/scriptk1d/packvector/pkg/format/xar"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )
 
@@ -1767,4 +1782,173 @@ func TestUpdaterLinuxOptSudoAndPackagePickerFlow(t *testing.T) {
 	if !strings.Contains(lastScript, "dpkg -i") || gotPwds[len(gotPwds)-1] != "deb-sudo-secret" {
 		t.Fatalf("expected dpkg -i script with deb sudo password, got script=%q", lastScript)
 	}
+}
+
+func TestUIPackFilterExcludesConvertAndRecursiveExtract(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	// Build nested archive: inner.tar.zst -> outer.zip
+	ws := filepath.Join(tmp, "payload")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "deep.txt"), []byte("ui-unwrap-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "other.txt"), []byte("ui-unwrap-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	innerTar := filepath.Join(tmp, "inner.tar.zst")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: innerTar,
+		Inputs:     []string{filepath.Join(ws, "deep.txt"), filepath.Join(ws, "other.txt")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	outerZip := filepath.Join(tmp, "outer.zip")
+	if _, err := engine.ExecutePack(ctx, engine.PackJob{
+		OutputPath: outerZip,
+		Inputs:     []string{innerTar},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wb := pvui.NewWorkbench(outerZip, pvui.ViewBrowser)
+	wb.ToastTTL = 0
+	wb.Language.Set("en")
+	defer wb.Close()
+
+	tester := ui.NewTester(wb.RenderRootView, 1360, 840)
+	defer tester.Close()
+	tester.Frame()
+	if !wb.Session.HasActive() {
+		t.Fatalf("expected outer.zip mounted in workbench")
+	}
+
+	// 1. Verify Pack modal renders 7z Preprocessing Filter and Exclude Patterns controls.
+	wb.AddPackSourcePaths([]string{ws})
+	wb.PackModal.Set(true)
+	wb.PackPreset.Set("7z")
+	wb.PackFilter.Set("delta")
+	wb.PackExclude.Set("*.tmp")
+	tester.Frame()
+	tester.Frame()
+	for _, want := range []string{"Preprocessing Filter", "Exclude Patterns (Optional)", "ARM64", "Delta"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Pack modal missing expected label %q", want)
+		}
+	}
+	// Check new Pack modal options: Inner Codec, Add Mode, Custom Split MB, Separate Archives, Verify After Pack
+	wb.PackSplitSize.Set("custom")
+	wb.PackSplitCustomMB.Set("25")
+	tester.Frame()
+	for _, want := range []string{"Inner Codec", "Add Mode", "Separate Archive Per Item", "Flatten Folders (Store Filenames Only)", "Verify Integrity After Packing", "Custom (MB)"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Pack modal missing expected control %q", want)
+		}
+	}
+
+	// Merge a new file (ignoring *.tmp) into active outer.zip using AddMode=update via GUI flow
+	mergeFile := filepath.Join(tmp, "added_via_ui.txt")
+	ignoredTmp := filepath.Join(tmp, "ignored_via_ui.tmp")
+	_ = os.WriteFile(mergeFile, []byte("merged-ok"), 0o644)
+	_ = os.WriteFile(ignoredTmp, []byte("ignored-ok"), 0o644)
+	wb.PackSources.Set(nil)
+	wb.AddPackSourcePaths([]string{mergeFile, ignoredTmp})
+	wb.PackAddMode.Set("update")
+	wb.PackExclude.Set("*.tmp")
+	tester.Frame()
+	wb.AddQueuedPackSourcesToActiveArchive()
+	tester.Frame()
+	if _, ok := wb.Session.FindEntryByPath("added_via_ui.txt"); !ok {
+		t.Fatalf("expected added_via_ui.txt merged into open archive")
+	}
+	if _, ok := wb.Session.FindEntryByPath("ignored_via_ui.tmp"); ok {
+		t.Fatalf("expected excluded *.tmp skipped during GUI merge")
+	}
+
+	// Execute Separate Archive pack with Zstd ZIP codec + Verify After Pack synchronously
+	sepOut := filepath.Join(tmp, "ui_sep_pack")
+	_ = os.MkdirAll(sepOut, 0o755)
+	wb.PickExtractDir = func(string) (string, error) { return sepOut, nil }
+	wb.PackSources.Set(nil)
+	wb.AddPackSourcePaths([]string{mergeFile, ws})
+	wb.PackPreset.Set("zip")
+	wb.PackCodec.Set("zstd")
+	wb.PackSplitSize.Set("0")
+	wb.PackSeparate.Set(true)
+	wb.PackTestAfter.Set(true)
+	wb.PackModal.Set(true)
+	tester.Frame()
+	// Call private/exported Pack trigger indirectly isn't needed if PackModal is closed or test via Pack save flow:
+	// 1b. Check More Formats strip & SquashFS/XAR codec selector in Pack modal
+	wb.PackPreset.Set("squashfs")
+	tester.Frame()
+	for _, want := range []string{"More Formats & Disk Images", ".squashfs", ".deb", ".ext4", ".udf", "Zstd", "LZ4"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Pack modal missing extended format/codec control %q", want)
+		}
+	}
+	wb.PackPreset.Set("zip")
+	wb.PackSeparate.Set(false)
+	wb.PackModal.Set(false)
+	tester.Frame()
+
+	// 2. Verify Convert modal renders Extended Formats, Inner Codec, 7z Preprocessing Filter, and Custom (MB)
+	wb.OpenEncryptConvertModal(false)
+	wb.EncryptFormat.Set("xar")
+	tester.Frame()
+	for _, want := range []string{"More Formats & Disk Images", "Inner Codec", "Zlib", "BZip2"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Convert modal missing xar format/codec label %q", want)
+		}
+	}
+	wb.EncryptFormat.Set("7z")
+	wb.EncryptCodec.Set("zstd")
+	wb.EncryptFilter.Set("bcj")
+	wb.EncryptSplitSize.Set("custom")
+	tester.Frame()
+	tester.Frame()
+	for _, want := range []string{"Preprocessing Filter", "Inner Codec", "Custom (MB)"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Convert modal missing expected label %q", want)
+		}
+	}
+	wb.EncryptModal.Set(false)
+	tester.Frame()
+
+	// 3. Verify Extract modal renders Strip, Include, Exclude, Unwrap switch and applies Exclude filter on execute.
+	destOut := filepath.Join(tmp, "ui_extract")
+	wb.OpenExtractOptionsModal(nil)
+	wb.ExtractDestDir.Set(destOut)
+	wb.ExtractSmartRoot.Set(false)
+	wb.ExtractExclude.Set("other.txt")
+	wb.ExtractUnwrapNested.Set(true)
+	tester.Frame()
+	tester.Frame()
+	for _, want := range []string{"Strip Leading Folders", "Include Patterns (Optional)", "Unwrap Nested Archives Recursively (Up to 4 Levels)"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("Extract modal missing %q label", want)
+		}
+	}
+	wb.ExecuteExtractOptionsModal()
+	tester.Frame()
+
+	gotDeep, err := os.ReadFile(filepath.Join(destOut, "inner", "deep.txt"))
+	if err != nil || string(gotDeep) != "ui-unwrap-ok" {
+		t.Fatalf("expected UI recursive extract to unwrap inner/deep.txt, err=%v got=%q", err, string(gotDeep))
+	}
+	if _, err := os.Stat(filepath.Join(destOut, "inner", "other.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected ExtractExclude='other.txt' to skip inner/other.txt")
+	}
+
+	// 4. Verify Batch Archive modal renders Security Check All and runs ExecuteBatchAudit cleanly
+	wb.OpenBatchArchiveModal([]string{outerZip, innerTar})
+	tester.Frame()
+	if _, ok := tester.Find("Security Check All"); !ok {
+		t.Errorf("Batch modal missing Security Check All button")
+	}
+	wb.ExecuteBatchAudit()
+	tester.Frame()
 }

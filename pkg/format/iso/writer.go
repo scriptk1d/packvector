@@ -43,44 +43,88 @@ func newISOWriter(ctx context.Context, w io.Writer, _ vfs.WriteOptions) (vfs.Arc
 	}, nil
 }
 
+const isoSpoolSlabSize = 512 << 10
+
+var (
+	isoSlabPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, isoSpoolSlabSize)
+			return &b
+		},
+	}
+	isoZeroSector [isoSectorSize]byte
+)
+
 type isoPayloadSpool struct {
-	mem     bytes.Buffer
-	tmp     *os.File
-	spilled bool
-	size    int64
+	slabs    [isoHybridSpoolLimit / isoSpoolSlabSize]*[]byte
+	numSlabs int
+	tmp      *os.File
+	spilled  bool
+	size     int64
+}
+
+func (s *isoPayloadSpool) spillToFile() error {
+	f, err := os.CreateTemp("", "packvector-iso-*.spool")
+	if err != nil {
+		return err
+	}
+	rem := s.size
+	for i := 0; i < s.numSlabs && rem > 0; i++ {
+		n := int(min(int64(isoSpoolSlabSize), rem))
+		if _, wErr := f.Write((*s.slabs[i])[:n]); wErr != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return wErr
+		}
+		rem -= int64(n)
+	}
+	for i := 0; i < s.numSlabs; i++ {
+		isoSlabPool.Put(s.slabs[i])
+		s.slabs[i] = nil
+	}
+	s.numSlabs = 0
+	s.tmp = f
+	s.spilled = true
+	return nil
 }
 
 func (s *isoPayloadSpool) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if !s.spilled && s.mem.Len()+len(p) > isoHybridSpoolLimit {
-		f, err := os.CreateTemp("", "packvector-iso-*.spool")
-		if err != nil {
+	if !s.spilled && s.size+int64(len(p)) > isoHybridSpoolLimit {
+		if err := s.spillToFile(); err != nil {
 			return 0, err
 		}
-		if s.mem.Len() > 0 {
-			if _, err := io.Copy(f, &s.mem); err != nil {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-				return 0, err
-			}
-			s.mem.Reset()
-		}
-		s.tmp = f
-		s.spilled = true
 	}
-	var (
-		n   int
-		err error
-	)
 	if s.spilled {
-		n, err = s.tmp.Write(p)
-	} else {
-		n, err = s.mem.Write(p)
+		n, err := s.tmp.Write(p)
+		s.size += int64(n)
+		return n, err
 	}
-	s.size += int64(n)
-	return n, err
+	written := 0
+	for written < len(p) {
+		slabIdx := int(s.size / isoSpoolSlabSize)
+		slabOff := int(s.size % isoSpoolSlabSize)
+		if slabIdx >= len(s.slabs) {
+			if err := s.spillToFile(); err != nil {
+				return written, err
+			}
+			n, err := s.tmp.Write(p[written:])
+			s.size += int64(n)
+			return written + n, err
+		}
+		ptr := s.slabs[slabIdx]
+		if ptr == nil {
+			ptr = isoSlabPool.Get().(*[]byte)
+			s.slabs[slabIdx] = ptr
+			s.numSlabs = slabIdx + 1
+		}
+		copied := copy((*ptr)[slabOff:], p[written:])
+		written += copied
+		s.size += int64(copied)
+	}
+	return written, nil
 }
 
 func (s *isoPayloadSpool) padToSector() error {
@@ -88,8 +132,7 @@ func (s *isoPayloadSpool) padToSector() error {
 	if rem == 0 {
 		return nil
 	}
-	pad := make([]byte, isoSectorSize-rem)
-	_, err := s.Write(pad)
+	_, err := s.Write(isoZeroSector[:isoSectorSize-rem])
 	return err
 }
 
@@ -97,20 +140,46 @@ func (s *isoPayloadSpool) copyTo(dst io.Writer) error {
 	if s.size == 0 {
 		return nil
 	}
-	buf := make([]byte, 256<<10)
 	if !s.spilled {
-		_, err := io.CopyBuffer(dst, &s.mem, buf)
-		return err
+		rem := s.size
+		for i := 0; i < s.numSlabs && rem > 0; i++ {
+			n := int(min(int64(isoSpoolSlabSize), rem))
+			if _, err := dst.Write((*s.slabs[i])[:n]); err != nil {
+				return err
+			}
+			rem -= int64(n)
+		}
+		return nil
 	}
 	if _, err := s.tmp.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	_, err := io.CopyBuffer(dst, s.tmp, buf)
-	return err
+	buf := vfs.GetLargeBuf()
+	defer vfs.PutLargeBuf(buf)
+	for {
+		n, rErr := s.tmp.Read(buf)
+		if n > 0 {
+			if _, wErr := dst.Write(buf[:n]); wErr != nil {
+				return wErr
+			}
+		}
+		if rErr == io.EOF {
+			return nil
+		}
+		if rErr != nil {
+			return rErr
+		}
+	}
 }
 
 func (s *isoPayloadSpool) cleanup() {
-	s.mem.Reset()
+	for i := 0; i < s.numSlabs; i++ {
+		if s.slabs[i] != nil {
+			isoSlabPool.Put(s.slabs[i])
+			s.slabs[i] = nil
+		}
+	}
+	s.numSlabs = 0
 	if s.tmp != nil {
 		name := s.tmp.Name()
 		_ = s.tmp.Close()
@@ -421,8 +490,7 @@ func (iw *isoWriter) Close() error {
 			return err
 		}
 		if rem := len(b) % isoSectorSize; rem != 0 {
-			pad := make([]byte, isoSectorSize-rem)
-			if _, err := iw.out.Write(pad); err != nil {
+			if _, err := iw.out.Write(isoZeroSector[:isoSectorSize-rem]); err != nil {
 				return err
 			}
 		}

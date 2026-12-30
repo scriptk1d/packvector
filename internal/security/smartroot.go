@@ -339,8 +339,8 @@ func ChooseSmartRootSubdir(baseDestDir, archiveName string) string {
 func StripArchiveExtensions(name string) string {
 	lower := strings.ToLower(name)
 	for _, compound := range []string{
-		".tar.zst", ".tar.zstd", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.lz4", ".tar.br", ".tar.s2",
-		".cpio.zst", ".cpio.gz", ".cpio.xz",
+		".tar.zst", ".tar.zstd", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.lz4", ".tar.br", ".tar.s2", ".tar.lzma", ".tar.z",
+		".cpio.zst", ".cpio.gz", ".cpio.xz", ".cpio.bz2", ".cpio.lz4", ".cpio.lzma", ".cpio.br", ".cpio.s2", ".cpio.z",
 		".7z.001", ".zip.001", ".part01.rar", ".part1.rar",
 	} {
 		if strings.HasSuffix(lower, compound) && len(name) > len(compound) {

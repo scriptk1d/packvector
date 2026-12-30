@@ -123,15 +123,41 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		jolietBlkSize int64 = defaultSectorSize
 	)
 
-	sector := make([]byte, defaultSectorSize)
+	// Read initial VD window (sectors 16..23) in a single ReadAt; expand only if needed up to maxVDScan.
+	const initialVDSectors = 8
+	vdStart := int64(16) * defaultSectorSize
+	vdWindowEnd := min(opts.Size, vdStart+int64(maxVDScan)*defaultSectorSize)
+	if vdWindowEnd <= vdStart+defaultSectorSize {
+		return nil, vfs.ErrCorruptArchive
+	}
+	initLen := min(vdWindowEnd-vdStart, int64(initialVDSectors)*defaultSectorSize)
+	vdBuf := make([]byte, initLen)
+	nRead, _ := r.ReadAt(vdBuf, vdStart)
+	vdBuf = vdBuf[:nRead]
+
 	for i := range maxVDScan {
-		off := int64(16+i) * defaultSectorSize
-		if off+defaultSectorSize > opts.Size {
+		secStart := i * defaultSectorSize
+		if int64(secStart+defaultSectorSize) > vdWindowEnd-vdStart {
 			break
 		}
-		if _, err := r.ReadAt(sector, off); err != nil {
-			break
+		if secStart+defaultSectorSize > len(vdBuf) {
+			// Rare image with > 8 volume descriptors before terminator: read remaining scan window at once.
+			remStart := vdStart + int64(len(vdBuf))
+			remLen := vdWindowEnd - remStart
+			if remLen < defaultSectorSize {
+				break
+			}
+			more := make([]byte, remLen)
+			mn, _ := r.ReadAt(more, remStart)
+			if mn == 0 {
+				break
+			}
+			vdBuf = append(vdBuf, more[:mn]...)
+			if secStart+defaultSectorSize > len(vdBuf) {
+				break
+			}
 		}
+		sector := vdBuf[secStart : secStart+defaultSectorSize]
 		if !bytes.Equal(sector[1:6], cd001Magic) {
 			break
 		}

@@ -17,9 +17,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"slices"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 
@@ -27,6 +28,77 @@ import (
 )
 
 const wimHybridLimit = 16 << 20
+
+var (
+	wimSpoolPool = sync.Pool{
+		New: func() any {
+			return &wimSpool{}
+		},
+	}
+	wimEntryBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	wimChunkResPool = sync.Pool{
+		New: func() any {
+			b := new(bytes.Buffer)
+			b.Grow(36 << 10)
+			return b
+		},
+	}
+)
+
+func getWIMSpool() *wimSpool {
+	s := wimSpoolPool.Get().(*wimSpool)
+	s.mem.Reset()
+	s.tmp = nil
+	s.spilled = false
+	s.n = 0
+	return s
+}
+
+func putWIMSpool(s *wimSpool) {
+	if s == nil {
+		return
+	}
+	s.cleanup()
+	if s.mem.Cap() <= wimHybridLimit {
+		wimSpoolPool.Put(s)
+	}
+}
+
+func getWIMEntryBuf() *bytes.Buffer {
+	b := wimEntryBufPool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
+}
+
+func putWIMEntryBuf(b *bytes.Buffer) {
+	if b == nil {
+		return
+	}
+	b.Reset()
+	if b.Cap() <= (8 << 20) {
+		wimEntryBufPool.Put(b)
+	}
+}
+
+func getWIMChunkRes() *bytes.Buffer {
+	b := wimChunkResPool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
+}
+
+func putWIMChunkRes(b *bytes.Buffer) {
+	if b == nil {
+		return
+	}
+	b.Reset()
+	if b.Cap() <= (128 << 10) {
+		wimChunkResPool.Put(b)
+	}
+}
 
 type wimSpool struct {
 	mem     bytes.Buffer
@@ -67,13 +139,15 @@ func (s *wimSpool) Write(p []byte) (int, error) {
 
 func (s *wimSpool) copyTo(dst io.Writer) error {
 	if !s.spilled {
-		_, err := io.Copy(dst, &s.mem)
+		_, err := dst.Write(s.mem.Bytes())
 		return err
 	}
 	if _, err := s.tmp.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	_, err := io.Copy(dst, s.tmp)
+	buf := vfs.GetLargeBuf()
+	_, err := io.CopyBuffer(dst, s.tmp, buf)
+	vfs.PutLargeBuf(buf)
 	return err
 }
 
@@ -98,24 +172,28 @@ type wimWriterNode struct {
 }
 
 type wimWriter struct {
-	ctx        context.Context
-	rawOut     io.Writer
-	seekOut    io.WriteSeeker
-	seekBase   int64
-	spool      *wimSpool
-	dataSink   io.Writer
-	offsetPos  int64
-	compress   bool
-	chunkSize  int
-	flags      uint32
-	comment    string
-	guid       [16]byte
-	root       *wimWriterNode
-	resEntries []wimResEntry
-	byHash     map[[20]byte]int
-	mu         sync.Mutex
-	closed     bool
+	ctx         context.Context
+	rawOut      io.Writer
+	seekOut     io.WriteSeeker
+	seekBase    int64
+	spool       *wimSpool
+	dataSink    io.Writer
+	offsetPos   int64
+	compress    bool
+	concurrency int
+	chunkSize   int
+	flags       uint32
+	comment     string
+	guid        [16]byte
+	root        *wimWriterNode
+	resEntries  []wimResEntry
+	byHash      map[[20]byte]int
+	mu          sync.Mutex
+	closed      bool
+	batchActive bool
 }
+
+var _ vfs.BatchArchiveWriter = (*wimWriter)(nil)
 
 func newWIMWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (*wimWriter, error) {
 	if w == nil {
@@ -131,12 +209,13 @@ func newWIMWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (*wim
 	_, _ = io.ReadFull(rand.Reader, guid[:])
 
 	ww := &wimWriter{
-		ctx:       ctx,
-		rawOut:    w,
-		compress:  compress,
-		chunkSize: int(wimDefaultChunk),
-		flags:     flags,
-		guid:      guid,
+		ctx:         ctx,
+		rawOut:      w,
+		compress:    compress,
+		concurrency: opts.Concurrency,
+		chunkSize:   int(wimDefaultChunk),
+		flags:       flags,
+		guid:        guid,
 		root: &wimWriterNode{
 			isDir:    true,
 			children: make(map[string]*wimWriterNode),
@@ -159,7 +238,7 @@ func newWIMWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (*wim
 		}
 	}
 
-	ww.spool = &wimSpool{}
+	ww.spool = getWIMSpool()
 	ww.dataSink = ww.spool
 	ww.offsetPos = wimHeaderSize
 	return ww, nil
@@ -218,6 +297,10 @@ func (ww *wimWriter) CreateEntry(ctx context.Context, hdr vfs.EntryHeader) (io.W
 		ww.mu.Unlock()
 		return nil, errors.New("wim: writer is closed")
 	}
+	if ww.batchActive {
+		ww.mu.Unlock()
+		return nil, errors.New("wim: concurrent WriteBatch and CreateEntry streams are not supported")
+	}
 	if hdr.Mode.IsDir() {
 		ww.ensureNodeLocked(cleanPath, true, hdr)
 		ww.mu.Unlock()
@@ -225,12 +308,17 @@ func (ww *wimWriter) CreateEntry(ctx context.Context, hdr vfs.EntryHeader) (io.W
 	}
 	ww.mu.Unlock()
 
-	return &wimEntryWriter{
+	rawBuf := getWIMEntryBuf()
+	if hdr.UncompressedSize > 0 {
+		rawBuf.Grow(int(min(hdr.UncompressedSize, 8<<20)))
+	}
+	ew := &wimEntryWriter{
 		ww:        ww,
 		cleanPath: cleanPath,
 		hdr:       hdr,
-		sha:       sha1.New(),
-	}, nil
+		rawBuf:    rawBuf,
+	}
+	return ew, nil
 }
 
 type wimNoopCloser struct{}
@@ -243,7 +331,7 @@ type wimEntryWriter struct {
 	cleanPath string
 	hdr       vfs.EntryHeader
 	sha       hash.Hash
-	rawBuf    bytes.Buffer
+	rawBuf    *bytes.Buffer
 	tmpSpool  *os.File
 	spilled   bool
 	rawSize   int64
@@ -257,25 +345,29 @@ func (ew *wimEntryWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	_, _ = ew.sha.Write(p)
 	ew.rawSize += int64(len(p))
 	if !ew.spilled && ew.rawBuf.Len()+len(p) > (8<<20) {
 		f, err := os.CreateTemp("", "packvector-wim-entry-*.tmp")
 		if err != nil {
 			return 0, err
 		}
+		ew.sha = sha1.New()
 		if ew.rawBuf.Len() > 0 {
-			if _, err := io.Copy(f, &ew.rawBuf); err != nil {
+			b := ew.rawBuf.Bytes()
+			_, _ = ew.sha.Write(b)
+			if _, err := f.Write(b); err != nil {
 				_ = f.Close()
 				_ = os.Remove(f.Name())
 				return 0, err
 			}
-			ew.rawBuf.Reset()
+			putWIMEntryBuf(ew.rawBuf)
+			ew.rawBuf = nil
 		}
 		ew.tmpSpool = f
 		ew.spilled = true
 	}
 	if ew.spilled {
+		_, _ = ew.sha.Write(p)
 		return ew.tmpSpool.Write(p)
 	}
 	return ew.rawBuf.Write(p)
@@ -292,11 +384,20 @@ func (ew *wimEntryWriter) Close() error {
 			_ = ew.tmpSpool.Close()
 			_ = os.Remove(name)
 		}()
+	} else if ew.rawBuf != nil {
+		defer func() {
+			putWIMEntryBuf(ew.rawBuf)
+			ew.rawBuf = nil
+		}()
 	}
 
 	var digest [20]byte
 	if ew.rawSize > 0 {
-		copy(digest[:], ew.sha.Sum(nil))
+		if ew.spilled {
+			copy(digest[:], ew.sha.Sum(nil))
+		} else {
+			digest = sha1.Sum(ew.rawBuf.Bytes())
+		}
 	}
 
 	ew.ww.mu.Lock()
@@ -315,17 +416,18 @@ func (ew *wimEntryWriter) Close() error {
 		return nil
 	}
 
-	var r io.Reader
-	if ew.spilled {
-		if _, err := ew.tmpSpool.Seek(0, io.SeekStart); err != nil {
+	var (
+		short wimResShort
+		err   error
+	)
+	if !ew.spilled {
+		short, err = ew.ww.writeResourceBytes(ew.rawBuf.Bytes(), 0)
+	} else {
+		if _, err = ew.tmpSpool.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		r = ew.tmpSpool
-	} else {
-		r = &ew.rawBuf
+		short, err = ew.ww.writeResourceFromReader(ew.tmpSpool, ew.rawSize, 0)
 	}
-
-	short, err := ew.ww.writeResourceFromReader(r, ew.rawSize, 0)
 	if err != nil {
 		return err
 	}
@@ -340,14 +442,634 @@ func (ew *wimEntryWriter) Close() error {
 	return nil
 }
 
+type wimBatchSlot struct {
+	skip      bool
+	isDir     bool
+	cleanPath string
+	hdr       vfs.EntryHeader
+	digest    [20]byte
+	raw       *wimSpool
+	comp      *wimSpool
+	resFlags  byte
+	origSize  int64
+	err       error
+}
+
+func (ww *wimWriter) encodeBatchItem(ctx context.Context, it vfs.BatchItem) wimBatchSlot {
+	if err := ctx.Err(); err != nil {
+		return wimBatchSlot{err: err}
+	}
+	cleanPath := strings.Trim(path.Clean("/"+strings.ReplaceAll(it.Header.Path, "\\", "/")), "/")
+	if cleanPath == "" || cleanPath == "." {
+		return wimBatchSlot{skip: true}
+	}
+	if it.Header.Mode.IsDir() {
+		return wimBatchSlot{
+			isDir:     true,
+			cleanPath: cleanPath,
+			hdr:       it.Header,
+		}
+	}
+
+	raw := getWIMSpool()
+	var sha hash.Hash
+	if it.Open != nil {
+		rc, err := it.Open(ctx)
+		if err != nil {
+			putWIMSpool(raw)
+			return wimBatchSlot{err: err}
+		}
+		if it.Header.UncompressedSize > 0 {
+			raw.mem.Grow(int(min(it.Header.UncompressedSize, int64(wimHybridLimit))))
+		}
+		large := it.Header.UncompressedSize >= (256 << 10)
+		var buf []byte
+		if large {
+			buf = vfs.GetLargeBuf()
+		} else {
+			buf = vfs.GetSmallBuf()
+		}
+		var readErr error
+		for {
+			if ctx.Err() != nil {
+				readErr = ctx.Err()
+				break
+			}
+			n, rErr := rc.Read(buf)
+			if n > 0 {
+				if raw.spilled && sha == nil {
+					sha = sha1.New()
+					if raw.mem.Len() > 0 {
+						_, _ = sha.Write(raw.mem.Bytes())
+					}
+				}
+				if _, wErr := raw.Write(buf[:n]); wErr != nil {
+					readErr = wErr
+					break
+				}
+				if raw.spilled && sha != nil {
+					_, _ = sha.Write(buf[:n])
+				}
+			}
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				readErr = rErr
+				break
+			}
+		}
+		if large {
+			vfs.PutLargeBuf(buf)
+		} else {
+			vfs.PutSmallBuf(buf)
+		}
+		_ = rc.Close()
+		if readErr != nil {
+			putWIMSpool(raw)
+			return wimBatchSlot{err: readErr}
+		}
+	}
+
+	origSize := raw.n
+	var digest [20]byte
+	if origSize > 0 {
+		if raw.spilled {
+			if sha == nil {
+				// Unexpected spilled path without incremental sha: hash sequentially.
+				sha = sha1.New()
+				_, _ = raw.tmp.Seek(0, io.SeekStart)
+				buf := vfs.GetLargeBuf()
+				_, _ = io.CopyBuffer(sha, raw.tmp, buf)
+				vfs.PutLargeBuf(buf)
+			}
+			copy(digest[:], sha.Sum(nil))
+		} else {
+			digest = sha1.Sum(raw.mem.Bytes())
+		}
+	}
+
+	if origSize == 0 || !ww.compress || raw.spilled {
+		return wimBatchSlot{
+			cleanPath: cleanPath,
+			hdr:       it.Header,
+			digest:    digest,
+			raw:       raw,
+			origSize:  origSize,
+		}
+	}
+
+	src := raw.mem.Bytes()
+	numChunks := (len(src) + ww.chunkSize - 1) / ww.chunkSize
+	if numChunks <= 1 {
+		st := getXpressEncodeState()
+		comp := compressXPRESSWithState(st, src)
+		if comp != nil && len(comp) < len(src) {
+			compSpool := getWIMSpool()
+			compSpool.mem.Grow(len(comp))
+			_, _ = compSpool.Write(comp)
+			putXpressEncodeState(st)
+			putWIMSpool(raw)
+			return wimBatchSlot{
+				cleanPath: cleanPath,
+				hdr:       it.Header,
+				digest:    digest,
+				comp:      compSpool,
+				resFlags:  wimResFlagComp,
+				origSize:  origSize,
+			}
+		}
+		putXpressEncodeState(st)
+		return wimBatchSlot{
+			cleanPath: cleanPath,
+			hdr:       it.Header,
+			digest:    digest,
+			raw:       raw,
+			origSize:  origSize,
+		}
+	}
+
+	// Pre-compress multi-chunk in-memory entry sequentially inside worker into compSpool.
+	compSpool := getWIMSpool()
+	entrySize := 4
+	if origSize > (1 << 32) {
+		entrySize = 8
+	}
+	tableBytes := (numChunks - 1) * entrySize
+	compSpool.mem.Grow(min(max(len(src)/2+tableBytes, 4096), int(wimHybridLimit)))
+	var stackTbl [1024]byte
+	var tbl []byte
+	if tableBytes <= len(stackTbl) {
+		tbl = stackTbl[:tableBytes]
+	} else {
+		tbl = make([]byte, tableBytes)
+	}
+	if _, err := compSpool.Write(tbl); err != nil {
+		putWIMSpool(compSpool)
+		putWIMSpool(raw)
+		return wimBatchSlot{err: err}
+	}
+
+	st := getXpressEncodeState()
+	var cum int64
+	for i := range numChunks {
+		off := i * ww.chunkSize
+		end := min(off+ww.chunkSize, len(src))
+		chunk := src[off:end]
+		comp := compressXPRESSWithState(st, chunk)
+		if comp == nil {
+			comp = chunk
+		}
+		if _, err := compSpool.Write(comp); err != nil {
+			putXpressEncodeState(st)
+			putWIMSpool(compSpool)
+			putWIMSpool(raw)
+			return wimBatchSlot{err: err}
+		}
+		if i < numChunks-1 {
+			cum += int64(len(comp))
+			if entrySize == 4 {
+				binary.LittleEndian.PutUint32(tbl[i*4:i*4+4], uint32(cum))
+			} else {
+				binary.LittleEndian.PutUint64(tbl[i*8:i*8+8], uint64(cum))
+			}
+		}
+	}
+	putXpressEncodeState(st)
+
+	if compSpool.n < origSize && !compSpool.spilled {
+		copy(compSpool.mem.Bytes()[:tableBytes], tbl)
+		putWIMSpool(raw)
+		return wimBatchSlot{
+			cleanPath: cleanPath,
+			hdr:       it.Header,
+			digest:    digest,
+			comp:      compSpool,
+			resFlags:  wimResFlagComp,
+			origSize:  origSize,
+		}
+	}
+	putWIMSpool(compSpool)
+	return wimBatchSlot{
+		cleanPath: cleanPath,
+		hdr:       it.Header,
+		digest:    digest,
+		raw:       raw,
+		origSize:  origSize,
+	}
+}
+
+func (ww *wimWriter) commitBatchSlot(slot wimBatchSlot, onBytes func(rawDelta, compDelta int64)) error {
+	defer func() {
+		if slot.raw != nil {
+			putWIMSpool(slot.raw)
+		}
+		if slot.comp != nil {
+			putWIMSpool(slot.comp)
+		}
+	}()
+	if slot.err != nil {
+		return slot.err
+	}
+	if slot.skip {
+		return nil
+	}
+
+	ww.mu.Lock()
+	if ww.closed {
+		ww.mu.Unlock()
+		return errors.New("wim: writer is closed")
+	}
+	node := ww.ensureNodeLocked(slot.cleanPath, slot.isDir, slot.hdr)
+	if slot.isDir {
+		ww.mu.Unlock()
+		return nil
+	}
+	node.hash = slot.digest
+
+	if slot.origSize == 0 {
+		ww.mu.Unlock()
+		return nil
+	}
+	if idx, exists := ww.byHash[slot.digest]; exists {
+		ww.resEntries[idx].refCount++
+		ww.mu.Unlock()
+		if onBytes != nil {
+			onBytes(slot.origSize, 0)
+		}
+		return nil
+	}
+
+	var short wimResShort
+	if slot.comp != nil {
+		startOff := ww.offsetPos
+		if err := slot.comp.copyTo(ww.dataSink); err != nil {
+			ww.mu.Unlock()
+			return err
+		}
+		ww.offsetPos += slot.comp.n
+		short = wimResShort{
+			size:     slot.comp.n,
+			flags:    slot.resFlags,
+			offset:   startOff,
+			origSize: slot.origSize,
+		}
+	} else if slot.raw != nil && !slot.raw.spilled {
+		var err error
+		short, err = ww.writeResourceBytes(slot.raw.mem.Bytes(), 0)
+		if err != nil {
+			ww.mu.Unlock()
+			return err
+		}
+	} else if slot.raw != nil {
+		if _, err := slot.raw.tmp.Seek(0, io.SeekStart); err != nil {
+			ww.mu.Unlock()
+			return err
+		}
+		var err error
+		short, err = ww.writeResourceFromReader(slot.raw.tmp, slot.origSize, 0)
+		if err != nil {
+			ww.mu.Unlock()
+			return err
+		}
+	}
+
+	idx := len(ww.resEntries)
+	ww.resEntries = append(ww.resEntries, wimResEntry{
+		short:    short,
+		partNum:  1,
+		refCount: 1,
+		hash:     slot.digest,
+	})
+	ww.byHash[slot.digest] = idx
+	ww.mu.Unlock()
+
+	if onBytes != nil {
+		onBytes(slot.origSize, short.size)
+	}
+	return nil
+}
+
+// WriteBatch compresses queued entries across concurrent workers while preserving
+// deterministic SHA-1 single-instance deduplication and directory metadata ordering.
+func (ww *wimWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	ww.mu.Lock()
+	if ww.closed {
+		ww.mu.Unlock()
+		return errors.New("wim: writer is closed")
+	}
+	if ww.batchActive {
+		ww.mu.Unlock()
+		return errors.New("wim: concurrent WriteBatch operations are not supported")
+	}
+	ww.batchActive = true
+	ww.mu.Unlock()
+
+	defer func() {
+		ww.mu.Lock()
+		ww.batchActive = false
+		ww.mu.Unlock()
+	}()
+
+	workers := ww.concurrency
+	if workers <= 0 {
+		workers = max(runtime.GOMAXPROCS(0), 1)
+	}
+
+	if workers == 1 {
+		for it := range items {
+			slot := ww.encodeBatchItem(ctx, it)
+			if err := ww.commitBatchSlot(slot, onBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	type wimBatchJob struct {
+		item  vfs.BatchItem
+		resCh chan wimBatchSlot
+	}
+	window := max(workers*2, 4)
+	taskCh := make(chan wimBatchJob, window)
+	orderedResults := make(chan (<-chan wimBatchSlot), window)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	go func() {
+		defer close(taskCh)
+		defer close(orderedResults)
+		for {
+			var it vfs.BatchItem
+			var ok bool
+			select {
+			case <-runCtx.Done():
+				return
+			case it, ok = <-items:
+				if !ok {
+					return
+				}
+			}
+			resCh := make(chan wimBatchSlot, 1)
+			select {
+			case <-runCtx.Done():
+				return
+			case orderedResults <- resCh:
+			}
+			select {
+			case <-runCtx.Done():
+				close(resCh)
+				return
+			case taskCh <- wimBatchJob{item: it, resCh: resCh}:
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for job := range taskCh {
+				if runCtx.Err() != nil {
+					close(job.resCh)
+					continue
+				}
+				job.resCh <- ww.encodeBatchItem(runCtx, job.item)
+			}
+		}()
+	}
+
+	var firstErr error
+	for resCh := range orderedResults {
+		slot, ok := <-resCh
+		if !ok {
+			if firstErr == nil {
+				firstErr = runCtx.Err()
+			}
+			continue
+		}
+		if firstErr != nil {
+			putWIMSpool(slot.raw)
+			putWIMSpool(slot.comp)
+			continue
+		}
+		if err := ww.commitBatchSlot(slot, onBytes); err != nil {
+			firstErr = err
+			cancel()
+		}
+	}
+	wg.Wait()
+	return firstErr
+}
+
+func getWIMChunkBuf(chunkSize int) ([]byte, bool) {
+	if chunkSize <= vfs.SmallBufSize {
+		return vfs.GetSmallBuf()[:chunkSize], true
+	}
+	return make([]byte, chunkSize), false
+}
+
+func putWIMChunkBuf(b []byte, pooled bool) {
+	if pooled {
+		vfs.PutSmallBuf(b)
+	}
+}
+
+func (ww *wimWriter) writeResourceBytes(src []byte, baseResFlags byte) (wimResShort, error) {
+	origSize := int64(len(src))
+	if origSize == 0 {
+		return wimResShort{flags: baseResFlags, offset: ww.offsetPos}, nil
+	}
+	if !ww.compress {
+		startOff := ww.offsetPos
+		if _, err := ww.dataSink.Write(src); err != nil {
+			return wimResShort{}, err
+		}
+		ww.offsetPos += origSize
+		return wimResShort{
+			size:     origSize,
+			flags:    baseResFlags,
+			offset:   startOff,
+			origSize: origSize,
+		}, nil
+	}
+
+	numChunks := (len(src) + ww.chunkSize - 1) / ww.chunkSize
+	if numChunks <= 1 {
+		st := getXpressEncodeState()
+		comp := compressXPRESSWithState(st, src)
+		payload := comp
+		resFlags := baseResFlags | wimResFlagComp
+		if payload == nil {
+			payload = src
+			resFlags = baseResFlags
+		}
+		startOff := ww.offsetPos
+		_, wErr := ww.dataSink.Write(payload)
+		putXpressEncodeState(st)
+		if wErr != nil {
+			return wimResShort{}, wErr
+		}
+		ww.offsetPos += int64(len(payload))
+		return wimResShort{
+			size:     int64(len(payload)),
+			flags:    resFlags,
+			offset:   startOff,
+			origSize: origSize,
+		}, nil
+	}
+
+	entrySize := 4
+	if origSize > (1 << 32) {
+		entrySize = 8
+	}
+
+	maxWorkers := max(runtime.GOMAXPROCS(0), 1)
+	workers := maxWorkers
+	if ww.concurrency > 0 {
+		workers = min(ww.concurrency, maxWorkers)
+	}
+	if workers > numChunks {
+		workers = numChunks
+	}
+
+	chunkBufs := make([]*bytes.Buffer, numChunks)
+	chunkSlices := make([][]byte, numChunks)
+	releaseBufs := func() {
+		for _, b := range chunkBufs {
+			if b != nil {
+				putWIMChunkRes(b)
+			}
+		}
+	}
+
+	if workers <= 1 {
+		st := getXpressEncodeState()
+		for i := range numChunks {
+			off := i * ww.chunkSize
+			end := min(off+ww.chunkSize, len(src))
+			raw := src[off:end]
+			comp := compressXPRESSWithState(st, raw)
+			if comp == nil {
+				chunkSlices[i] = raw
+			} else {
+				cb := getWIMChunkRes()
+				cb.Write(comp)
+				chunkBufs[i] = cb
+				chunkSlices[i] = cb.Bytes()
+			}
+		}
+		putXpressEncodeState(st)
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				st := getXpressEncodeState()
+				defer putXpressEncodeState(st)
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= numChunks {
+						return
+					}
+					off := i * ww.chunkSize
+					end := min(off+ww.chunkSize, len(src))
+					raw := src[off:end]
+					comp := compressXPRESSWithState(st, raw)
+					if comp == nil {
+						chunkSlices[i] = raw
+					} else {
+						cb := getWIMChunkRes()
+						cb.Write(comp)
+						chunkBufs[i] = cb
+						chunkSlices[i] = cb.Bytes()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	tableBytes := max(0, (numChunks-1)*entrySize)
+	var totalComp int64
+	for _, c := range chunkSlices {
+		totalComp += int64(len(c))
+	}
+	totalResSize := int64(tableBytes) + totalComp
+
+	if totalResSize >= origSize {
+		releaseBufs()
+		startOff := ww.offsetPos
+		if _, err := ww.dataSink.Write(src); err != nil {
+			return wimResShort{}, err
+		}
+		ww.offsetPos += origSize
+		return wimResShort{
+			size:     origSize,
+			flags:    baseResFlags,
+			offset:   startOff,
+			origSize: origSize,
+		}, nil
+	}
+
+	startOff := ww.offsetPos
+	var stackTbl [1024]byte
+	var tbl []byte
+	if tableBytes <= len(stackTbl) {
+		tbl = stackTbl[:tableBytes]
+	} else {
+		tbl = make([]byte, tableBytes)
+	}
+	var cum int64
+	for i := range max(0, numChunks-1) {
+		cum += int64(len(chunkSlices[i]))
+		if entrySize == 4 {
+			binary.LittleEndian.PutUint32(tbl[i*4:i*4+4], uint32(cum))
+		} else {
+			binary.LittleEndian.PutUint64(tbl[i*8:i*8+8], uint64(cum))
+		}
+	}
+	if len(tbl) > 0 {
+		if _, err := ww.dataSink.Write(tbl); err != nil {
+			releaseBufs()
+			return wimResShort{}, err
+		}
+	}
+	for _, c := range chunkSlices {
+		if _, err := ww.dataSink.Write(c); err != nil {
+			releaseBufs()
+			return wimResShort{}, err
+		}
+	}
+	releaseBufs()
+	ww.offsetPos += totalResSize
+	return wimResShort{
+		size:     totalResSize,
+		flags:    baseResFlags | wimResFlagComp,
+		offset:   startOff,
+		origSize: origSize,
+	}, nil
+}
+
 func (ww *wimWriter) writeResourceFromReader(r io.Reader, origSize int64, baseResFlags byte) (wimResShort, error) {
 	if origSize == 0 {
 		return wimResShort{flags: baseResFlags, offset: ww.offsetPos}, nil
 	}
 	if !ww.compress {
 		startOff := ww.offsetPos
-		buf := make([]byte, 256<<10)
+		buf := vfs.GetLargeBuf()
 		written, err := io.CopyBuffer(ww.dataSink, r, buf)
+		vfs.PutLargeBuf(buf)
 		if err != nil {
 			return wimResShort{}, err
 		}
@@ -360,48 +1082,209 @@ func (ww *wimWriter) writeResourceFromReader(r io.Reader, origSize int64, baseRe
 		}, nil
 	}
 
-	// Compress chunk-by-chunk into a buffer/spool to emit the leading chunk table.
 	numChunks := int((origSize + int64(ww.chunkSize) - 1) / int64(ww.chunkSize))
 	entrySize := 4
 	if origSize > (1 << 32) {
 		entrySize = 8
 	}
-	tableBytes := (numChunks - 1) * entrySize
-	var chunks [][]byte
-	rawChunk := make([]byte, ww.chunkSize)
-	for {
+
+	// Single-chunk fast path: sequential with zero goroutines and zero intermediate output clone.
+	if numChunks <= 1 {
+		rawChunk, pooled := getWIMChunkBuf(ww.chunkSize)
 		n, err := io.ReadFull(r, rawChunk)
-		if n > 0 {
-			comp := compressXPRESS(rawChunk[:n])
-			chunks = append(chunks, slices.Clone(comp))
-		}
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			break
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			putWIMChunkBuf(rawChunk, pooled)
 			return wimResShort{}, err
 		}
+		if n == 0 {
+			putWIMChunkBuf(rawChunk, pooled)
+			return wimResShort{flags: baseResFlags, offset: ww.offsetPos}, nil
+		}
+		st := getXpressEncodeState()
+		comp := compressXPRESSWithState(st, rawChunk[:n])
+		payload := comp
+		resFlags := baseResFlags | wimResFlagComp
+		if payload == nil {
+			payload = rawChunk[:n]
+			resFlags = baseResFlags
+		}
+		startOff := ww.offsetPos
+		if _, wErr := ww.dataSink.Write(payload); wErr != nil {
+			putXpressEncodeState(st)
+			putWIMChunkBuf(rawChunk, pooled)
+			return wimResShort{}, wErr
+		}
+		putXpressEncodeState(st)
+		putWIMChunkBuf(rawChunk, pooled)
+		ww.offsetPos += int64(len(payload))
+		return wimResShort{
+			size:     int64(len(payload)),
+			flags:    resFlags,
+			offset:   startOff,
+			origSize: origSize,
+		}, nil
 	}
 
-	// Ensure header chunk count agrees cleanly.
-	if len(chunks) != numChunks {
-		numChunks = len(chunks)
-		tableBytes = max(0, (numChunks-1)*entrySize)
+	maxWorkers := max(runtime.GOMAXPROCS(0), 1)
+	workers := maxWorkers
+	if ww.concurrency > 0 {
+		workers = min(ww.concurrency, maxWorkers)
 	}
+	if workers > numChunks {
+		workers = numChunks
+	}
+
+	chunkBufs := make([]*bytes.Buffer, numChunks)
+	releaseBufs := func() {
+		for _, b := range chunkBufs {
+			if b != nil {
+				putWIMChunkRes(b)
+			}
+		}
+	}
+	actualChunks := 0
+
+	if workers <= 1 {
+		rawChunk, pooled := getWIMChunkBuf(ww.chunkSize)
+		st := getXpressEncodeState()
+		var bytesRead int64
+		var readErr error
+		for bytesRead < origSize && actualChunks < numChunks {
+			want := ww.chunkSize
+			if rem := origSize - bytesRead; rem < int64(want) {
+				want = int(rem)
+			}
+			n, err := io.ReadFull(r, rawChunk[:want])
+			if n > 0 {
+				comp := compressXPRESSWithState(st, rawChunk[:n])
+				if comp == nil {
+					comp = rawChunk[:n]
+				}
+				cb := getWIMChunkRes()
+				cb.Write(comp)
+				chunkBufs[actualChunks] = cb
+				actualChunks++
+				bytesRead += int64(n)
+			}
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+		putXpressEncodeState(st)
+		putWIMChunkBuf(rawChunk, pooled)
+		if readErr != nil {
+			releaseBufs()
+			return wimResShort{}, readErr
+		}
+	} else {
+		type wimChunkJob struct {
+			idx    int
+			raw    []byte
+			pooled bool
+		}
+		jobsCh := make(chan wimChunkJob, workers*2)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				st := getXpressEncodeState()
+				defer putXpressEncodeState(st)
+				for job := range jobsCh {
+					comp := compressXPRESSWithState(st, job.raw)
+					if comp == nil {
+						comp = job.raw
+					}
+					cb := getWIMChunkRes()
+					cb.Write(comp)
+					chunkBufs[job.idx] = cb
+					putWIMChunkBuf(job.raw, job.pooled)
+				}
+			}()
+		}
+
+		var readErr error
+		var bytesRead int64
+		for bytesRead < origSize && actualChunks < numChunks {
+			want := ww.chunkSize
+			if rem := origSize - bytesRead; rem < int64(want) {
+				want = int(rem)
+			}
+			rawChunk, pooled := getWIMChunkBuf(ww.chunkSize)
+			n, err := io.ReadFull(r, rawChunk[:want])
+			if n > 0 {
+				jobsCh <- wimChunkJob{idx: actualChunks, raw: rawChunk[:n], pooled: pooled}
+				actualChunks++
+				bytesRead += int64(n)
+			} else {
+				putWIMChunkBuf(rawChunk, pooled)
+			}
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+		close(jobsCh)
+		wg.Wait()
+		if readErr != nil {
+			releaseBufs()
+			return wimResShort{}, readErr
+		}
+	}
+
+	if actualChunks == 0 {
+		return wimResShort{flags: baseResFlags, offset: ww.offsetPos}, nil
+	}
+	chunkBufs = chunkBufs[:actualChunks]
+	numChunks = actualChunks
+	tableBytes := max(0, (numChunks-1)*entrySize)
 
 	var totalComp int64
-	for _, c := range chunks {
-		totalComp += int64(len(c))
+	for _, cb := range chunkBufs {
+		totalComp += int64(cb.Len())
 	}
 	totalResSize := int64(tableBytes) + totalComp
 
-	// If compressed table + chunks don't beat uncompressed origSize, write uncompressed.
-	// Note: for safety on mixed streams, read chunks directly if fallback or write compressed WIM resource.
+	if totalResSize >= origSize {
+		if rs, ok := r.(io.Seeker); ok {
+			if _, sErr := rs.Seek(0, io.SeekStart); sErr == nil {
+				releaseBufs()
+				startOff := ww.offsetPos
+				buf := vfs.GetLargeBuf()
+				written, cErr := io.CopyBuffer(ww.dataSink, r, buf)
+				vfs.PutLargeBuf(buf)
+				if cErr != nil {
+					return wimResShort{}, cErr
+				}
+				ww.offsetPos += written
+				return wimResShort{
+					size:     written,
+					flags:    baseResFlags,
+					offset:   startOff,
+					origSize: origSize,
+				}, nil
+			}
+		}
+	}
+
 	startOff := ww.offsetPos
-	tbl := make([]byte, tableBytes)
+	var stackTbl [1024]byte
+	var tbl []byte
+	if tableBytes <= len(stackTbl) {
+		tbl = stackTbl[:tableBytes]
+	} else {
+		tbl = make([]byte, tableBytes)
+	}
 	var cum int64
 	for i := range max(0, numChunks-1) {
-		cum += int64(len(chunks[i]))
+		cum += int64(chunkBufs[i].Len())
 		if entrySize == 4 {
 			binary.LittleEndian.PutUint32(tbl[i*4:i*4+4], uint32(cum))
 		} else {
@@ -410,14 +1293,17 @@ func (ww *wimWriter) writeResourceFromReader(r io.Reader, origSize int64, baseRe
 	}
 	if len(tbl) > 0 {
 		if _, err := ww.dataSink.Write(tbl); err != nil {
+			releaseBufs()
 			return wimResShort{}, err
 		}
 	}
-	for _, c := range chunks {
-		if _, err := ww.dataSink.Write(c); err != nil {
+	for _, cb := range chunkBufs {
+		if _, err := ww.dataSink.Write(cb.Bytes()); err != nil {
+			releaseBufs()
 			return wimResShort{}, err
 		}
 	}
+	releaseBufs()
 	ww.offsetPos += totalResSize
 	return wimResShort{
 		size:     totalResSize,
@@ -435,7 +1321,10 @@ func (ww *wimWriter) Close() error {
 	}
 	ww.closed = true
 	if ww.spool != nil {
-		defer ww.spool.cleanup()
+		defer func() {
+			putWIMSpool(ww.spool)
+			ww.spool = nil
+		}()
 	}
 
 	// 1. Serialize Metadata Resource (Image #1 DIRENTRY tree)

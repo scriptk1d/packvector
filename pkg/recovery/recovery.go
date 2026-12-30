@@ -12,25 +12,121 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scriptk1d/packvector/pkg/simd"
 )
 
 const (
-	recVersion      uint16 = 1
-	recHeaderFixed  int    = 64 // 8 magic + 2 ver + 2 K + 2 M + 2 flags + 8 origSize + 8 shardSize + 32 origSHA256
-	maxDataShards   int    = 200
-	maxTotalShards  int    = 255
-	minShardBytes   int64  = 4 << 10
-	maxShardBytes   int64  = 64 << 30
-	stripeChunkSize int    = 64 << 10 // L2-cache-friendly stripe size for AVX2/NEON GF(2^8)
+	recVersion           uint16 = 1
+	recHeaderFixed       int    = 64 // 8 magic + 2 ver + 2 K + 2 M + 2 flags + 8 origSize + 8 shardSize + 32 origSHA256
+	maxDataShards        int    = 200
+	maxTotalShards       int    = 255
+	minShardBytes        int64  = 4 << 10
+	maxShardBytes        int64  = 64 << 30
+	stripeChunkSize      int    = 64 << 10 // L2-cache-friendly stripe size for AVX2/AVX-512/NEON GF(2^8)
+	maxRecoverySlabBytes int64  = 32 << 20 // Single-read contiguous slab limit for Create
 )
+
+var (
+	zero64K [stripeChunkSize]byte
+
+	stripe64KPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, stripeChunkSize)
+			return &b
+		},
+	}
+
+	origBuf256KPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 256<<10)
+			return &b
+		},
+	}
+
+	recoverySlabSizes = [...]int{
+		256 << 10,
+		1 << 20,
+		4 << 20,
+		8 << 20,
+		16 << 20,
+		32 << 20,
+	}
+
+	recoverySlabPools = [len(recoverySlabSizes)]sync.Pool{
+		{New: func() any { b := make([]byte, recoverySlabSizes[0]); return &b }},
+		{New: func() any { b := make([]byte, recoverySlabSizes[1]); return &b }},
+		{New: func() any { b := make([]byte, recoverySlabSizes[2]); return &b }},
+		{New: func() any { b := make([]byte, recoverySlabSizes[3]); return &b }},
+		{New: func() any { b := make([]byte, recoverySlabSizes[4]); return &b }},
+		{New: func() any { b := make([]byte, recoverySlabSizes[5]); return &b }},
+	}
+
+	sha256StatePool = sync.Pool{
+		New: func() any {
+			return &sha256State{h: sha256.New()}
+		},
+	}
+)
+
+func acquireRecoverySlab(size int) (*[]byte, int) {
+	for idx, capBytes := range recoverySlabSizes {
+		if size <= capBytes {
+			return recoverySlabPools[idx].Get().(*[]byte), idx
+		}
+	}
+	b := make([]byte, size)
+	return &b, -1
+}
+
+func releaseRecoverySlab(ptr *[]byte, idx int) {
+	if ptr == nil || idx < 0 || idx >= len(recoverySlabPools) {
+		return
+	}
+	recoverySlabPools[idx].Put(ptr)
+}
+
+func acquireSHA256State() *sha256State {
+	s := sha256StatePool.Get().(*sha256State)
+	s.Reset()
+	return s
+}
+
+func releaseSHA256State(s *sha256State) {
+	if s == nil {
+		return
+	}
+	s.Reset()
+	sha256StatePool.Put(s)
+}
+
+func readFileRangeAt(ctx context.Context, f *os.File, dst []byte, baseOff int64) (int, error) {
+	pos := 0
+	for pos < len(dst) {
+		if err := ctx.Err(); err != nil {
+			return pos, err
+		}
+		n, err := f.ReadAt(dst[pos:], baseOff+int64(pos))
+		if n > 0 {
+			pos += n
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return pos, nil
+			}
+			return pos, err
+		}
+	}
+	return pos, nil
+}
 
 var (
 	recMagic = [8]byte{'P', 'V', 'R', 'E', 'C', '0', '0', '1'}
@@ -188,8 +284,9 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 		workers = max(runtime.GOMAXPROCS(0), 1)
 	}
 
-	// Read/hash original file & shard hashes while computing parity shards in striped cache-hot passes.
-	origHasher := sha256.New()
+	// Acquire pooled SHA-256 states so large/batch recovery operations avoid heap churn.
+	origState := acquireSHA256State()
+	defer releaseSHA256State(origState)
 	shardHashes := make([][32]byte, k+m)
 
 	// Allocate parity buffers (for typical archives, parity is 10% of size).
@@ -212,148 +309,336 @@ func Create(ctx context.Context, archivePath, recPath string, opts CreateOptions
 		return ProtectReport{}, err
 	}
 
-	// Compute original file SHA-256 concurrently while encoding parity shards across all CPU cores!
-	dataHashers := make([]*sha256State, k)
+	var dataHashArr [maxDataShards]*sha256State
+	var parityHashArr [maxTotalShards]*sha256State
+	dataHashers := dataHashArr[:k]
 	for i := range k {
-		dataHashers[i] = newSHA256State()
+		dataHashers[i] = acquireSHA256State()
 	}
-	parityHashers := make([]*sha256State, m)
+	defer func() {
+		for i := range k {
+			releaseSHA256State(dataHashers[i])
+		}
+	}()
+	parityHashers := parityHashArr[:m]
 	for i := range m {
-		parityHashers[i] = newSHA256State()
+		parityHashers[i] = acquireSHA256State()
 	}
-
-	var (
-		origSHA  [32]byte
-		origErr  error
-		origDone = make(chan struct{})
-	)
-	go func() {
-		defer close(origDone)
-		if origSize <= 0 {
-			copy(origSHA[:], origHasher.Sum(nil))
-			return
+	defer func() {
+		for i := range m {
+			releaseSHA256State(parityHashers[i])
 		}
-		buf := make([]byte, 256<<10)
-		var pos int64
-		for pos < origSize {
-			if err := ctx.Err(); err != nil {
-				origErr = err
-				return
-			}
-			n, rErr := inFile.ReadAt(buf, pos)
-			if n > 0 {
-				origHasher.Write(buf[:n])
-				pos += int64(n)
-			}
-			if rErr == io.EOF {
-				break
-			}
-			if rErr != nil {
-				origErr = rErr
-				return
-			}
-		}
-		copy(origSHA[:], origHasher.Sum(nil))
 	}()
 
-	// Pre-allocate reusable stripe buffers once (zero per-stripe heap allocations).
-	maxStripe := int(min(int64(stripeChunkSize), shardSize))
-	dataStripes := make([][]byte, k)
-	for s := range k {
-		dataStripes[s] = make([]byte, maxStripe)
-	}
-	parityStripes := make([][]byte, m)
-	for p := range m {
-		parityStripes[p] = make([]byte, maxStripe)
-	}
+	var origSHA [32]byte
 
-	// Striped SIMD encoding: read & hash K data shards in parallel, then compute M parity stripes via AVX2/NEON MulAddGF256!
-	for stripeOff := int64(0); stripeOff < shardSize; stripeOff += int64(stripeChunkSize) {
-		if err := ctx.Err(); err != nil {
-			<-origDone
-			return ProtectReport{}, err
-		}
-		stripeLen := int(min(int64(stripeChunkSize), shardSize-stripeOff))
+	if origSize <= maxRecoverySlabBytes {
+		var slab []byte
+		if origSize > 0 {
+			slabPtr, slabIdx := acquireRecoverySlab(int(origSize))
+			defer releaseRecoverySlab(slabPtr, slabIdx)
+			slab = (*slabPtr)[:origSize]
 
-		var (
-			readWG  sync.WaitGroup
-			readErr error
-			errOnce sync.Once
-		)
-		sCh := make(chan int, k)
-		for s := range k {
-			sCh <- s
-		}
-		close(sCh)
-		rWorkers := min(workers, k)
-		readWG.Add(rWorkers)
-		for range rWorkers {
-			go func() {
-				defer readWG.Done()
-				for s := range sCh {
-					buf := dataStripes[s][:stripeLen]
-					fileOff := int64(s)*shardSize + stripeOff
-					if fileOff < origSize {
-						toRead := int(min(int64(stripeLen), origSize-fileOff))
-						n, rErr := inFile.ReadAt(buf[:toRead], fileOff)
-						if rErr != nil && !errors.Is(rErr, io.EOF) {
+			rChunks := min(workers, max(1, int(origSize/(512<<10))))
+			if rChunks <= 1 {
+				nRead, rErr := readFileRangeAt(ctx, inFile, slab, 0)
+				if rErr != nil {
+					return ProtectReport{}, rErr
+				}
+				slab = slab[:nRead]
+			} else {
+				var (
+					rWG     sync.WaitGroup
+					readErr error
+					errOnce sync.Once
+				)
+				chunkSpan := (origSize + int64(rChunks) - 1) / int64(rChunks)
+				rWG.Add(rChunks)
+				for c := range rChunks {
+					startOff := int64(c) * chunkSpan
+					if startOff >= origSize {
+						rWG.Done()
+						continue
+					}
+					endOff := min(startOff+chunkSpan, origSize)
+					dst := slab[startOff:endOff]
+					go func() {
+						defer rWG.Done()
+						nRead, rErr := readFileRangeAt(ctx, inFile, dst, startOff)
+						if rErr != nil {
 							errOnce.Do(func() { readErr = rErr })
 							return
 						}
-						if n < stripeLen {
-							clear(buf[n:])
+						if nRead < len(dst) {
+							clear(dst[nRead:])
 						}
-					} else {
-						clear(buf)
-					}
-					dataHashers[s].Write(buf)
+					}()
 				}
-			}()
+				rWG.Wait()
+				if readErr != nil {
+					return ProtectReport{}, readErr
+				}
+			}
 		}
-		readWG.Wait()
-		if readErr != nil {
-			<-origDone
-			return ProtectReport{}, readErr
+		if err := ctx.Err(); err != nil {
+			return ProtectReport{}, err
 		}
 
-		// Fan out parity row computation across CPU cores; each core drives AVX2/NEON MulAddGF256!
-		var wg sync.WaitGroup
-		wCount := min(workers, m)
-		pCh := make(chan int, m)
-		for p := range m {
-			pCh <- p
-		}
-		close(pCh)
+		// Hash original file bytes once from the L3-resident slab while worker cores compute shard hashes and parity.
+		origDone := make(chan struct{})
+		go func() {
+			defer close(origDone)
+			if len(slab) > 0 {
+				origState.Write(slab)
+			}
+			origSHA = origState.Sum32()
+		}()
 
-		wg.Add(wCount)
-		for range wCount {
+		computeWorkers := workers
+		if workers > 1 && origSize >= 256<<10 {
+			computeWorkers = workers - 1
+		}
+
+		var nextData atomic.Int32
+		dWorkers := min(computeWorkers, k)
+		var dWG sync.WaitGroup
+		dWG.Add(dWorkers)
+		for range dWorkers {
 			go func() {
-				defer wg.Done()
-				for p := range pCh {
-					row := mat[k+p]
-					dst := parityStripes[p][:stripeLen]
-					clear(dst)
-					for s := range k {
-						gfMulAddSlice(dst, dataStripes[s][:stripeLen], row[s])
+				defer dWG.Done()
+				for {
+					s := int(nextData.Add(1) - 1)
+					if s >= k {
+						return
 					}
-					parityHashers[p].Write(dst)
+					h := dataHashers[s]
+					startOff := int64(s) * shardSize
+					var partLen int64
+					if startOff < int64(len(slab)) {
+						endOff := min(startOff+shardSize, int64(len(slab)))
+						h.Write(slab[startOff:endOff])
+						partLen = endOff - startOff
+					}
+					remZero := shardSize - partLen
+					for remZero > 0 {
+						chunk := int(min(remZero, int64(len(zero64K))))
+						h.Write(zero64K[:chunk])
+						remZero -= int64(chunk)
+					}
 				}
 			}()
 		}
-		wg.Wait()
+		dWG.Wait()
 
+		var (
+			nextParity atomic.Int32
+			parityErr  error
+			errOnce    sync.Once
+			pWG        sync.WaitGroup
+		)
+		pWorkers := min(computeWorkers, m)
+		pWG.Add(pWorkers)
+		for range pWorkers {
+			go func() {
+				defer pWG.Done()
+				pBufPtr := stripe64KPool.Get().(*[]byte)
+				defer stripe64KPool.Put(pBufPtr)
+				pBuf := *pBufPtr
+
+				for {
+					p := int(nextParity.Add(1) - 1)
+					if p >= m {
+						return
+					}
+					row := mat[k+p]
+					ph := parityHashers[p]
+					for stripeOff := int64(0); stripeOff < shardSize; stripeOff += int64(stripeChunkSize) {
+						if err := ctx.Err(); err != nil {
+							errOnce.Do(func() { parityErr = err })
+							return
+						}
+						stripeLen := int(min(int64(stripeChunkSize), shardSize-stripeOff))
+						dst := pBuf[:stripeLen]
+						clear(dst)
+						for s := range k {
+							fileOff := int64(s)*shardSize + stripeOff
+							if fileOff >= int64(len(slab)) {
+								break
+							}
+							avail := min(stripeLen, len(slab)-int(fileOff))
+							gfMulAddSlice(dst[:avail], slab[fileOff:fileOff+int64(avail)], row[s])
+						}
+						ph.Write(dst)
+						outOff := headerLen + int64(p)*shardSize + stripeOff
+						if _, wErr := tmpRec.WriteAt(dst, outOff); wErr != nil {
+							errOnce.Do(func() { parityErr = wErr })
+							return
+						}
+					}
+				}
+			}()
+		}
+		pWG.Wait()
+		<-origDone
+		if parityErr != nil {
+			return ProtectReport{}, parityErr
+		}
+	} else {
+		var (
+			origErr  error
+			origDone = make(chan struct{})
+		)
+		origBufPtr := origBuf256KPool.Get().(*[]byte)
+		defer origBuf256KPool.Put(origBufPtr)
+		origBuf := *origBufPtr
+
+		go func() {
+			defer close(origDone)
+			var pos int64
+			for pos < origSize {
+				if err := ctx.Err(); err != nil {
+					origErr = err
+					return
+				}
+				n, rErr := inFile.ReadAt(origBuf, pos)
+				if n > 0 {
+					origState.Write(origBuf[:n])
+					pos += int64(n)
+				}
+				if rErr == io.EOF {
+					break
+				}
+				if rErr != nil {
+					origErr = rErr
+					return
+				}
+			}
+			origSHA = origState.Sum32()
+		}()
+
+		var dataStripePtrArr [maxDataShards]*[]byte
+		var dataStripesArr [maxDataShards][]byte
+		dataStripePtrs := dataStripePtrArr[:k]
+		dataStripes := dataStripesArr[:k]
+		for s := range k {
+			ptr := stripe64KPool.Get().(*[]byte)
+			dataStripePtrs[s] = ptr
+			dataStripes[s] = *ptr
+		}
+		defer func() {
+			for s := range k {
+				if dataStripePtrs[s] != nil {
+					stripe64KPool.Put(dataStripePtrs[s])
+				}
+			}
+		}()
+
+		var parityStripePtrArr [maxTotalShards]*[]byte
+		var parityStripesArr [maxTotalShards][]byte
+		parityStripePtrs := parityStripePtrArr[:m]
+		parityStripes := parityStripesArr[:m]
 		for p := range m {
-			outOff := headerLen + int64(p)*shardSize + stripeOff
-			if _, err := tmpRec.WriteAt(parityStripes[p][:stripeLen], outOff); err != nil {
+			ptr := stripe64KPool.Get().(*[]byte)
+			parityStripePtrs[p] = ptr
+			parityStripes[p] = *ptr
+		}
+		defer func() {
+			for p := range m {
+				if parityStripePtrs[p] != nil {
+					stripe64KPool.Put(parityStripePtrs[p])
+				}
+			}
+		}()
+
+		// Striped SIMD encoding: read & hash K data shards in parallel, then compute M parity stripes via AVX-512/AVX2/NEON MulAddGF256!
+		for stripeOff := int64(0); stripeOff < shardSize; stripeOff += int64(stripeChunkSize) {
+			if err := ctx.Err(); err != nil {
 				<-origDone
 				return ProtectReport{}, err
 			}
-		}
-	}
+			stripeLen := int(min(int64(stripeChunkSize), shardSize-stripeOff))
 
-	<-origDone
-	if origErr != nil {
-		return ProtectReport{}, origErr
+			var (
+				readWG  sync.WaitGroup
+				nextS   atomic.Int32
+				readErr error
+				errOnce sync.Once
+			)
+			rWorkers := min(workers, k)
+			readWG.Add(rWorkers)
+			for range rWorkers {
+				go func() {
+					defer readWG.Done()
+					for {
+						s := int(nextS.Add(1) - 1)
+						if s >= k {
+							return
+						}
+						buf := dataStripes[s][:stripeLen]
+						fileOff := int64(s)*shardSize + stripeOff
+						if fileOff < origSize {
+							toRead := int(min(int64(stripeLen), origSize-fileOff))
+							n, rErr := inFile.ReadAt(buf[:toRead], fileOff)
+							if rErr != nil && !errors.Is(rErr, io.EOF) {
+								errOnce.Do(func() { readErr = rErr })
+								return
+							}
+							if n < stripeLen {
+								clear(buf[n:])
+							}
+						} else {
+							clear(buf)
+						}
+						dataHashers[s].Write(buf)
+					}
+				}()
+			}
+			readWG.Wait()
+			if readErr != nil {
+				<-origDone
+				return ProtectReport{}, readErr
+			}
+
+			// Fan out parity row computation across CPU cores; each core drives AVX-512/AVX2/NEON MulAddGF256!
+			var (
+				wg    sync.WaitGroup
+				nextP atomic.Int32
+			)
+			wCount := min(workers, m)
+			wg.Add(wCount)
+			for range wCount {
+				go func() {
+					defer wg.Done()
+					for {
+						p := int(nextP.Add(1) - 1)
+						if p >= m {
+							return
+						}
+						row := mat[k+p]
+						dst := parityStripes[p][:stripeLen]
+						clear(dst)
+						for s := range k {
+							gfMulAddSlice(dst, dataStripes[s][:stripeLen], row[s])
+						}
+						parityHashers[p].Write(dst)
+					}
+				}()
+			}
+			wg.Wait()
+
+			for p := range m {
+				outOff := headerLen + int64(p)*shardSize + stripeOff
+				if _, err := tmpRec.WriteAt(parityStripes[p][:stripeLen], outOff); err != nil {
+					<-origDone
+					return ProtectReport{}, err
+				}
+			}
+		}
+
+		<-origDone
+		if origErr != nil {
+			return ProtectReport{}, origErr
+		}
 	}
 
 	for s := range k {
@@ -960,14 +1245,16 @@ func hashShardFromReader(ctx context.Context, r io.ReaderAt, fileSize, off, shar
 }
 
 type sha256State struct {
-	h interface {
-		io.Writer
-		Sum([]byte) []byte
-	}
+	h      hash.Hash
+	sumBuf [sha256.Size]byte
 }
 
 func newSHA256State() *sha256State {
 	return &sha256State{h: sha256.New()}
+}
+
+func (s *sha256State) Reset() {
+	s.h.Reset()
 }
 
 func (s *sha256State) Write(p []byte) {
@@ -975,7 +1262,6 @@ func (s *sha256State) Write(p []byte) {
 }
 
 func (s *sha256State) Sum32() [32]byte {
-	var out [32]byte
-	copy(out[:], s.h.Sum(nil))
-	return out
+	_ = s.h.Sum(s.sumBuf[:0])
+	return s.sumBuf
 }

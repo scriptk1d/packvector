@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -194,6 +195,80 @@ func (wb *Workbench) ExecuteBatchTestIntegrity() {
 	}
 }
 
+// ExecuteBatchAudit runs static and security-rule audits across all dropped archives.
+func (wb *Workbench) ExecuteBatchAudit() {
+	paths := slices.Clone(wb.BatchArchivePaths.Peek())
+	wb.BatchModal.Set(false)
+	if len(paths) == 0 {
+		return
+	}
+	pwdProv := wb.InteractivePasswordProvider()
+	maxRatio, _, defCharset, threads := wb.Session.EnginePreferences()
+	if r, err := strconv.Atoi(strings.TrimSpace(wb.SettingBombRatio.Peek())); err == nil && r >= 10 {
+		maxRatio = float64(r)
+	}
+	if maxRatio < 10 {
+		maxRatio = 100
+	}
+	maxEntries, _ := strconv.Atoi(strings.TrimSpace(wb.SettingDeepAuditLimit.Peek()))
+	if maxEntries <= 0 {
+		maxEntries = 500
+	}
+
+	run := func() {
+		ctx, xferSeq := wb.BeginTransfer("audit", wb.tPeek("batch.audit_all"), fmt.Sprintf("%d archive(s)", len(paths)), int64(len(paths)), int64(len(paths)))
+		flagged := 0
+		totalThreats := 0
+		checked := 0
+		for _, arcPath := range paths {
+			if ctx.Err() != nil {
+				break
+			}
+			sess := engine.NewSession()
+			sess.SetEnginePreferences(maxRatio, true, defCharset, threads)
+			if err := sess.OpenRootFile(ctx, arcPath, pwdProv); err != nil {
+				flagged++
+				totalThreats++
+				_ = sess.Close()
+				continue
+			}
+			_, scanErr := sess.RunDeepSecurityAudit(ctx, maxEntries, nil)
+			totalIssues, _, _, _ := sess.ScopedAuditCounts("")
+			_ = sess.Close()
+			checked++
+			if scanErr != nil || totalIssues > 0 {
+				flagged++
+				if totalIssues > 0 {
+					totalThreats += totalIssues
+				} else {
+					totalThreats++
+				}
+			}
+		}
+		wb.FinishTransfer(xferSeq)
+		wb.postUI(func() {
+			if flagged > 0 {
+				wb.ToastMgr.Push(
+					wb.tPeek("batch.audit_all"),
+					wb.tPeek("toast.audit_flagged_done", checked, flagged, totalThreats),
+					feedback.ToneDanger,
+				)
+				return
+			}
+			wb.ToastMgr.Push(
+				wb.tPeek("batch.audit_all"),
+				wb.tPeek("toast.audit_clean_done", checked, len(paths)),
+				feedback.ToneSuccess,
+			)
+		})
+	}
+	if wb.MainWin == nil {
+		run()
+	} else {
+		go run()
+	}
+}
+
 // ExecuteBatchPackTogether queues all dropped archives into the Pack modal to bundle into a new archive.
 func (wb *Workbench) ExecuteBatchPackTogether() {
 	paths := slices.Clone(wb.BatchArchivePaths.Peek())
@@ -280,6 +355,9 @@ func (wb *Workbench) renderBatchArchiveModal() {
 								})
 								renderSquareToolbarButton(wb.tPeek("batch.test_all"), wb.tPeek("batch.test_all"), icons.Check, false, func() {
 									wb.ExecuteBatchTestIntegrity()
+								})
+								renderSquareToolbarButton(wb.tPeek("batch.audit_all"), wb.tPeek("batch.audit_all"), icons.Shield, false, func() {
+									wb.ExecuteBatchAudit()
 								})
 								renderSquareToolbarButton(wb.tPeek("batch.pack_together"), wb.tPeek("batch.pack_together"), icons.ArchiveZip, false, func() {
 									wb.ExecuteBatchPackTogether()

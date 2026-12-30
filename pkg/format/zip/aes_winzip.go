@@ -8,9 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
-	"crypto/pbkdf2"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
@@ -19,6 +17,9 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"math/bits"
+	"runtime"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -52,6 +53,7 @@ const (
 	pbkdf2IterCount int    = 1000
 	pwvLen          int    = 2
 	hmacTagLen      int    = 10
+	winzipChunkSize int    = 128 << 10
 )
 
 var (
@@ -152,75 +154,148 @@ func AppendWinZipExtra(extra []byte, info WinZipExtra) []byte {
 	return append(out, block[:]...)
 }
 
-// deriveWinZipKeys computes RFC 8018 PBKDF2-HMAC-SHA1 (1000 rounds) using Go's optimized
-// crypto/pbkdf2.Key (with an automatic HMAC-SHA1 fallback if FIPS-140 restricts SHA-1 PBKDF2).
+// deriveWinZipKeys computes RFC 8018 PBKDF2-HMAC-SHA1 (1000 rounds) using the 4-way AVX2
+// assembly kernel on amd64 or the zero-alloc stack HMAC-SHA1 scalar fallback.
 func deriveWinZipKeys(password, salt []byte, strength AESStrength) (aesKey, hmacKey []byte, pwv [2]byte, err error) {
-	keyLen, err := strength.KeyLen()
+	var buf [80]byte
+	defer clear(buf[:])
+
+	keyLen, pwv, err := deriveWinZipKeysFixed(&buf, password, salt, strength)
 	if err != nil {
 		return nil, nil, pwv, err
 	}
-	totalLen := 2*keyLen + pwvLen
-
-	if derived, kErr := pbkdf2.Key(sha1.New, string(password), salt, pbkdf2IterCount, totalLen); kErr == nil && len(derived) == totalLen {
-		aesKey = bytes.Clone(derived[:keyLen])
-		hmacKey = bytes.Clone(derived[keyLen : 2*keyLen])
-		copy(pwv[:], derived[2*keyLen:2*keyLen+pwvLen])
-		clear(derived)
-		return aesKey, hmacKey, pwv, nil
-	}
-
-	prf := hmac.New(sha1.New, password)
-	hashLen := prf.Size()
-	numBlocks := (totalLen + hashLen - 1) / hashLen
-
-	derived := make([]byte, 0, numBlocks*hashLen)
-	var blkIdx [4]byte
-	var u [20]byte
-	var t [20]byte
-	defer func() {
-		clear(u[:])
-		clear(t[:])
-		clear(derived)
-	}()
-
-	for block := 1; block <= numBlocks; block++ {
-		prf.Reset()
-		prf.Write(salt)
-		binary.BigEndian.PutUint32(blkIdx[:], uint32(block))
-		prf.Write(blkIdx[:])
-		sum := prf.Sum(u[:0])
-		copy(t[:], sum)
-
-		for iter := 2; iter <= pbkdf2IterCount; iter++ {
-			prf.Reset()
-			prf.Write(u[:])
-			_ = prf.Sum(u[:0])
-			subtle.XORBytes(t[:], t[:], u[:])
-		}
-		derived = append(derived, t[:]...)
-	}
-
-	aesKey = bytes.Clone(derived[:keyLen])
-	hmacKey = bytes.Clone(derived[keyLen : 2*keyLen])
-	copy(pwv[:], derived[2*keyLen:2*keyLen+pwvLen])
+	aesKey = bytes.Clone(buf[:keyLen])
+	hmacKey = bytes.Clone(buf[keyLen : 2*keyLen])
 	return aesKey, hmacKey, pwv, nil
+}
+
+var forceScalarWinZipCTR bool
+
+var aesSbox = [256]byte{
+	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+	0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+	0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+	0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+	0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+	0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+	0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+	0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+	0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+	0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+	0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+	0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+	0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+	0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+	0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+	0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+}
+
+var aesRcon = [10]byte{0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36}
+
+func aesSubWord(w uint32) uint32 {
+	return uint32(aesSbox[w>>24])<<24 |
+		uint32(aesSbox[(w>>16)&0xff])<<16 |
+		uint32(aesSbox[(w>>8)&0xff])<<8 |
+		uint32(aesSbox[w&0xff])
 }
 
 // winzipCTR implements Brian Gladman's little-endian AES-CTR mode (128-bit counter starting at 1).
 type winzipCTR struct {
 	block   cipher.Block
+	nr      int
+	xk      [60]uint32
 	counter [aes.BlockSize]byte
 	ksBuf   [64 * aes.BlockSize]byte
 	ksPos   int
 	ksEnd   int
 }
 
+var winzipCTRPool = sync.Pool{
+	New: func() any {
+		return new(winzipCTR)
+	},
+}
+
+func (c *winzipCTR) initKey(aesKey []byte) error {
+	var nr int
+	switch len(aesKey) {
+	case 16:
+		nr = 10
+	case 24:
+		nr = 12
+	case 32:
+		nr = 14
+	default:
+		return aes.KeySizeError(len(aesKey))
+	}
+
+	c.nr = nr
+	clear(c.counter[:])
+	c.ksPos = 0
+	c.ksEnd = 0
+
+	if !canUseWinZipAESNI() {
+		b, err := aes.NewCipher(aesKey)
+		if err != nil {
+			return err
+		}
+		c.block = b
+	} else {
+		c.block = nil
+	}
+
+	var w [60]uint32
+	defer clear(w[:])
+
+	nk := len(aesKey) / 4
+	for i := range nk {
+		w[i] = binary.BigEndian.Uint32(aesKey[4*i : 4*i+4])
+	}
+	totalWords := (nr + 1) * 4
+	for i := nk; i < totalWords; i++ {
+		t := w[i-1]
+		if i%nk == 0 {
+			t = aesSubWord(bits.RotateLeft32(t, 8)) ^ (uint32(aesRcon[i/nk-1]) << 24)
+		} else if nk > 6 && i%nk == 4 {
+			t = aesSubWord(t)
+		}
+		w[i] = w[i-nk] ^ t
+	}
+	for i := range totalWords {
+		c.xk[i] = bits.ReverseBytes32(w[i])
+	}
+	return nil
+}
+
 func newWinZipCTR(aesKey []byte) (*winzipCTR, error) {
-	b, err := aes.NewCipher(aesKey)
-	if err != nil {
+	ctr := new(winzipCTR)
+	if err := ctr.initKey(aesKey); err != nil {
 		return nil, err
 	}
-	return &winzipCTR{block: b}, nil
+	return ctr, nil
+}
+
+func acquireWinZipCTR(aesKey []byte) (*winzipCTR, error) {
+	ctr := winzipCTRPool.Get().(*winzipCTR)
+	if err := ctr.initKey(aesKey); err != nil {
+		releaseWinZipCTR(ctr)
+		return nil, err
+	}
+	return ctr, nil
+}
+
+func releaseWinZipCTR(c *winzipCTR) {
+	if c == nil {
+		return
+	}
+	c.block = nil
+	c.nr = 0
+	c.ksPos = 0
+	c.ksEnd = 0
+	clear(c.xk[:])
+	clear(c.counter[:])
+	clear(c.ksBuf[:])
+	winzipCTRPool.Put(c)
 }
 
 func (c *winzipCTR) incLittleEndian() {
@@ -236,11 +311,39 @@ func (c *winzipCTR) XORKeyStream(dst, src []byte) {
 	if len(dst) < len(src) {
 		panic("zip/aes: dst smaller than src")
 	}
+	useAESNI := canUseWinZipAESNI()
 	for len(src) > 0 {
-		if c.ksPos >= c.ksEnd {
-			neededBlocks := min((len(src)+aes.BlockSize-1)/aes.BlockSize, 64)
-			c.ksEnd = neededBlocks * aes.BlockSize
-			c.ksPos = 0
+		if c.ksPos < c.ksEnd {
+			n := simd.XorBytes(dst, src, c.ksBuf[c.ksPos:c.ksEnd])
+			c.ksPos += n
+			dst = dst[n:]
+			src = src[n:]
+			continue
+		}
+		if len(src) >= 128 && useAESNI {
+			chunks8 := len(src) / 128
+			neededBlocks := uint64(chunks8) * 8
+			lo := binary.LittleEndian.Uint64(c.counter[:8])
+			if ^uint64(0)-lo >= neededBlocks {
+				hi := binary.LittleEndian.Uint64(c.counter[8:16])
+				aesCTRBlocks8Asm(c.nr, &c.xk, &dst[0], &src[0], chunks8, lo, hi)
+				binary.LittleEndian.PutUint64(c.counter[:8], lo+neededBlocks)
+				processed := chunks8 * 128
+				dst = dst[processed:]
+				src = src[processed:]
+				continue
+			}
+		}
+
+		neededBlocks := min((len(src)+aes.BlockSize-1)/aes.BlockSize, 64)
+		c.ksEnd = neededBlocks * aes.BlockSize
+		c.ksPos = 0
+		if useAESNI {
+			for off := 0; off < c.ksEnd; off += aes.BlockSize {
+				c.incLittleEndian()
+				aesEncryptBlockAsm(c.nr, &c.xk, &c.ksBuf[off], &c.counter[0])
+			}
+		} else {
 			for off := 0; off < c.ksEnd; off += aes.BlockSize {
 				c.incLittleEndian()
 				c.block.Encrypt(c.ksBuf[off:off+aes.BlockSize], c.counter[:])
@@ -279,58 +382,96 @@ func OpenWinZipAES(f *kpzip.File, password []byte) (io.ReadCloser, error) {
 		return nil, err
 	}
 
-	headerBuf := make([]byte, saltLen+pwvLen)
+	var headerArr [18]byte
+	headerBuf := headerArr[:saltLen+pwvLen]
 	if _, err := io.ReadFull(rawReader, headerBuf); err != nil {
 		return nil, ErrTruncatedStream
 	}
 	salt := headerBuf[:saltLen]
 	storedPWV := headerBuf[saltLen:]
 
-	aesKey, hmacKey, derivedPWV, err := deriveWinZipKeys(password, salt, ae.Strength)
+	var keyBuf [80]byte
+	defer clear(keyBuf[:])
+
+	keyLen, derivedPWV, err := deriveWinZipKeysFixed(&keyBuf, password, salt, ae.Strength)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		clear(aesKey)
-		clear(hmacKey)
-	}()
-
 	if subtle.ConstantTimeCompare(storedPWV, derivedPWV[:]) != 1 {
 		return nil, vfs.ErrInvalidPassword
 	}
 
-	ctr, err := newWinZipCTR(aesKey)
+	ctr, err := acquireWinZipCTR(keyBuf[:keyLen])
 	if err != nil {
 		return nil, err
 	}
+	mac := acquireWinZipHMAC(keyBuf[keyLen : 2*keyLen])
+
 	authDec := &authDecryptReader{
 		raw:       rawReader,
 		ctr:       ctr,
-		mac:       hmac.New(sha1.New, hmacKey),
+		mac:       mac,
 		remaining: cipherLen,
 	}
 
 	decomp, err := wrapInnerDecompressorSized(authDec, ae.ActualMethod, int64(f.UncompressedSize64))
 	if err != nil {
+		authDec.release()
 		return nil, err
+	}
+
+	wrapped := &authDecryptCloser{
+		rc:      decomp,
+		authDec: authDec,
 	}
 
 	if ae.Version == AE1 {
 		return &crc32VerifyCloser{
-			rc:       decomp,
+			rc:       wrapped,
 			hash:     crc32.NewIEEE(),
 			expected: f.CRC32,
 		}, nil
 	}
-	return decomp, nil
+	return wrapped, nil
+}
+
+type authDecryptCloser struct {
+	rc      io.ReadCloser
+	authDec *authDecryptReader
+}
+
+func (a *authDecryptCloser) Read(p []byte) (int, error) {
+	return a.rc.Read(p)
+}
+
+func (a *authDecryptCloser) Close() error {
+	err := a.rc.Close()
+	a.authDec.release()
+	return err
 }
 
 type authDecryptReader struct {
 	raw       io.Reader
 	ctr       *winzipCTR
-	mac       hash.Hash
+	mac       *winzipHMAC
 	remaining int64
 	verified  bool
+	released  bool
+}
+
+func (r *authDecryptReader) release() {
+	if r.released {
+		return
+	}
+	r.released = true
+	if r.ctr != nil {
+		releaseWinZipCTR(r.ctr)
+		r.ctr = nil
+	}
+	if r.mac != nil {
+		releaseWinZipHMAC(r.mac)
+		r.mac = nil
+	}
 }
 
 func (r *authDecryptReader) Read(p []byte) (int, error) {
@@ -346,7 +487,7 @@ func (r *authDecryptReader) Read(p []byte) (int, error) {
 	n, err := r.raw.Read(p)
 	if n > 0 {
 		chunk := p[:n]
-		r.mac.Write(chunk)
+		_, _ = r.mac.Write(chunk)
 		r.ctr.XORKeyStream(chunk, chunk)
 		r.remaining -= int64(n)
 	}
@@ -368,12 +509,15 @@ func (r *authDecryptReader) verifyTagOnce() error {
 		return nil
 	}
 	r.verified = true
+	defer r.release()
+
 	var storedTag [hmacTagLen]byte
 	if _, err := io.ReadFull(r.raw, storedTag[:]); err != nil {
 		return ErrTruncatedStream
 	}
-	computed := r.mac.Sum(nil)[:hmacTagLen]
-	if !hmac.Equal(computed, storedTag[:]) {
+	var computed [hmacTagLen]byte
+	r.mac.SumTag(&computed)
+	if !hmac.Equal(computed[:], storedTag[:]) {
 		return fmt.Errorf("%w (%w)", vfs.ErrInvalidPassword, ErrHMACMismatch)
 	}
 	return nil
@@ -425,9 +569,9 @@ func wrapInnerDecompressorSized(r io.Reader, method uint16, uncompSize int64) (i
 	}
 }
 
-// encryptWinZipAESPayload encrypts an already-compressed payload into a complete WinZip AE-2 blob
-// (salt || pwv || AES-CTR ciphertext || HMAC-SHA1-80 tag) in one stateless call safe for multi-core workers.
-func encryptWinZipAESPayload(plainComp []byte, password []byte, strength AESStrength) ([]byte, error) {
+// encryptWinZipAESPayloadInto encrypts plainComp into dst (growing only if cap(dst) < totalLen)
+// and returns the exact WinZip AE-2 blob slice (salt || pwv || AES-CTR ciphertext || HMAC-SHA1-80 tag).
+func encryptWinZipAESPayloadInto(dst, plainComp, password []byte, strength AESStrength) ([]byte, error) {
 	if len(password) == 0 {
 		return nil, vfs.ErrPasswordRequired
 	}
@@ -437,39 +581,83 @@ func encryptWinZipAESPayload(plainComp []byte, password []byte, strength AESStre
 	}
 
 	totalLen := saltLen + pwvLen + len(plainComp) + hmacTagLen
-	out := make([]byte, totalLen)
+	var out []byte
+	if cap(dst) >= totalLen {
+		out = dst[:totalLen]
+	} else {
+		out = make([]byte, totalLen)
+	}
+
 	salt := out[:saltLen]
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return nil, err
 	}
 
-	aesKey, hmacKey, pwv, err := deriveWinZipKeys(password, salt, strength)
+	var keyBuf [80]byte
+	defer clear(keyBuf[:])
+
+	keyLen, pwv, err := deriveWinZipKeysFixed(&keyBuf, password, salt, strength)
 	if err != nil {
 		return nil, err
 	}
-	ctr, err := newWinZipCTR(aesKey)
-	clear(aesKey)
+
+	ctr, err := acquireWinZipCTR(keyBuf[:keyLen])
 	if err != nil {
-		clear(hmacKey)
 		return nil, err
 	}
+	defer releaseWinZipCTR(ctr)
+
+	mac := acquireWinZipHMAC(keyBuf[keyLen : 2*keyLen])
+	defer releaseWinZipHMAC(mac)
 
 	copy(out[saltLen:saltLen+pwvLen], pwv[:])
 	cipherStart := saltLen + pwvLen
 	cipherEnd := cipherStart + len(plainComp)
 	cipherSlice := out[cipherStart:cipherEnd]
-	if len(plainComp) > 0 {
-		ctr.XORKeyStream(cipherSlice, plainComp)
+
+	// Encrypt and authenticate in L2-cache-hot 128 KiB stripes aligned to aesCTRBlocks8Asm & sha1.blockAVX2.
+	if len(plainComp) >= 512<<10 && runtime.GOMAXPROCS(0) > 1 {
+		ch := make(chan [2]int, 2)
+		macDone := make(chan struct{})
+		go func() {
+			defer close(macDone)
+			for span := range ch {
+				_, _ = mac.Write(cipherSlice[span[0]:span[1]])
+			}
+		}()
+		for off := 0; off < len(plainComp); off += winzipChunkSize {
+			end := min(off+winzipChunkSize, len(plainComp))
+			ctr.XORKeyStream(cipherSlice[off:end], plainComp[off:end])
+			ch <- [2]int{off, end}
+		}
+		close(ch)
+		<-macDone
+	} else {
+		for off := 0; off < len(plainComp); off += winzipChunkSize {
+			end := min(off+winzipChunkSize, len(plainComp))
+			cChunk := cipherSlice[off:end]
+			ctr.XORKeyStream(cChunk, plainComp[off:end])
+			_, _ = mac.Write(cChunk)
+		}
 	}
 
-	mac := hmac.New(sha1.New, hmacKey)
-	clear(hmacKey)
-	if len(cipherSlice) > 0 {
-		mac.Write(cipherSlice)
-	}
-	var tagBuf [20]byte
-	copy(out[cipherEnd:], mac.Sum(tagBuf[:0])[:hmacTagLen])
+	var tagBuf [hmacTagLen]byte
+	mac.SumTag(&tagBuf)
+	copy(out[cipherEnd:], tagBuf[:])
 	return out, nil
+}
+
+// encryptWinZipAESPayload encrypts an already-compressed payload into a complete WinZip AE-2 blob
+// (salt || pwv || AES-CTR ciphertext || HMAC-SHA1-80 tag) in one stateless call safe for multi-core workers.
+func encryptWinZipAESPayload(plainComp []byte, password []byte, strength AESStrength) ([]byte, error) {
+	return encryptWinZipAESPayloadInto(nil, plainComp, password, strength)
+}
+
+var winzipScratch128KPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, winzipChunkSize)
+		return &b
+	},
 }
 
 // CreateWinZipAES opens a streaming WinZip AE-2 (AES-256) writer over zw.CreateRaw(fh).
@@ -498,21 +686,23 @@ func CreateWinZipAES(
 		return nil, fmt.Errorf("%w: method %d", ErrUnsupportedCodec, innerMethod)
 	}
 
-	salt := make([]byte, saltLen)
+	var saltArr [16]byte
+	salt := saltArr[:saltLen]
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return nil, err
 	}
-	aesKey, hmacKey, pwv, err := deriveWinZipKeys(password, salt, strength)
+
+	var keyBuf [80]byte
+	defer clear(keyBuf[:])
+
+	keyLen, pwv, err := deriveWinZipKeysFixed(&keyBuf, password, salt, strength)
 	if err != nil {
 		return nil, err
 	}
-	ctr, err := newWinZipCTR(aesKey)
+	ctr, err := acquireWinZipCTR(keyBuf[:keyLen])
 	if err != nil {
-		clear(aesKey)
-		clear(hmacKey)
 		return nil, err
 	}
-	clear(aesKey)
 
 	prepareRawAESHeader(fh, WinZipExtra{
 		Version:      AE2,
@@ -522,29 +712,32 @@ func CreateWinZipAES(
 
 	rawOut, err := zw.CreateRaw(fh)
 	if err != nil {
-		clear(hmacKey)
+		releaseWinZipCTR(ctr)
 		return nil, err
 	}
 
 	if _, err := rawOut.Write(salt); err != nil {
-		clear(hmacKey)
+		releaseWinZipCTR(ctr)
 		return nil, err
 	}
 	if _, err := rawOut.Write(pwv[:]); err != nil {
-		clear(hmacKey)
+		releaseWinZipCTR(ctr)
 		return nil, err
 	}
 
-	mac := hmac.New(sha1.New, hmacKey)
-	clear(hmacKey)
+	mac := acquireWinZipHMAC(keyBuf[keyLen : 2*keyLen])
+	bufPtr := winzipScratch128KPool.Get().(*[]byte)
 
 	encSink := &ctrEncryptMACWriter{
-		dst: rawOut,
-		ctr: ctr,
-		mac: mac,
+		dst:    rawOut,
+		ctr:    ctr,
+		mac:    mac,
+		bufPtr: bufPtr,
+		buf:    *bufPtr,
 	}
 	compWriter, err := wrapInnerCompressor(encSink, innerMethod, level)
 	if err != nil {
+		encSink.release()
 		return nil, err
 	}
 
@@ -560,30 +753,72 @@ func CreateWinZipAES(
 type ctrEncryptMACWriter struct {
 	dst         io.Writer
 	ctr         *winzipCTR
-	mac         hash.Hash
-	scratch     [32 << 10]byte
+	mac         *winzipHMAC
+	bufPtr      *[]byte
+	buf         []byte
+	bufLen      int
 	cipherBytes uint64
+}
+
+func (w *ctrEncryptMACWriter) flushBuf() error {
+	if w.bufLen == 0 {
+		return nil
+	}
+	chunk := w.buf[:w.bufLen]
+	w.ctr.XORKeyStream(chunk, chunk)
+	_, _ = w.mac.Write(chunk)
+	n, err := w.dst.Write(chunk)
+	w.cipherBytes += uint64(n)
+	w.bufLen = 0
+	return err
 }
 
 func (w *ctrEncryptMACWriter) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
-		chunk := p
-		if len(chunk) > len(w.scratch) {
-			chunk = p[:len(w.scratch)]
+		if w.bufLen == 0 && len(p) >= len(w.buf) {
+			chunk := p[:len(w.buf)]
+			w.ctr.XORKeyStream(w.buf, chunk)
+			_, _ = w.mac.Write(w.buf)
+			n, err := w.dst.Write(w.buf)
+			w.cipherBytes += uint64(n)
+			total += n
+			if err != nil {
+				return total, err
+			}
+			p = p[len(w.buf):]
+			continue
 		}
-		buf := w.scratch[:len(chunk)]
-		w.ctr.XORKeyStream(buf, chunk)
-		w.mac.Write(buf)
-		n, err := w.dst.Write(buf)
-		w.cipherBytes += uint64(n)
-		total += n
-		if err != nil {
-			return total, err
+		space := len(w.buf) - w.bufLen
+		take := min(len(p), space)
+		copy(w.buf[w.bufLen:], p[:take])
+		w.bufLen += take
+		total += take
+		p = p[take:]
+		if w.bufLen == len(w.buf) {
+			if err := w.flushBuf(); err != nil {
+				return total, err
+			}
 		}
-		p = p[len(chunk):]
 	}
 	return total, nil
+}
+
+func (w *ctrEncryptMACWriter) release() {
+	if w.bufPtr != nil {
+		clear(*w.bufPtr)
+		winzipScratch128KPool.Put(w.bufPtr)
+		w.bufPtr = nil
+		w.buf = nil
+	}
+	if w.ctr != nil {
+		releaseWinZipCTR(w.ctr)
+		w.ctr = nil
+	}
+	if w.mac != nil {
+		releaseWinZipHMAC(w.mac)
+		w.mac = nil
+	}
 }
 
 type aesEntryWriteCloser struct {
@@ -610,12 +845,18 @@ func (w *aesEntryWriteCloser) Close() error {
 		return nil
 	}
 	w.closed = true
+	defer w.encSink.release()
+
 	if err := w.comp.Close(); err != nil {
 		return err
 	}
+	if err := w.encSink.flushBuf(); err != nil {
+		return err
+	}
 
-	tag := w.encSink.mac.Sum(nil)[:hmacTagLen]
-	if _, err := w.rawOut.Write(tag); err != nil {
+	var tag [hmacTagLen]byte
+	w.encSink.mac.SumTag(&tag)
+	if _, err := w.rawOut.Write(tag[:]); err != nil {
 		return err
 	}
 
@@ -638,6 +879,74 @@ func wrapInnerCompressor(w io.Writer, method uint16, level int) (io.WriteCloser,
 	return newZipCodecWriter(w, method, level, 1)
 }
 
+type zipZstdEncKey struct {
+	level       zstd.EncoderLevel
+	concurrency int
+}
+
+var zipZstdEncPools sync.Map // map[zipZstdEncKey]*sync.Pool
+
+func acquireZipZstdWriter(dst io.Writer, encLevel zstd.EncoderLevel, concurrency int) (*zstd.Encoder, *sync.Pool, error) {
+	maxWorkers := max(runtime.GOMAXPROCS(0), 8)
+	if maxWorkers > 32 {
+		maxWorkers = 32
+	}
+	workers := min(max(concurrency, 1), maxWorkers)
+	key := zipZstdEncKey{level: encLevel, concurrency: workers}
+	poolAny, ok := zipZstdEncPools.Load(key)
+	if !ok {
+		poolAny, _ = zipZstdEncPools.LoadOrStore(key, &sync.Pool{})
+	}
+	pool := poolAny.(*sync.Pool)
+	if enc, _ := pool.Get().(*zstd.Encoder); enc != nil {
+		enc.Reset(dst)
+		return enc, pool, nil
+	}
+	enc, err := zstd.NewWriter(dst, zstd.WithEncoderLevel(encLevel), zstd.WithEncoderConcurrency(workers))
+	return enc, pool, err
+}
+
+func releaseZipZstdWriter(enc *zstd.Encoder, pool *sync.Pool, reusable bool) {
+	if enc == nil {
+		return
+	}
+	enc.Reset(io.Discard)
+	if reusable && pool != nil {
+		pool.Put(enc)
+	}
+}
+
+type pooledZipZstdWriteCloser struct {
+	enc    *zstd.Encoder
+	pool   *sync.Pool
+	failed bool
+}
+
+func (p *pooledZipZstdWriteCloser) Write(b []byte) (int, error) {
+	if p.enc == nil {
+		return 0, zstd.ErrEncoderClosed
+	}
+	n, err := p.enc.Write(b)
+	if err != nil {
+		p.failed = true
+	}
+	return n, err
+}
+
+func (p *pooledZipZstdWriteCloser) Close() error {
+	if p.enc == nil {
+		return nil
+	}
+	enc := p.enc
+	pool := p.pool
+	failed := p.failed
+	p.enc = nil
+	p.pool = nil
+	err := enc.Close()
+	releaseZipZstdWriter(enc, pool, err == nil && !failed)
+	return err
+}
+
 func newZipCodecWriter(w io.Writer, method uint16, level, concurrency int) (io.WriteCloser, error) {
 	if concurrency <= 0 {
 		concurrency = 1
@@ -658,7 +967,11 @@ func newZipCodecWriter(w io.Writer, method uint16, level, concurrency int) (io.W
 		} else if level <= 2 && level > 0 {
 			encLevel = zstd.SpeedFastest
 		}
-		return zstd.NewWriter(w, zstd.WithEncoderLevel(encLevel), zstd.WithEncoderConcurrency(concurrency))
+		enc, pool, err := acquireZipZstdWriter(w, encLevel, concurrency)
+		if err != nil {
+			return nil, err
+		}
+		return &pooledZipZstdWriteCloser{enc: enc, pool: pool}, nil
 	case MethodBZip2:
 		bzLvl := max(1, min(level, 9))
 		if level == 0 {
@@ -680,10 +993,7 @@ func newZipCodecWriter(w io.Writer, method uint16, level, concurrency int) (io.W
 		} else if level >= 7 {
 			dict = 4 << 20
 		}
-		matcher := lzma.BinaryTree
-		if level <= 3 {
-			matcher = lzma.HashTable4
-		}
+		matcher := lzma.HashTable4
 		return &lazyZipCompWriter{
 			dst: w,
 			init: func(dst io.Writer) (io.WriteCloser, error) {
@@ -735,14 +1045,11 @@ type zipLZMAWriteCloser struct {
 }
 
 func newZipLZMAWriter(dst io.Writer, dictCap, level int) (io.WriteCloser, error) {
-	matcher := lzma.BinaryTree
-	if level <= 3 {
-		matcher = lzma.HashTable4
-	}
+	_ = level
 	strip := &zipLZMAStripWriter{dst: dst}
 	lw, err := (lzma.WriterConfig{
 		DictCap:   dictCap,
-		Matcher:   matcher,
+		Matcher:   lzma.HashTable4,
 		EOSMarker: true,
 	}).NewWriter(strip)
 	if err != nil {

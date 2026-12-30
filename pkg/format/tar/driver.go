@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -136,12 +137,38 @@ func resolveStreamCodec(p vfs.ProbeContext) codec.StreamCodec {
 	return nil
 }
 
+type tarBufferedEntrySink interface {
+	ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry, payload []byte) error
+}
+
+const tarBufferedExtractMax = 1 << 20
+
+type tarExtractJob struct {
+	entry vfs.Entry
+	buf   []byte
+	n     int
+}
+
+func cleanTarEntryPath(name string) string {
+	if strings.IndexByte(name, '\\') >= 0 {
+		name = strings.ReplaceAll(name, "\\", "/")
+	}
+	return strings.TrimPrefix(name, "/")
+}
+
 func (Driver) CanDirectExtract(_ context.Context, p vfs.ProbeContext) bool {
 	return resolveStreamCodec(p) != nil
 }
 
 func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions, sink vfs.EntrySink) error {
-	probe := vfs.BuildProbeContext(opts.Name, opts.Size, r)
+	var hdrBuf [512]byte
+	n, _ := r.ReadAt(hdrBuf[:], 0)
+	probe := vfs.ProbeContext{
+		Name:   opts.Name,
+		Size:   opts.Size,
+		Header: hdrBuf[:n],
+		Source: r,
+	}
 	sc := resolveStreamCodec(probe)
 	if sc == nil {
 		return vfs.ErrUnsupportedFormat
@@ -160,10 +187,106 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 	defer closer.Close()
 
 	method := "Tar/" + strings.ToUpper(sc.ID())
-	var curID vfs.EntryID
+	return extractTarStream(ctx, tr, method, nil, nil, sink)
+}
+
+func extractTarStream(ctx context.Context, tr *stdtar.Reader, method string, entries []vfs.Entry, sortedTargets []vfs.EntryID, sink vfs.EntrySink) error {
+	wantAll := sortedTargets == nil
+	bSink, hasBufSink := sink.(tarBufferedEntrySink)
+	parallelSink := hasBufSink && sink.ThreadSafe()
+
+	var (
+		workerCtx     context.Context
+		cancelWorkers context.CancelFunc
+		jobCh         chan tarExtractJob
+		workersWg     sync.WaitGroup
+		pending       sync.WaitGroup
+		errOnce       sync.Once
+		workerErr     error
+		chClosed      bool
+		syncBuf       []byte
+	)
+	if parallelSink {
+		workerCtx, cancelWorkers = context.WithCancel(ctx)
+	} else {
+		workerCtx = ctx
+	}
+
+	setWorkerErr := func(err error) {
+		if err != nil {
+			errOnce.Do(func() {
+				workerErr = err
+				if cancelWorkers != nil {
+					cancelWorkers()
+				}
+			})
+		}
+	}
+	ensureWorkers := func() {
+		if jobCh != nil {
+			return
+		}
+		workers := min(max(runtime.NumCPU(), 2), 8)
+		jobCh = make(chan tarExtractJob, workers*4)
+		for range workers {
+			workersWg.Add(1)
+			go func() {
+				defer workersWg.Done()
+				for job := range jobCh {
+					var err error
+					if workerCtx.Err() != nil {
+						err = workerCtx.Err()
+					} else {
+						err = bSink.ConsumeBufferedEntry(workerCtx, &job.entry, job.buf[:job.n])
+					}
+					if job.buf != nil {
+						vfs.PutLargeBuf(job.buf)
+					}
+					if err != nil {
+						setWorkerErr(err)
+					}
+					pending.Done()
+				}
+			}()
+		}
+	}
+	drainWorkers := func() error {
+		if jobCh == nil {
+			return workerErr
+		}
+		pending.Wait()
+		return workerErr
+	}
+	closeAll := func() {
+		if jobCh != nil && !chClosed {
+			chClosed = true
+			close(jobCh)
+			workersWg.Wait()
+		}
+	}
+	defer func() {
+		if cancelWorkers != nil {
+			cancelWorkers()
+		}
+		closeAll()
+		if syncBuf != nil {
+			vfs.PutLargeBuf(syncBuf)
+		}
+	}()
+
+	var (
+		curID     vfs.EntryID
+		targetPos int
+	)
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := workerCtx.Err(); err != nil {
+			if workerErr != nil {
+				return workerErr
+			}
 			return err
+		}
+		if !wantAll && targetPos >= len(sortedTargets) {
+			break
 		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -176,22 +299,93 @@ func (Driver) ExtractDirect(ctx context.Context, r io.ReaderAt, opts vfs.OpenOpt
 			continue
 		}
 
-		entry := tarHeaderToEntry(curID, hdr, method, int64(curID), -1)
-		var payload io.Reader
-		if entry.Mode.IsRegular() && !entry.IsHardlink() {
-			payload = tr
+		matched := wantAll
+		if !wantAll {
+			for targetPos < len(sortedTargets) && sortedTargets[targetPos] < curID {
+				targetPos++
+			}
+			if targetPos < len(sortedTargets) && sortedTargets[targetPos] == curID {
+				matched = true
+				targetPos++
+			}
 		}
-		if err := sink.ConsumeEntry(ctx, &entry, payload); err != nil {
-			return err
+
+		if matched && (entries == nil || int(curID) < len(entries)) {
+			var entry vfs.Entry
+			if entries != nil {
+				entry = entries[curID]
+			} else {
+				entry = tarHeaderToEntry(curID, hdr, method, int64(curID), -1)
+			}
+
+			isReg := entry.Mode.IsRegular() && !entry.IsHardlink()
+			if hasBufSink && isReg && hdr.Size >= 0 && hdr.Size <= tarBufferedExtractMax {
+				n := int(hdr.Size)
+				if parallelSink {
+					var buf []byte
+					if n > 0 {
+						buf = vfs.GetLargeBuf()
+						if _, rErr := io.ReadFull(tr, buf[:n]); rErr != nil {
+							vfs.PutLargeBuf(buf)
+							return rErr
+						}
+					}
+					ensureWorkers()
+					pending.Add(1)
+					select {
+					case jobCh <- tarExtractJob{entry: entry, buf: buf, n: n}:
+					case <-workerCtx.Done():
+						if buf != nil {
+							vfs.PutLargeBuf(buf)
+						}
+						pending.Done()
+						if workerErr != nil {
+							return workerErr
+						}
+						return workerCtx.Err()
+					}
+				} else {
+					var payload []byte
+					if n > 0 {
+						if syncBuf == nil {
+							syncBuf = vfs.GetLargeBuf()
+						}
+						if _, rErr := io.ReadFull(tr, syncBuf[:n]); rErr != nil {
+							return rErr
+						}
+						payload = syncBuf[:n]
+					}
+					if err := bSink.ConsumeBufferedEntry(ctx, &entry, payload); err != nil {
+						return err
+					}
+				}
+			} else {
+				if parallelSink && (entry.IsHardlink() || entry.Mode&fs.ModeSymlink != 0 || (entry.Mode.IsDir() && entry.Mode.Perm()&0o200 == 0) || (isReg && (hdr.Size > tarBufferedExtractMax || hdr.Size < 0))) {
+					if err := drainWorkers(); err != nil {
+						return err
+					}
+				}
+				var payload io.Reader
+				if isReg {
+					payload = tr
+				}
+				if err := sink.ConsumeEntry(workerCtx, &entry, payload); err != nil {
+					return err
+				}
+			}
 		}
 		curID++
 	}
-	return nil
+	if err := drainWorkers(); err != nil {
+		return err
+	}
+	closeAll()
+	return workerErr
 }
 
 func tarHeaderToEntry(id vfs.EntryID, hdr *stdtar.Header, method string, physOff, compSize int64) vfs.Entry {
 	mode := hdr.FileInfo().Mode()
-	cleanName := strings.TrimPrefix(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
+	cleanName := cleanTarEntryPath(hdr.Name)
 	flags := vfs.EntryFlagRawUTF8
 	if hdr.Format == stdtar.FormatUSTAR || hdr.Format == stdtar.FormatGNU {
 		flags = 0
@@ -485,7 +679,8 @@ func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) e
 				}
 				start := len(r.cacheArena)
 				if need > 0 {
-					r.cacheArena = append(r.cacheArena, make([]byte, need)...)
+					r.cacheArena = slices.Grow(r.cacheArena, need)
+					r.cacheArena = r.cacheArena[:start+need]
 					if n, rErr := io.ReadFull(tr, r.cacheArena[start:start+need]); rErr == nil && n == need {
 						r.cacheSpans[id] = [2]int{start, need}
 					} else {
@@ -679,20 +874,339 @@ type tarEntryReadCloser struct {
 	io.Closer
 }
 
-func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
-	// Fast buffered sequential pass for uncompressed .tar when ExtractBatch is called directly
-	if r.streamCodec == nil {
-		if len(targets) == 0 {
-			targets = make([]vfs.EntryID, len(r.entries))
-			for i := range r.entries {
-				targets[i] = vfs.EntryID(i)
+func (r *archiveReader) canServeBatchFromCache(targets []vfs.EntryID) bool {
+	if len(r.cacheSpans) == 0 {
+		return false
+	}
+	if len(targets) == 0 {
+		for i := range r.entries {
+			e := &r.entries[i]
+			if e.Mode.IsRegular() && !e.IsHardlink() {
+				if _, ok := r.cacheSpans[e.ID]; !ok {
+					return false
+				}
 			}
 		}
+		return true
+	}
+	for _, id := range targets {
+		if int(id) >= len(r.entries) {
+			continue
+		}
+		e := &r.entries[id]
+		if e.Mode.IsRegular() && !e.IsHardlink() {
+			if _, ok := r.cacheSpans[e.ID]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (r *archiveReader) extractBatchFromCache(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	bSink, hasBuf := sink.(tarBufferedEntrySink)
+	allEntries := len(targets) == 0
+	count := len(targets)
+	if allEntries {
+		count = len(r.entries)
+	}
+
+	if hasBuf && sink.ThreadSafe() && count > 1 {
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		defer cancelWorkers()
+		workers := min(max(runtime.NumCPU(), 2), 8)
+		type cacheJob struct {
+			entry vfs.Entry
+			data  []byte
+		}
+		jobCh := make(chan cacheJob, workers*4)
+		var (
+			workersWg sync.WaitGroup
+			pending   sync.WaitGroup
+			errOnce   sync.Once
+			workerErr error
+			chClosed  bool
+		)
+		setErr := func(err error) {
+			if err != nil {
+				errOnce.Do(func() {
+					workerErr = err
+					cancelWorkers()
+				})
+			}
+		}
+		for range workers {
+			workersWg.Add(1)
+			go func() {
+				defer workersWg.Done()
+				for job := range jobCh {
+					if workerCtx.Err() != nil {
+						setErr(workerCtx.Err())
+					} else if err := bSink.ConsumeBufferedEntry(workerCtx, &job.entry, job.data); err != nil {
+						setErr(err)
+					}
+					pending.Done()
+				}
+			}()
+		}
+		closeAll := func() {
+			if !chClosed {
+				chClosed = true
+				close(jobCh)
+				workersWg.Wait()
+			}
+		}
+		defer func() {
+			cancelWorkers()
+			closeAll()
+		}()
+
+		for i := range count {
+			if workerCtx.Err() != nil {
+				break
+			}
+			id := vfs.EntryID(i)
+			if !allEntries {
+				id = targets[i]
+			}
+			if int(id) >= len(r.entries) {
+				continue
+			}
+			e := r.entries[id]
+			if e.Mode.IsRegular() && !e.IsHardlink() {
+				span := r.cacheSpans[e.ID]
+				pending.Add(1)
+				select {
+				case jobCh <- cacheJob{entry: e, data: r.cacheArena[span[0] : span[0]+span[1]]}:
+				case <-workerCtx.Done():
+					pending.Done()
+				}
+				continue
+			}
+			if e.IsHardlink() || e.Mode&fs.ModeSymlink != 0 || (e.Mode.IsDir() && e.Mode.Perm()&0o200 == 0) {
+				pending.Wait()
+				if workerErr != nil {
+					return workerErr
+				}
+			}
+			if err := sink.ConsumeEntry(workerCtx, &e, nil); err != nil {
+				return err
+			}
+		}
+		pending.Wait()
+		closeAll()
+		if workerErr != nil {
+			return workerErr
+		}
+		return ctx.Err()
+	}
+
+	for i := range count {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id := vfs.EntryID(i)
+		if !allEntries {
+			id = targets[i]
+		}
+		if int(id) >= len(r.entries) {
+			continue
+		}
+		e := r.entries[id]
+		if e.Mode.IsRegular() && !e.IsHardlink() {
+			span := r.cacheSpans[e.ID]
+			data := r.cacheArena[span[0] : span[0]+span[1]]
+			if hasBuf {
+				if err := bSink.ConsumeBufferedEntry(ctx, &e, data); err != nil {
+					return err
+				}
+			} else {
+				if err := sink.ConsumeEntry(ctx, &e, bytes.NewReader(data)); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := sink.ConsumeEntry(ctx, &e, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *archiveReader) extractUncompressedBatchParallel(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink, bSink tarBufferedEntrySink) error {
+	allEntries := len(targets) == 0
+	count := len(targets)
+	if allEntries {
+		count = len(r.entries)
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+	workers := min(max(runtime.NumCPU(), 2), 8)
+	jobCh := make(chan tarExtractJob, workers*4)
+	var (
+		workersWg sync.WaitGroup
+		pending   sync.WaitGroup
+		errOnce   sync.Once
+		workerErr error
+		chClosed  bool
+	)
+	setErr := func(err error) {
+		if err != nil {
+			errOnce.Do(func() {
+				workerErr = err
+				cancelWorkers()
+			})
+		}
+	}
+	for range workers {
+		workersWg.Add(1)
+		go func() {
+			defer workersWg.Done()
+			for job := range jobCh {
+				var err error
+				if workerCtx.Err() != nil {
+					err = workerCtx.Err()
+				} else {
+					if job.n > 0 {
+						job.buf = vfs.GetLargeBuf()
+						if err = readFullAt(r.src, job.buf[:job.n], job.entry.PhysicalOffset); err == nil {
+							err = bSink.ConsumeBufferedEntry(workerCtx, &job.entry, job.buf[:job.n])
+						}
+						vfs.PutLargeBuf(job.buf)
+					} else {
+						err = bSink.ConsumeBufferedEntry(workerCtx, &job.entry, nil)
+					}
+				}
+				if err != nil {
+					setErr(err)
+				}
+				pending.Done()
+			}
+		}()
+	}
+	closeAll := func() {
+		if !chClosed {
+			chClosed = true
+			close(jobCh)
+			workersWg.Wait()
+		}
+	}
+	defer func() {
+		cancelWorkers()
+		closeAll()
+	}()
+
+	for i := range count {
+		if workerCtx.Err() != nil {
+			break
+		}
+		id := vfs.EntryID(i)
+		if !allEntries {
+			id = targets[i]
+		}
+		if int(id) >= len(r.entries) {
+			continue
+		}
+		e := r.entries[id]
+		isReg := e.Mode.IsRegular() && !e.IsHardlink()
+		_, isSparse := r.sparseHeaderOff[id]
+		if isReg && !isSparse && e.UncompressedSize >= 0 && e.UncompressedSize <= tarBufferedExtractMax {
+			pending.Add(1)
+			select {
+			case jobCh <- tarExtractJob{entry: e, n: int(e.UncompressedSize)}:
+			case <-workerCtx.Done():
+				pending.Done()
+			}
+			continue
+		}
+		if e.IsHardlink() || e.Mode&fs.ModeSymlink != 0 || (e.Mode.IsDir() && e.Mode.Perm()&0o200 == 0) || isSparse || (isReg && (e.UncompressedSize > tarBufferedExtractMax || e.UncompressedSize < 0)) {
+			pending.Wait()
+			if workerErr != nil {
+				return workerErr
+			}
+		}
+		if !isReg || e.UncompressedSize <= 0 {
+			var payload io.Reader
+			if isReg && e.UncompressedSize == 0 {
+				payload = bytes.NewReader(nil)
+			}
+			if err := sink.ConsumeEntry(workerCtx, &e, payload); err != nil {
+				return err
+			}
+			continue
+		}
+		if hdrOff, sp := r.sparseHeaderOff[id]; sp {
+			rc, err := r.openUncompressedSparseEntry(hdrOff)
+			if err != nil {
+				return err
+			}
+			cErr := sink.ConsumeEntry(workerCtx, &e, rc)
+			_ = rc.Close()
+			if cErr != nil {
+				return cErr
+			}
+			continue
+		}
+		if err := sink.ConsumeEntry(workerCtx, &e, io.NewSectionReader(r.src, e.PhysicalOffset, e.UncompressedSize)); err != nil {
+			return err
+		}
+	}
+	pending.Wait()
+	closeAll()
+	if workerErr != nil {
+		return workerErr
+	}
+	return ctx.Err()
+}
+
+func readFullAt(r io.ReaderAt, p []byte, off int64) error {
+	for len(p) > 0 {
+		n, err := r.ReadAt(p, off)
+		p = p[n:]
+		off += int64(n)
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(p) == 0 {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+
+func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
+	// Fast buffered pass for uncompressed .tar when ExtractBatch is called directly
+	if r.streamCodec == nil {
+		allEntries := len(targets) == 0
+		count := len(targets)
+		if allEntries {
+			count = len(r.entries)
+		}
+		if bSink, hasBuf := sink.(tarBufferedEntrySink); hasBuf && sink.ThreadSafe() && count > 1 {
+			return r.extractUncompressedBatchParallel(ctx, targets, sink, bSink)
+		}
+
+		bSink, hasBuf := sink.(tarBufferedEntrySink)
+		var syncBuf []byte
+		defer func() {
+			if syncBuf != nil {
+				vfs.PutLargeBuf(syncBuf)
+			}
+		}()
 		rs := newBufferedReadSeeker(r.src, r.size)
 		defer rs.release()
-		for _, id := range targets {
+		for i := range count {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			id := vfs.EntryID(i)
+			if !allEntries {
+				id = targets[i]
 			}
 			if int(id) >= len(r.entries) {
 				continue
@@ -701,6 +1215,12 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 			if !e.Mode.IsRegular() || e.IsHardlink() || e.UncompressedSize <= 0 {
 				var payload io.Reader
 				if e.Mode.IsRegular() && !e.IsHardlink() && e.UncompressedSize == 0 {
+					if hasBuf {
+						if err := bSink.ConsumeBufferedEntry(ctx, &e, nil); err != nil {
+							return err
+						}
+						continue
+					}
 					payload = bytes.NewReader(nil)
 				}
 				if err := sink.ConsumeEntry(ctx, &e, payload); err != nil {
@@ -721,6 +1241,19 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 				continue
 			}
 			_, _ = rs.Seek(e.PhysicalOffset, io.SeekStart)
+			if hasBuf && e.UncompressedSize <= tarBufferedExtractMax {
+				if syncBuf == nil {
+					syncBuf = vfs.GetLargeBuf()
+				}
+				n := int(e.UncompressedSize)
+				if _, err := io.ReadFull(rs, syncBuf[:n]); err != nil {
+					return err
+				}
+				if err := bSink.ConsumeBufferedEntry(ctx, &e, syncBuf[:n]); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := sink.ConsumeEntry(ctx, &e, io.LimitReader(rs, e.UncompressedSize)); err != nil {
 				return err
 			}
@@ -728,9 +1261,12 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 		return nil
 	}
 
-	wantAll := len(targets) == 0
+	if r.canServeBatchFromCache(targets) {
+		return r.extractBatchFromCache(ctx, targets, sink)
+	}
+
 	var sortedTargets []vfs.EntryID
-	if !wantAll {
+	if len(targets) > 0 {
 		sortedTargets = slices.Clone(targets)
 		slices.Sort(sortedTargets)
 	}
@@ -741,52 +1277,7 @@ func (r *archiveReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID,
 	}
 	defer closer.Close()
 
-	var (
-		curID     vfs.EntryID
-		targetPos int
-	)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !wantAll && targetPos >= len(sortedTargets) {
-			break
-		}
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if hdr.Typeflag == stdtar.TypeXGlobalHeader || hdr.Typeflag == stdtar.TypeXHeader {
-			continue
-		}
-
-		matched := wantAll
-		if !wantAll {
-			for targetPos < len(sortedTargets) && sortedTargets[targetPos] < curID {
-				targetPos++
-			}
-			if targetPos < len(sortedTargets) && sortedTargets[targetPos] == curID {
-				matched = true
-				targetPos++
-			}
-		}
-
-		if matched && int(curID) < len(r.entries) {
-			entry := r.entries[curID]
-			var payload io.Reader
-			if entry.Mode.IsRegular() && !entry.IsHardlink() {
-				payload = tr
-			}
-			if err := sink.ConsumeEntry(ctx, &entry, payload); err != nil {
-				return err
-			}
-		}
-		curID++
-	}
-	return nil
+	return extractTarStream(ctx, tr, "", r.entries, sortedTargets, sink)
 }
 
 func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
@@ -833,26 +1324,32 @@ func (Driver) Create(_ context.Context, w io.Writer, opts vfs.WriteOptions) (vfs
 		dst = innerBuf
 	}
 
-	return &archiveWriter{
-		tw:          stdtar.NewWriter(dst),
-		innerBuf:    innerBuf,
-		codecCloser: codecCloser,
-		outerBuf:    outerBuf,
-	}, nil
+	aw := &archiveWriter{
+		tw:            stdtar.NewWriter(dst),
+		innerBuf:      innerBuf,
+		codecCloser:   codecCloser,
+		outerBuf:      outerBuf,
+		discardCloser: nopTarEntryCloser{io.Discard},
+	}
+	aw.regCloser = nopTarEntryCloser{aw.tw}
+	return aw, nil
 }
 
 type archiveWriter struct {
-	tw          *stdtar.Writer
-	innerBuf    *bufio.Writer
-	codecCloser io.WriteCloser
-	outerBuf    *bufio.Writer
+	tw            *stdtar.Writer
+	innerBuf      *bufio.Writer
+	codecCloser   io.WriteCloser
+	outerBuf      *bufio.Writer
+	th            stdtar.Header
+	regCloser     io.WriteCloser
+	discardCloser io.WriteCloser
 }
 
 func (w *archiveWriter) SetComment(_ string) error { return nil }
 
-func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.WriteCloser, error) {
-	cleanPath := strings.TrimPrefix(strings.ReplaceAll(hdr.Path, "\\", "/"), "/")
-	th := &stdtar.Header{
+func fillTarHeader(th *stdtar.Header, hdr vfs.EntryHeader) {
+	cleanPath := cleanTarEntryPath(hdr.Path)
+	*th = stdtar.Header{
 		Name:    cleanPath,
 		ModTime: hdr.ModTime,
 		Mode:    int64(hdr.Mode.Perm()),
@@ -883,14 +1380,249 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 			th.PAXRecords["SCHILY.xattr."+k] = string(v)
 		}
 	}
+}
 
-	if err := w.tw.WriteHeader(th); err != nil {
+func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.WriteCloser, error) {
+	fillTarHeader(&w.th, hdr)
+	if err := w.tw.WriteHeader(&w.th); err != nil {
 		return nil, err
 	}
-	if th.Typeflag != stdtar.TypeReg {
-		return nopTarEntryCloser{io.Discard}, nil
+	if w.th.Typeflag != stdtar.TypeReg {
+		return w.discardCloser, nil
 	}
-	return nopTarEntryCloser{w.tw}, nil
+	return w.regCloser, nil
+}
+
+type tarWriteJob struct {
+	item   vfs.BatchItem
+	buf    []byte
+	n      int
+	err    error
+	stream bool
+	done   chan struct{}
+}
+
+var tarWriteJobPool = sync.Pool{
+	New: func() any {
+		return &tarWriteJob{
+			done: make(chan struct{}, 1),
+		}
+	},
+}
+
+func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
+	workers := min(max(runtime.NumCPU(), 2), 8)
+	queueCap := workers * 4
+
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	workCh := make(chan *tarWriteJob, queueCap)
+	orderedCh := make(chan *tarWriteJob, queueCap)
+
+	var workersWg sync.WaitGroup
+	for range workers {
+		workersWg.Add(1)
+		go func() {
+			defer workersWg.Done()
+			for job := range workCh {
+				if batchCtx.Err() != nil {
+					job.err = batchCtx.Err()
+					job.done <- struct{}{}
+					continue
+				}
+				rc, err := job.item.Open(batchCtx)
+				if err != nil {
+					job.err = err
+					job.done <- struct{}{}
+					continue
+				}
+				sz := int(job.item.Header.UncompressedSize)
+				buf := vfs.GetLargeBuf()
+				n, rErr := io.ReadFull(rc, buf[:sz])
+				cErr := rc.Close()
+				if rErr != nil {
+					vfs.PutLargeBuf(buf)
+					job.err = rErr
+				} else if cErr != nil {
+					vfs.PutLargeBuf(buf)
+					job.err = cErr
+				} else {
+					job.buf = buf
+					job.n = n
+				}
+				job.done <- struct{}{}
+			}
+		}()
+	}
+
+	var feederWg sync.WaitGroup
+	feederWg.Add(1)
+	go func() {
+		defer func() {
+			close(workCh)
+			close(orderedCh)
+			feederWg.Done()
+		}()
+		for {
+			var (
+				item vfs.BatchItem
+				ok   bool
+			)
+			select {
+			case item, ok = <-items:
+				if !ok {
+					return
+				}
+			case <-batchCtx.Done():
+				return
+			}
+
+			job := tarWriteJobPool.Get().(*tarWriteJob)
+			job.item = item
+			job.buf = nil
+			job.n = 0
+			job.err = nil
+
+			hdr := item.Header
+			isSmallReg := hdr.Mode.IsRegular() && hdr.LinkTarget == "" && hdr.UncompressedSize > 0 && hdr.UncompressedSize <= tarBufferedExtractMax && item.Open != nil
+			if isSmallReg {
+				job.stream = false
+				select {
+				case orderedCh <- job:
+				case <-batchCtx.Done():
+					job.item = vfs.BatchItem{}
+					tarWriteJobPool.Put(job)
+					return
+				}
+				workCh <- job
+			} else {
+				job.stream = true
+				select {
+				case orderedCh <- job:
+				case <-batchCtx.Done():
+					job.item = vfs.BatchItem{}
+					tarWriteJobPool.Put(job)
+					return
+				}
+			}
+		}
+	}()
+
+	var (
+		copyBuf  []byte
+		firstErr error
+	)
+	defer func() {
+		if copyBuf != nil {
+			vfs.PutLargeBuf(copyBuf)
+		}
+	}()
+
+	for job := range orderedCh {
+		if !job.stream {
+			<-job.done
+		}
+		if firstErr != nil {
+			if job.buf != nil {
+				vfs.PutLargeBuf(job.buf)
+				job.buf = nil
+			}
+			job.item = vfs.BatchItem{}
+			tarWriteJobPool.Put(job)
+			continue
+		}
+		if err := batchCtx.Err(); err != nil {
+			firstErr = err
+			if job.buf != nil {
+				vfs.PutLargeBuf(job.buf)
+				job.buf = nil
+			}
+			job.item = vfs.BatchItem{}
+			tarWriteJobPool.Put(job)
+			cancel()
+			continue
+		}
+		if !job.stream {
+			if job.err != nil {
+				firstErr = job.err
+				cancel()
+				job.item = vfs.BatchItem{}
+				tarWriteJobPool.Put(job)
+				continue
+			}
+			fillTarHeader(&w.th, job.item.Header)
+			w.th.Size = int64(job.n)
+			if err := w.tw.WriteHeader(&w.th); err != nil {
+				vfs.PutLargeBuf(job.buf)
+				job.buf = nil
+				firstErr = err
+				cancel()
+				job.item = vfs.BatchItem{}
+				tarWriteJobPool.Put(job)
+				continue
+			}
+			_, wErr := w.tw.Write(job.buf[:job.n])
+			vfs.PutLargeBuf(job.buf)
+			job.buf = nil
+			n := job.n
+			job.item = vfs.BatchItem{}
+			tarWriteJobPool.Put(job)
+			if wErr != nil {
+				firstErr = wErr
+				cancel()
+				continue
+			}
+			if onBytes != nil && n > 0 {
+				onBytes(int64(n), 0)
+			}
+			continue
+		}
+
+		item := job.item
+		job.item = vfs.BatchItem{}
+		tarWriteJobPool.Put(job)
+
+		fillTarHeader(&w.th, item.Header)
+		if err := w.tw.WriteHeader(&w.th); err != nil {
+			firstErr = err
+			cancel()
+			continue
+		}
+		if w.th.Typeflag == stdtar.TypeReg && item.Header.UncompressedSize != 0 && item.Open != nil {
+			rc, err := item.Open(batchCtx)
+			if err != nil {
+				firstErr = err
+				cancel()
+				continue
+			}
+			if copyBuf == nil {
+				copyBuf = vfs.GetLargeBuf()
+			}
+			written, cpErr := io.CopyBuffer(w.tw, rc, copyBuf)
+			clErr := rc.Close()
+			if cpErr != nil {
+				firstErr = cpErr
+				cancel()
+				continue
+			}
+			if clErr != nil {
+				firstErr = clErr
+				cancel()
+				continue
+			}
+			if onBytes != nil && written > 0 {
+				onBytes(written, 0)
+			}
+		}
+	}
+
+	feederWg.Wait()
+	workersWg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (w *archiveWriter) Close() error {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT AND LicenseRef-MITNC-1.0
 // Copyright (c) 2026 scriptk1d
 
-//go:build amd64 && goexperiment.simd
+//go:build amd64 && goexperiment.simd && purego
 
 package simd
 
@@ -731,4 +731,8 @@ func hasControlOrNonASCIIArch(data []byte) bool {
 		}
 	}
 	return hasControlOrNonASCIIScalar(data[i:])
+}
+
+func byteHistogram256Arch(data []byte, counts *[256]uint64) {
+	byteHistogram256Scalar(data, counts)
 }

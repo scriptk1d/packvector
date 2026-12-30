@@ -31,10 +31,13 @@ func runExtract(ctx context.Context, args []string, defaultFlat bool, stdout, st
 	overwrite := fs.String("overwrite", "overwrite", "conflict policy: overwrite, skip, older, identical, rename, rename_existing, abort")
 	flat := fs.Bool("flat", defaultFlat, "flatten paths into destination directory without creating subfolders")
 	strip := fs.Int("strip", 0, "strip N leading directory path components")
+	unwrap := fs.Bool("recursive", false, "recursively unwrap nested archives inside extracted destination")
+	unwrapAlias := fs.Bool("unwrap", false, "alias for -recursive")
+	maxDepth := fs.Int("max-depth", 4, "maximum nested archive depth when -recursive is enabled (1..8)")
 	deleteAfter := fs.Bool("delete-after", false, "delete source archive volume(s) after clean extraction")
 	threads := fs.Int("j", 0, "worker concurrency (0 = auto)")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p pass] [-p-file path] [-overwrite mode] [-flat] [-strip N] [-delete-after] [-i pat] [-x pat] [-keep-broken] [-smart-root=true] <archive|-> [more...]")
+		fmt.Fprintln(stderr, "usage: packvector extract [-o dir] [-p pass] [-p-file path] [-overwrite mode] [-flat] [-strip N] [-recursive] [-max-depth 4] [-delete-after] [-i pat] [-x pat] [-keep-broken] [-smart-root=true] <archive|-> [more...]")
 		return 2
 	}
 
@@ -67,6 +70,8 @@ func runExtract(ctx context.Context, args []string, defaultFlat bool, stdout, st
 			SourceCleanup:   *deleteAfter && rawArg != "-",
 			Salvage:         *keepBroken,
 			Concurrency:     max(*threads, 0),
+			UnwrapNested:    *unwrap || *unwrapAlias,
+			MaxNestedDepth:  *maxDepth,
 			WriterOpts: security.RootWriterOptions{
 				StrictThreats: *strict,
 				FastOverwrite: fastOverwrite,
@@ -79,8 +84,8 @@ func runExtract(ctx context.Context, args []string, defaultFlat bool, stdout, st
 			fmt.Fprintf(stderr, "packvector extract: %s: %v\n", rawArg, err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Extracted %s -> %s (smart_wrapped=%v, blocked_threats=%d, skipped_conflicts=%d, broken_kept=%d)\n",
-			rawArg, res.FinalDestDir, res.WrappedInSub, res.SkippedThreats, res.SkippedConflicts, res.BrokenFiles)
+		fmt.Fprintf(stdout, "Extracted %s -> %s (smart_wrapped=%v, blocked_threats=%d, skipped_conflicts=%d, broken_kept=%d, unwrapped=%d)\n",
+			rawArg, res.FinalDestDir, res.WrappedInSub, res.SkippedThreats, res.SkippedConflicts, res.BrokenFiles, res.UnwrappedCount)
 	}
 	return 0
 }
@@ -93,6 +98,7 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	pwd := fs.String("p", "", "AES-256 encryption password (supported for .zip, .7z)")
 	pwdFile := fs.String("p-file", "", "read encryption password from file")
 	codecID := fs.String("codec", "", "inner codec override (zstd, lzma2, lzma, deflate, xz, gzip, lz4, bzip2, brotli)")
+	filter := fs.String("filter", "auto", "7z preprocessing filter (auto, none, bcj, arm64, delta)")
 	level := fs.Int("l", 5, "compression level (0..9)")
 	solid := fs.Bool("solid", false, "enable solid compression block for supported formats such as .7z")
 	encHeaders := fs.Bool("encrypt-headers", false, "encrypt filenames and metadata headers (for encrypted .7z)")
@@ -106,8 +112,18 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	threads := fs.Int("j", 0, "worker concurrency (0 = auto)")
 	inc := fs.String("i", "", "comma-separated include glob patterns")
 	exc := fs.String("x", "", "comma-separated exclude glob patterns")
-	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector pack -o <output|-> [-format tar|zip|7z|wim|iso|cab] [-p password] [-zipcrypto] [-encrypt-headers] [-solid] [-codec zstd|lzma2|lzma|bzip2|xz] [-l 5] [-prefix dir] [-sfx] [-sfx-target auto|posix|windows] [-sfx-banner text] [-comment text] [-i pat] [-x pat] <inputs...>")
+	flat := fs.Bool("flat", false, "flatten folder hierarchy when packing (filenames only)")
+	followLinks := fs.Bool("L", false, "follow symbolic links and pack target contents")
+	followLinksAlias := fs.Bool("follow-symlinks", false, "alias for -L")
+	testAfter := fs.Bool("test", false, "verify archive integrity after packing")
+	deleteAfter := fs.Bool("delete-after", false, "delete source files after clean archive verification")
+	separate := fs.Bool("separate", false, "pack each input into its own independent archive (-o sets output directory)")
+	if err := fs.Parse(args); err != nil || (!*separate && *outPath == "") || fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: packvector pack -o <output|dir|-> [-format tar|zip|7z|wim|iso|cab] [-p password] [-zipcrypto] [-encrypt-headers] [-solid] [-codec zstd|lzma2|lzma|bzip2|xz] [-filter auto|none|bcj|arm64|delta] [-l 5] [-prefix dir] [-flat] [-L] [-test] [-delete-after] [-separate] [-sfx] [-sfx-target auto|posix|windows] [-sfx-banner text] [-comment text] [-i pat] [-x pat] <inputs...>")
+		return 2
+	}
+	if *separate && *outPath == "-" {
+		fmt.Fprintln(stderr, "packvector pack: cannot stream multiple separate archives to stdout")
 		return 2
 	}
 
@@ -138,27 +154,61 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		pwdBytes = []byte(literalPwd)
 	}
 
+	writeOpts := vfs.WriteOptions{
+		CodecID:        *codecID,
+		Filter:         *filter,
+		Level:          *level,
+		Concurrency:    max(*threads, 0),
+		Encryption:     encMode,
+		EncryptHeaders: *encHeaders && encMode == vfs.EncryptAES256,
+		Solid:          useSolid,
+		Password:       pwdBytes,
+		SplitBytes:     *splitMB << 20,
+	}
+
+	if *separate {
+		outDir := strings.TrimSpace(*outPath)
+		eachRes, eErr := engine.ExecutePackEach(ctx, engine.PackEachJob{
+			OutputDir:           outDir,
+			FormatID:            *formatID,
+			CreateSFX:           *createSFX,
+			SFXTarget:           *sfxTarget,
+			SFXBanner:           *sfxBanner,
+			FlattenPaths:        *flat,
+			DereferenceSymlinks: *followLinks || *followLinksAlias,
+			TestAfterPack:       *testAfter,
+			DeleteSources:       *deleteAfter,
+			Inputs:              fs.Args(),
+			IncludePatterns:     splitFilterPatterns(*inc),
+			ExcludePatterns:     splitFilterPatterns(*exc),
+			Comment:             *comment,
+			WriteOpts:           writeOpts,
+		})
+		if eErr != nil {
+			fmt.Fprintf(stderr, "packvector pack: %v\n", eErr)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Packed %d archive(s), %d entries (%d raw bytes) -> %v\n",
+			len(eachRes.OutputFiles), eachRes.TotalEntries, eachRes.TotalRawBytes, eachRes.OutputFiles)
+		return 0
+	}
+
 	job := engine.PackJob{
-		OutputPath:      *outPath,
-		FormatID:        *formatID,
-		ArchivePrefix:   *prefix,
-		CreateSFX:       *createSFX,
-		SFXTarget:       *sfxTarget,
-		SFXBanner:       *sfxBanner,
-		Inputs:          fs.Args(),
-		IncludePatterns: splitFilterPatterns(*inc),
-		ExcludePatterns: splitFilterPatterns(*exc),
-		Comment:         *comment,
-		WriteOpts: vfs.WriteOptions{
-			CodecID:        *codecID,
-			Level:          *level,
-			Concurrency:    max(*threads, 0),
-			Encryption:     encMode,
-			EncryptHeaders: *encHeaders && encMode == vfs.EncryptAES256,
-			Solid:          useSolid,
-			Password:       pwdBytes,
-			SplitBytes:     *splitMB << 20,
-		},
+		OutputPath:          *outPath,
+		FormatID:            *formatID,
+		ArchivePrefix:       *prefix,
+		CreateSFX:           *createSFX,
+		SFXTarget:           *sfxTarget,
+		SFXBanner:           *sfxBanner,
+		FlattenPaths:        *flat,
+		DereferenceSymlinks: *followLinks || *followLinksAlias,
+		TestAfterPack:       *testAfter,
+		DeleteSources:       *deleteAfter,
+		Inputs:              fs.Args(),
+		IncludePatterns:     splitFilterPatterns(*inc),
+		ExcludePatterns:     splitFilterPatterns(*exc),
+		Comment:             *comment,
+		WriteOpts:           writeOpts,
 	}
 	if *outPath == "-" {
 		job.OutputWriter = stdout
@@ -177,8 +227,8 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if *outPath != "-" {
-		fmt.Fprintf(stdout, "Packed %d entries (%d raw bytes) -> %v\n",
-			res.EntriesCount, res.RawBytes, res.OutputFiles)
+		fmt.Fprintf(stdout, "Packed %d entries (%d raw bytes, verified=%v) -> %v\n",
+			res.EntriesCount, res.RawBytes, res.Verified, res.OutputFiles)
 	} else {
 		fmt.Fprintf(stderr, "Packed %d entries (%d raw bytes) -> stdout\n",
 			res.EntriesCount, res.RawBytes)
@@ -192,11 +242,19 @@ func runAdd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	pwd := fs.String("p", "", "archive password")
 	pwdFile := fs.String("p-file", "", "read password from file")
 	prefix := fs.String("prefix", "", "destination subfolder prefix inside archive")
+	modeRaw := fs.String("mode", "replace", "merge mode: replace, update, freshen, sync")
+	inc := fs.String("i", "", "comma-separated include glob patterns")
+	exc := fs.String("x", "", "comma-separated exclude glob patterns")
 	if err := fs.Parse(args); err != nil || fs.NArg() < 2 {
-		fmt.Fprintln(stderr, "usage: packvector add [-p password] [-p-file path] [-prefix dir] <archive> <inputs...>")
+		fmt.Fprintln(stderr, "usage: packvector add [-p password] [-p-file path] [-prefix dir] [-mode replace|update|freshen|sync] [-i pat] [-x pat] <archive> <inputs...>")
 		return 2
 	}
 
+	mode, err := engine.NormalizeAddMode(*modeRaw)
+	if err != nil {
+		fmt.Fprintf(stderr, "packvector add: %v\n", err)
+		return 2
+	}
 	pwdProv, err := resolveCLIPasswordProvider(*pwd, *pwdFile, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector add: %v\n", err)
@@ -209,12 +267,23 @@ func runAdd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "packvector add: %v\n", err)
 		return 1
 	}
-	added, err := sess.AddPathsToActive(ctx, *prefix, fs.Args()[1:], pwdProv, nil)
+	res, err := sess.AddPathsWithOptions(ctx, fs.Args()[1:], engine.AddOptions{
+		ArchiveDir:      *prefix,
+		Mode:            mode,
+		IncludePatterns: splitFilterPatterns(*inc),
+		ExcludePatterns: splitFilterPatterns(*exc),
+		Password:        pwdProv,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "packvector add: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Added %d item(s) to %s\n", added, archivePath)
+	if mode != engine.AddModeReplace {
+		fmt.Fprintf(stdout, "Updated %s (added=%d, updated=%d, skipped=%d, removed=%d)\n",
+			archivePath, res.Added, res.Updated, res.Skipped, res.Removed)
+	} else {
+		fmt.Fprintf(stdout, "Added %d item(s) to %s\n", res.Added+res.Updated, archivePath)
+	}
 	return 0
 }
 
@@ -342,7 +411,8 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	srcPwdFile := fs.String("p-file", "", "read source archive password from file")
 	outPwd := fs.String("out-p", "", "output AES-256 encryption password (for .zip, .7z)")
 	outPwdFile := fs.String("out-p-file", "", "read output AES-256 encryption password from file")
-	codecID := fs.String("codec", "", "output codec override (zstd, lzma2, lzma, deflate, xz, gzip, lz4, bzip2, brotli)")
+	codecID := fs.String("codec", "", "output codec override (zstd, lzma2, lzma, deflate, xz, gzip, lz4, bzip2, brotli, zlib, compress, xpress, mszip, store)")
+	filter := fs.String("filter", "auto", "7z preprocessing filter (auto, none, bcj, arm64, delta)")
 	level := fs.Int("l", 5, "compression level (0..9)")
 	solid := fs.Bool("solid", false, "enable solid compression block for supported formats such as .7z")
 	encHeaders := fs.Bool("encrypt-headers", false, "encrypt filenames and metadata headers (for encrypted .7z)")
@@ -350,7 +420,7 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	splitMB := fs.Int64("split-mb", 0, "split output into N MiB volume parts")
 	comment := fs.String("comment", "", "optional archive comment")
 	if err := fs.Parse(args); err != nil || *outPath == "" || fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: packvector convert -o <output> [-p pass] [-p-file path] [-out-p newpass] [-zipcrypto] [-encrypt-headers] [-solid] [-codec zstd|lzma2|lzma|bzip2|xz] [-l 5] [-split-mb 0] <archive>")
+		fmt.Fprintln(stderr, "usage: packvector convert -o <output> [-p pass] [-p-file path] [-out-p newpass] [-zipcrypto] [-encrypt-headers] [-solid] [-codec codec] [-filter auto|none|bcj|arm64|delta] [-l 5] [-split-mb 0] <archive>")
 		return 2
 	}
 
@@ -398,6 +468,7 @@ func runConvert(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		Comment:    *comment,
 		WriteOpts: vfs.WriteOptions{
 			CodecID:        *codecID,
+			Filter:         *filter,
 			Level:          *level,
 			Encryption:     encMode,
 			EncryptHeaders: *encHeaders && encMode == vfs.EncryptAES256,

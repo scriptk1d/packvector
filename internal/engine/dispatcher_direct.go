@@ -36,6 +36,8 @@ type DirectExtractJob struct {
 	SourceCleanup   bool
 	Salvage         bool
 	Concurrency     int
+	UnwrapNested    bool
+	MaxNestedDepth  int
 	WriterOpts      security.RootWriterOptions
 	Telemetry       *Telemetry
 }
@@ -123,6 +125,26 @@ func ExecuteDirectFileExtract(ctx context.Context, filePath string, job DirectEx
 
 	if exErr != nil {
 		return res, exErr
+	}
+	if job.UnwrapNested && res.FinalDestDir != "" {
+		unRes, unErr := unwrapExtractedArchives(ctx, unwrapParams{
+			RootDir:         res.FinalDestDir,
+			Password:        job.Password,
+			CharsetOverride: job.CharsetOverride,
+			ExcludePatterns: job.ExcludePatterns,
+			WriterOpts:      job.WriterOpts,
+			Salvage:         job.Salvage,
+			Concurrency:     workers,
+			MaxDepth:        job.MaxNestedDepth,
+			Telemetry:       job.Telemetry,
+		})
+		res.UnwrappedCount += unRes.UnwrappedCount
+		res.SkippedThreats += unRes.SkippedThreats
+		res.SkippedConflicts += unRes.SkippedConflicts
+		res.BrokenFiles += unRes.BrokenFiles
+		if unErr != nil {
+			return res, unErr
+		}
 	}
 	if job.SourceCleanup && res.SkippedThreats == 0 && res.BrokenFiles == 0 && res.SkippedConflicts == 0 && len(src.VolumePaths) > 0 {
 		allRemoved := true
@@ -237,14 +259,14 @@ func (d *directExtractAdapterSink) ConsumeEntry(ctx context.Context, entry *vfs.
 			entry = &eCopy
 		}
 	}
+	if d.trackSmartRoot {
+		d.tracker.observe(entry)
+	}
 	if (len(d.includes) > 0 || len(d.excludes) > 0) && !MatchesPathFilters(entry.Path, d.includes, d.excludes) {
 		if r != nil {
 			_, _ = io.Copy(io.Discard, r)
 		}
 		return nil
-	}
-	if d.trackSmartRoot {
-		d.tracker.observe(entry)
 	}
 	return d.inner.ConsumeEntry(ctx, entry, r)
 }
@@ -288,12 +310,14 @@ func executeSinglePassDirect(
 		wOpts.ArchivePhysicalSize = totalSize
 	}
 	origProgress := wOpts.OnProgress
-	wOpts.OnProgress = func(bytesDelta, filesDelta int64) {
-		if job.Telemetry != nil {
-			job.Telemetry.Add(bytesDelta, filesDelta)
-		}
-		if origProgress != nil {
-			origProgress(bytesDelta, filesDelta)
+	if job.Telemetry != nil || origProgress != nil {
+		wOpts.OnProgress = func(bytesDelta, filesDelta int64) {
+			if job.Telemetry != nil {
+				job.Telemetry.Add(bytesDelta, filesDelta)
+			}
+			if origProgress != nil {
+				origProgress(bytesDelta, filesDelta)
+			}
 		}
 	}
 
@@ -441,6 +465,10 @@ func promoteStagedSmartRoot(
 
 	// Single root entry (folder or single file): move directly into baseDestDir without extra nesting.
 	srcItem := filepath.Join(stageDir, tracker.firstTop)
+	if _, statErr := os.Lstat(srcItem); errors.Is(statErr, fs.ErrNotExist) {
+		removeStageDirForce(stageDir)
+		return baseDestDir, false, nil
+	}
 	dstItem := filepath.Join(baseDestDir, tracker.firstTop)
 	if _, statErr := os.Lstat(dstItem); errors.Is(statErr, fs.ErrNotExist) {
 		if err := os.Rename(srcItem, dstItem); err != nil {

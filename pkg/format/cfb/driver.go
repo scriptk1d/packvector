@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -66,10 +67,17 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:     "cfb",
+		MinLevel:     0,
+		MaxLevel:     0,
+		DefaultLevel: 0,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newCFBWriter(ctx, w, opts)
 }
 
 type dirEntry struct {
@@ -171,19 +179,31 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		curDIFAT = binary.LittleEndian.Uint32(buf[(entriesPerSect-1)*4 : entriesPerSect*4])
 	}
 
-	// Read full FAT table.
+	// Read full FAT table (coalescing contiguous FAT sector runs).
 	fat := make([]uint32, 0, len(fatSects)*entriesPerSect)
-	secBuf := make([]byte, sectorSize)
-	for _, fsID := range fatSects {
-		off := sectorOffset(fsID, sectorSize)
-		if off+sectorSize > opts.Size {
-			return nil, vfs.ErrCorruptArchive
-		}
-		if _, err := r.ReadAt(secBuf, off); err != nil {
-			return nil, err
-		}
-		for i := range entriesPerSect {
-			fat = append(fat, binary.LittleEndian.Uint32(secBuf[i*4:(i+1)*4]))
+	if len(fatSects) > 0 {
+		buf := vfs.GetLargeBuf()
+		defer vfs.PutLargeBuf(buf)
+		for i := 0; i < len(fatSects); {
+			runStart := fatSects[i]
+			runCount := 1
+			for i+runCount < len(fatSects) && fatSects[i+runCount] == runStart+uint32(runCount) &&
+				int64(runCount+1)*sectorSize <= int64(len(buf)) {
+				runCount++
+			}
+			off := sectorOffset(runStart, sectorSize)
+			span := int64(runCount) * sectorSize
+			if off < 0 || off+span > opts.Size {
+				return nil, vfs.ErrCorruptArchive
+			}
+			raw := buf[:span]
+			if _, err := r.ReadAt(raw, off); err != nil {
+				return nil, err
+			}
+			for j := 0; j < len(raw); j += 4 {
+				fat = append(fat, binary.LittleEndian.Uint32(raw[j:j+4]))
+			}
+			i += runCount
 		}
 	}
 
@@ -310,26 +330,45 @@ func (cr *cfbReader) readFATChain(startSect uint32, maxBytes int64) ([]byte, err
 	var out bytes.Buffer
 	seen := make(map[uint32]bool)
 	cur := startSect
-	secBuf := make([]byte, cr.sectorSize)
+	buf := vfs.GetLargeBuf()
+	defer vfs.PutLargeBuf(buf)
+
 	for cur < fatSect && int(cur) < len(cr.fat) && len(seen) < maxChainSteps {
 		if seen[cur] {
 			break
 		}
 		seen[cur] = true
-		off := sectorOffset(cur, cr.sectorSize)
+		runStart := cur
+		runBytes := cr.sectorSize
+		for {
+			if maxBytes > 0 && int64(out.Len())+runBytes >= maxBytes {
+				break
+			}
+			if runBytes+cr.sectorSize > int64(len(buf)) || len(seen) >= maxChainSteps {
+				break
+			}
+			next := cr.fat[cur]
+			if next != cur+1 || next >= fatSect || int(next) >= len(cr.fat) || seen[next] {
+				break
+			}
+			seen[next] = true
+			cur = next
+			runBytes += cr.sectorSize
+		}
+		off := sectorOffset(runStart, cr.sectorSize)
 		if off < 0 || off >= cr.size {
 			break
 		}
-		toRead := min(cr.sectorSize, cr.size-off)
+		toRead := min(runBytes, min(cr.size-off, int64(len(buf))))
 		if maxBytes > 0 && int64(out.Len())+toRead > maxBytes {
 			toRead = maxBytes - int64(out.Len())
 		}
 		if toRead <= 0 {
 			break
 		}
-		n, err := cr.r.ReadAt(secBuf[:toRead], off)
+		n, err := cr.r.ReadAt(buf[:toRead], off)
 		if n > 0 {
-			out.Write(secBuf[:n])
+			out.Write(buf[:n])
 		}
 		if err != nil && err != io.EOF {
 			return out.Bytes(), err
@@ -447,6 +486,13 @@ func (cr *cfbReader) Open(name string) (fs.File, error) {
 
 func (cr *cfbReader) Entries() []vfs.Entry { return cr.entries }
 
+var cfbReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
 func (cr *cfbReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser, error) {
 	if int(id) >= len(cr.entries) {
 		return nil, vfs.ErrEntryNotFound
@@ -460,66 +506,175 @@ func (cr *cfbReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 		return io.NopCloser(bytes.NewReader(cr.readMiniChain(loc.startSect, loc.size))), nil
 	}
 	return &cfbFATStreamReader{
-		cr:      cr,
-		curSect: loc.startSect,
-		rem:     loc.size,
-		seen:    make(map[uint32]bool),
+		cr:       cr,
+		curSect:  loc.startSect,
+		slowSect: loc.startSect,
+		rem:      loc.size,
 	}, nil
 }
 
 type cfbFATStreamReader struct {
-	cr      *cfbReader
-	curSect uint32
-	secOff  int64
-	rem     int64
-	steps   int
-	seen    map[uint32]bool
+	cr        *cfbReader
+	curSect   uint32
+	slowSect  uint32
+	tick      bool
+	finished  bool
+	steps     int
+	rem       int64
+	extOff    int64
+	extLen    int64
+	rbuf      *[]byte
+	rbufPos   int
+	rbufLen   int
+	stickyErr error
+}
+
+func (s *cfbFATStreamReader) advanceSector() bool {
+	if s.steps >= maxChainSteps || s.curSect >= fatSect || int(s.curSect) >= len(s.cr.fat) {
+		s.finished = true
+		return false
+	}
+	next := s.cr.fat[s.curSect]
+	if next >= fatSect || int(next) >= len(s.cr.fat) {
+		s.finished = true
+		return false
+	}
+	if s.tick && int(s.slowSect) < len(s.cr.fat) {
+		s.slowSect = s.cr.fat[s.slowSect]
+	}
+	s.tick = !s.tick
+	if next == s.slowSect {
+		s.finished = true
+		return false
+	}
+	s.curSect = next
+	s.steps++
+	return true
+}
+
+func (s *cfbFATStreamReader) loadExtent() bool {
+	if s.finished || s.rem <= 0 || s.curSect >= fatSect || int(s.curSect) >= len(s.cr.fat) || s.steps >= maxChainSteps {
+		return false
+	}
+	if s.steps == 0 {
+		s.steps = 1
+	}
+	off := sectorOffset(s.curSect, s.cr.sectorSize)
+	if off < 0 || off >= s.cr.size {
+		s.finished = true
+		return false
+	}
+	limit := min(s.rem, int64(1<<20))
+	extBytes := min(s.rem, s.cr.sectorSize)
+	advancedNext := false
+	for extBytes < limit {
+		prev := s.curSect
+		if !s.advanceSector() {
+			advancedNext = true
+			break
+		}
+		if s.curSect != prev+1 {
+			advancedNext = true
+			break
+		}
+		extBytes = min(s.rem, extBytes+s.cr.sectorSize)
+	}
+	if !advancedNext {
+		_ = s.advanceSector()
+	}
+	extBytes = min(extBytes, s.cr.size-off)
+	if extBytes <= 0 {
+		s.finished = true
+		return false
+	}
+	s.extOff = off
+	s.extLen = extBytes
+	return true
 }
 
 func (s *cfbFATStreamReader) Read(p []byte) (int, error) {
-	if s.rem <= 0 || len(p) == 0 {
-		if s.rem <= 0 {
-			return 0, io.EOF
-		}
+	if s.rem <= 0 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
 		return 0, nil
 	}
-	for s.curSect < fatSect && int(s.curSect) < len(s.cr.fat) && s.steps < maxChainSteps {
-		if s.secOff == 0 {
-			if s.seen[s.curSect] {
-				return 0, io.EOF
-			}
-			s.seen[s.curSect] = true
+	if s.rbufPos < s.rbufLen {
+		n := copy(p, (*s.rbuf)[s.rbufPos:s.rbufLen])
+		if int64(n) > s.rem {
+			n = int(s.rem)
 		}
-		off := sectorOffset(s.curSect, s.cr.sectorSize) + s.secOff
-		if off < 0 || off >= s.cr.size {
-			return 0, io.EOF
-		}
-		secRem := s.cr.sectorSize - s.secOff
-		want := min(int64(len(p)), min(secRem, min(s.rem, s.cr.size-off)))
-		if want <= 0 {
-			return 0, io.EOF
-		}
-		n, err := s.cr.r.ReadAt(p[:want], off)
-		if n > 0 {
-			s.rem -= int64(n)
-			s.secOff += int64(n)
-			if s.secOff >= s.cr.sectorSize {
-				s.secOff = 0
-				s.curSect = s.cr.fat[s.curSect]
-				s.steps++
-			}
-		}
-		if err == io.EOF && s.rem > 0 && s.curSect < fatSect {
-			err = nil
-		}
-		if n > 0 || err != nil {
+		s.rbufPos += n
+		s.rem -= int64(n)
+		if s.rbufPos >= s.rbufLen && s.stickyErr != nil {
+			err := s.stickyErr
+			s.stickyErr = nil
 			return n, err
 		}
+		return n, nil
 	}
-	return 0, io.EOF
+	if s.stickyErr != nil {
+		err := s.stickyErr
+		s.stickyErr = nil
+		return 0, err
+	}
+	for s.extLen <= 0 {
+		if !s.loadExtent() {
+			return 0, io.EOF
+		}
+	}
+
+	if len(p) < 16<<10 && s.extLen > int64(len(p)) {
+		if s.rbuf == nil {
+			s.rbuf = cfbReadBufPool.Get().(*[]byte)
+		}
+		buf := *s.rbuf
+		want := min(int64(len(buf)), min(s.extLen, s.rem))
+		nr, err := s.cr.r.ReadAt(buf[:want], s.extOff)
+		s.extOff += int64(nr)
+		s.extLen -= int64(nr)
+		if nr > 0 {
+			n := copy(p, buf[:nr])
+			if int64(n) > s.rem {
+				n = int(s.rem)
+			}
+			s.rbufPos = n
+			s.rbufLen = nr
+			s.rem -= int64(n)
+			if err != nil && err != io.EOF {
+				if s.rbufPos >= s.rbufLen {
+					return n, err
+				}
+				s.stickyErr = err
+			}
+			return n, nil
+		}
+		if err == io.EOF && s.rem > 0 && (s.extLen > 0 || !s.finished) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	want := min(int64(len(p)), min(s.extLen, s.rem))
+	n, err := s.cr.r.ReadAt(p[:want], s.extOff)
+	if n > 0 {
+		s.extOff += int64(n)
+		s.extLen -= int64(n)
+		s.rem -= int64(n)
+	}
+	if err == io.EOF && s.rem > 0 && (s.extLen > 0 || !s.finished) {
+		err = nil
+	}
+	return n, err
 }
 
-func (s *cfbFATStreamReader) Close() error { return nil }
+func (s *cfbFATStreamReader) Close() error {
+	if s.rbuf != nil {
+		cfbReadBufPool.Put(s.rbuf)
+		s.rbuf = nil
+	}
+	return nil
+}
 
 func (cr *cfbReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
 	if len(targets) == 0 {

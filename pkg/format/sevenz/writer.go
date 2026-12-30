@@ -33,6 +33,7 @@ import (
 	kpflate "github.com/klauspost/compress/flate"
 	"github.com/klauspost/compress/zstd"
 	pierrelz4 "github.com/pierrec/lz4/v4"
+	"github.com/scriptk1d/packvector/pkg/lzmafast"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 	"github.com/ulikunitz/xz/lzma"
 )
@@ -301,17 +302,18 @@ type archiveWriter struct {
 	spool          *szHybridSpool
 	dataSink       io.Writer
 
-	opts     vfs.WriteOptions
-	codecID  string
-	level    int
-	workers  int
-	dictCap  int
-	dictCode byte
-	encrypt  bool
-	encHdrs  bool
-	solid    bool
-	aesKey   []byte
-	aesSalt  []byte
+	opts       vfs.WriteOptions
+	codecID    string
+	filterMode string
+	level      int
+	workers    int
+	dictCap    int
+	dictCode   byte
+	encrypt    bool
+	encHdrs    bool
+	solid      bool
+	aesKey     []byte
+	aesSalt    []byte
 
 	mu             sync.Mutex
 	closed         bool
@@ -320,17 +322,19 @@ type archiveWriter struct {
 	totalPackBytes uint64
 
 	// Persistent state when opts.Solid == true.
-	solidActive     bool
-	solidPackCnt    *szCountWriter
-	solidAES        *szAESWriter
-	solidAESProps   []byte
-	solidCompWriter io.WriteCloser
-	solidCoderMeta  []szCoderMeta
-	solidFolderCRC  hash.Hash32
-	solidRawBytes   uint64
-	solidCompStrip  *szStripHeaderWriter
-	solidCompRaw    *szCountWriter
-	solidSubStreams []szSubStreamMeta
+	solidActive       bool
+	solidFilterKind   string
+	solidPackCnt      *szCountWriter
+	solidAES          *szAESWriter
+	solidAESProps     []byte
+	solidCompWriter   io.WriteCloser
+	solidFilterWriter io.WriteCloser
+	solidCoderMeta    []szCoderMeta
+	solidFolderCRC    hash.Hash32
+	solidRawBytes     uint64
+	solidCompStrip    *szStripHeaderWriter
+	solidCompRaw      *szCountWriter
+	solidSubStreams   []szSubStreamMeta
 }
 
 func newArchiveWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (*archiveWriter, error) {
@@ -348,6 +352,10 @@ func newArchiveWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (
 		codecID = "store"
 	}
 	if err := validateSevenZipWriteCodec(codecID); err != nil {
+		return nil, err
+	}
+	filterMode, err := normalizeSevenZipFilter(opts.Filter)
+	if err != nil {
 		return nil, err
 	}
 
@@ -389,19 +397,20 @@ func newArchiveWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (
 	}
 
 	aw := &archiveWriter{
-		ctx:      ctx,
-		rawOut:   w,
-		opts:     opts,
-		codecID:  codecID,
-		level:    lvl,
-		workers:  workers,
-		dictCap:  dictCap,
-		dictCode: dictCode,
-		encrypt:  encrypt,
-		encHdrs:  encHdrs,
-		solid:    opts.Solid,
-		aesKey:   aesKey,
-		aesSalt:  aesSalt,
+		ctx:        ctx,
+		rawOut:     w,
+		opts:       opts,
+		codecID:    codecID,
+		filterMode: filterMode,
+		level:      lvl,
+		workers:    workers,
+		dictCap:    dictCap,
+		dictCode:   dictCode,
+		encrypt:    encrypt,
+		encHdrs:    encHdrs,
+		solid:      opts.Solid,
+		aesKey:     aesKey,
+		aesSalt:    aesSalt,
 	}
 
 	if ws, ok := w.(io.WriteSeeker); ok {
@@ -441,8 +450,12 @@ func selectLZMA2DictCap(level int, sizeHint int64) (int, byte) {
 		target = 1 << 20
 	case level <= 6:
 		target = 4 << 20
+	case level == 7:
+		target = 16 << 20
+	case level == 8:
+		target = 32 << 20
 	default:
-		target = 8 << 20
+		target = 64 << 20
 	}
 	if sizeHint > 0 && sizeHint < target {
 		// Clamp dictionary capacity to data scale (minimum 64 KiB) to avoid wasting RAM on small packs.
@@ -499,6 +512,14 @@ func (aw *archiveWriter) SetComment(_ string) error {
 }
 
 func (aw *archiveWriter) CreateEntry(ctx context.Context, hdr vfs.EntryHeader) (io.WriteCloser, error) {
+	fk := ""
+	if aw.codecID != "store" && aw.filterMode != FilterNone && aw.filterMode != FilterAuto {
+		fk = aw.filterMode
+	}
+	return aw.createEntryWithFilter(ctx, hdr, fk)
+}
+
+func (aw *archiveWriter) createEntryWithFilter(ctx context.Context, hdr vfs.EntryHeader, entryFilter string) (io.WriteCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -528,11 +549,12 @@ func (aw *archiveWriter) CreateEntry(ctx context.Context, hdr vfs.EntryHeader) (
 	}
 
 	return &szEntryWriter{
-		aw:        aw,
-		ctx:       ctx,
-		hdr:       hdr,
-		cleanPath: cleanPath,
-		crc:       crc32.NewIEEE(),
+		aw:          aw,
+		ctx:         ctx,
+		hdr:         hdr,
+		cleanPath:   cleanPath,
+		entryFilter: entryFilter,
+		crc:         crc32.NewIEEE(),
 	}, nil
 }
 
@@ -673,12 +695,108 @@ func (aw *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchI
 	return nil
 }
 
+func (aw *archiveWriter) resolveEntryFilter(ctx context.Context, it *vfs.BatchItem, src *io.ReadCloser) (string, error) {
+	if aw.codecID == "store" || aw.filterMode == FilterNone {
+		return "", nil
+	}
+	if aw.filterMode != "" && aw.filterMode != FilterAuto {
+		return aw.filterMode, nil
+	}
+	// Auto-detect executable architecture filter via leading magic bytes.
+	if src != nil && *src != nil {
+		var headBuf [512]byte
+		n, err := io.ReadFull(*src, headBuf[:])
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return "", err
+		}
+		head := headBuf[:n]
+		*src = io.NopCloser(io.MultiReader(bytes.NewReader(head), *src))
+		return detectAutoBinaryFilter(head), nil
+	}
+	if it != nil && it.Open != nil && it.Header.Mode.IsRegular() && looksLikeExecutableFilterCandidate(it.Header.Path, it.Header.Mode.Perm()&0o111 != 0) {
+		r, err := it.Open(ctx)
+		if err != nil {
+			return "", err
+		}
+		var headBuf [512]byte
+		n, rErr := io.ReadFull(r, headBuf[:])
+		_ = r.Close()
+		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			return "", rErr
+		}
+		return detectAutoBinaryFilter(headBuf[:n]), nil
+	}
+	return "", nil
+}
+
 func (aw *archiveWriter) writeBatchSequential(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
+	var all []vfs.BatchItem
 	for it := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ew, err := aw.CreateEntry(ctx, it.Header)
+		all = append(all, it)
+	}
+	if len(all) == 0 {
+		return nil
+	}
+
+	type groupedItem struct {
+		filter string
+		item   vfs.BatchItem
+	}
+	grouped := make([]groupedItem, 0, len(all))
+	if aw.filterMode == FilterAuto && aw.codecID != "store" {
+		plain := make([]groupedItem, 0, len(all))
+		bcjItems := make([]groupedItem, 0, 8)
+		armItems := make([]groupedItem, 0, 8)
+		for i := range all {
+			it := all[i]
+			if !it.Header.Mode.IsDir() {
+				fk, err := aw.resolveEntryFilter(ctx, &it, nil)
+				if err != nil {
+					return err
+				}
+				switch fk {
+				case FilterBCJ:
+					bcjItems = append(bcjItems, groupedItem{filter: fk, item: it})
+					continue
+				case FilterARM64:
+					armItems = append(armItems, groupedItem{filter: fk, item: it})
+					continue
+				}
+			}
+			plain = append(plain, groupedItem{filter: "", item: it})
+		}
+		grouped = append(grouped, plain...)
+		grouped = append(grouped, bcjItems...)
+		grouped = append(grouped, armItems...)
+	} else {
+		fk := ""
+		if aw.codecID != "store" && aw.filterMode != FilterNone && aw.filterMode != FilterAuto {
+			fk = aw.filterMode
+		}
+		for _, it := range all {
+			grouped = append(grouped, groupedItem{filter: fk, item: it})
+		}
+	}
+
+	for _, gi := range grouped {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		it := gi.item
+		if !it.Header.Mode.IsDir() {
+			aw.mu.Lock()
+			if aw.solidActive && aw.solidFilterKind != gi.filter {
+				if err := aw.closeSolidFolderLocked(); err != nil {
+					aw.mu.Unlock()
+					return err
+				}
+			}
+			aw.mu.Unlock()
+		}
+		ew, err := aw.createEntryWithFilter(ctx, it.Header, gi.filter)
 		if err != nil {
 			return err
 		}
@@ -780,15 +898,21 @@ func (aw *archiveWriter) encodeSingleBatchEntry(ctx context.Context, idx int, it
 		src = io.NopCloser(bytes.NewReader(nil))
 	}
 
+	filterKind, err := aw.resolveEntryFilter(ctx, &it, &src)
+	if err != nil {
+		res.err = err
+		return res
+	}
+
 	sp := &packedFolderSpool{limitBytes: 8 << 20}
-	pipe, err := aw.openFolderStream(sp, true)
+	pipe, err := aw.openFolderStream(sp, true, filterKind)
 	if err != nil {
 		res.err = err
 		return res
 	}
 
 	h := crc32.NewIEEE()
-	mw := io.MultiWriter(pipe.compWriter, h)
+	mw := io.MultiWriter(pipe.writeSink(), h)
 	rawSize, cpErr := io.Copy(mw, src)
 	if cpErr != nil {
 		_ = pipe.abort()
@@ -844,14 +968,23 @@ func (aw *archiveWriter) encodeSingleBatchEntry(ctx context.Context, idx int, it
 }
 
 type szFolderPipeline struct {
-	compWriter io.WriteCloser
-	stripHdr   *szStripHeaderWriter
-	compRawCnt *szCountWriter
-	aesW       *szAESWriter
-	packCnt    *szCountWriter
-	aesProps   []byte
-	codecID    string
-	dictCode   byte
+	filterWriter io.WriteCloser
+	filterKind   string
+	compWriter   io.WriteCloser
+	stripHdr     *szStripHeaderWriter
+	compRawCnt   *szCountWriter
+	aesW         *szAESWriter
+	packCnt      *szCountWriter
+	aesProps     []byte
+	codecID      string
+	dictCode     byte
+}
+
+func (p *szFolderPipeline) writeSink() io.Writer {
+	if p.filterWriter != nil {
+		return p.filterWriter
+	}
+	return p.compWriter
 }
 
 func (p *szFolderPipeline) abort() error {
@@ -863,6 +996,11 @@ func (p *szFolderPipeline) abort() error {
 }
 
 func (p *szFolderPipeline) finish(rawSize uint64, folderCRC uint32, subs []szSubStreamMeta) (szFolderMeta, error) {
+	if p.filterWriter != nil {
+		if err := p.filterWriter.Close(); err != nil {
+			return szFolderMeta{}, err
+		}
+	}
 	if err := p.compWriter.Close(); err != nil {
 		return szFolderMeta{}, err
 	}
@@ -879,16 +1017,15 @@ func (p *szFolderPipeline) finish(rawSize uint64, folderCRC uint32, subs []szSub
 
 	var coders []szCoderMeta
 	if p.aesW != nil {
-		coders = []szCoderMeta{
-			{
-				id:         coder7zAES,
-				properties: p.aesProps,
-				unpackSize: p.compRawCnt.n,
-			},
-			compCoder,
-		}
-	} else {
-		coders = []szCoderMeta{compCoder}
+		coders = append(coders, szCoderMeta{
+			id:         coder7zAES,
+			properties: p.aesProps,
+			unpackSize: p.compRawCnt.n,
+		})
+	}
+	coders = append(coders, compCoder)
+	if fc, hasFilter := makeFilterCoderMeta(p.filterKind, rawSize); hasFilter {
+		coders = append(coders, fc)
 	}
 
 	return szFolderMeta{
@@ -935,7 +1072,7 @@ func makeCodecMeta(codecID string, dictCode byte, strip *szStripHeaderWriter, un
 	}
 }
 
-func (aw *archiveWriter) openFolderStream(dst io.Writer, singleThread bool) (*szFolderPipeline, error) {
+func (aw *archiveWriter) openFolderStream(dst io.Writer, singleThread bool, filterKind string) (*szFolderPipeline, error) {
 	packCnt := &szCountWriter{w: dst}
 	var (
 		compDst  io.Writer = packCnt
@@ -972,38 +1109,121 @@ func (aw *archiveWriter) openFolderStream(dst io.Writer, singleThread bool) (*sz
 	if err != nil {
 		return nil, err
 	}
+
+	var (
+		fw         io.WriteCloser
+		activeFilt string
+	)
+	if filterKind != "" && filterKind != FilterNone && aw.codecID != "store" {
+		fw, err = newFilterWriter(cw, filterKind)
+		if err != nil {
+			_ = cw.Close()
+			return nil, err
+		}
+		activeFilt = filterKind
+	}
+
 	return &szFolderPipeline{
-		compWriter: cw,
-		stripHdr:   strip,
-		compRawCnt: compRawCnt,
-		aesW:       aesW,
-		packCnt:    packCnt,
-		aesProps:   aesProps,
-		codecID:    aw.codecID,
-		dictCode:   aw.dictCode,
+		filterWriter: fw,
+		filterKind:   activeFilt,
+		compWriter:   cw,
+		stripHdr:     strip,
+		compRawCnt:   compRawCnt,
+		aesW:         aesW,
+		packCnt:      packCnt,
+		aesProps:     aesProps,
+		codecID:      aw.codecID,
+		dictCode:     aw.dictCode,
 	}, nil
+}
+
+type szZstdEncKey struct {
+	lvl     zstd.EncoderLevel
+	workers int
+}
+
+var szZstdEncPools sync.Map // szZstdEncKey -> *sync.Pool
+
+type szPooledZstdWriter struct {
+	enc    *zstd.Encoder
+	pool   *sync.Pool
+	closed bool
+}
+
+func (w *szPooledZstdWriter) Write(p []byte) (int, error) {
+	return w.enc.Write(p)
+}
+
+func (w *szPooledZstdWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	err := w.enc.Close()
+	w.enc.Reset(nil)
+	w.pool.Put(w.enc)
+	w.enc = nil
+	return err
+}
+
+func getPooledZstdWriter(encLvl zstd.EncoderLevel, workers int, dst io.Writer) (*szPooledZstdWriter, error) {
+	effW := max(workers, 1)
+	key := szZstdEncKey{lvl: encLvl, workers: effW}
+	v, ok := szZstdEncPools.Load(key)
+	var pool *sync.Pool
+	if ok {
+		pool = v.(*sync.Pool)
+	} else {
+		p := &sync.Pool{}
+		actual, _ := szZstdEncPools.LoadOrStore(key, p)
+		pool = actual.(*sync.Pool)
+	}
+	if cached, ok := pool.Get().(*zstd.Encoder); ok {
+		cached.Reset(dst)
+		return &szPooledZstdWriter{enc: cached, pool: pool}, nil
+	}
+	enc, err := zstd.NewWriter(dst, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(effW))
+	if err != nil {
+		return nil, err
+	}
+	return &szPooledZstdWriter{enc: enc, pool: pool}, nil
 }
 
 func open7zCompressor(codecID string, level, dictCap, workers int, dst io.Writer) (io.WriteCloser, error) {
 	switch codecID {
 	case "lzma2":
-		matcher := lzma.BinaryTree
-		if level <= 3 {
-			matcher = lzma.HashTable4
+		if level < 7 {
+			blockSize := 512 << 10
+			if level > 0 && level <= 3 {
+				blockSize = 256 << 10
+			}
+			effDict := max(min(dictCap, blockSize), lzmafast.MinDictCap)
+			return lzmafast.NewLZMA2Writer(dst, lzmafast.LZMA2WriteOptions{
+				DictCap:     effDict,
+				Level:       level,
+				Concurrency: max(workers, 1),
+				BlockSize:   blockSize,
+			})
 		}
+		// Always use HashTable4: ulikunitz/xz's BinaryTree can emit an invalid
+		// dist=1 rep-match when dictLen==0 (leading 0x00 byte) and degrades O(N^2).
 		cfg := lzma.Writer2Config{
 			DictCap: dictCap,
-			Matcher: matcher,
+			Matcher: lzma.HashTable4,
 		}
 		return cfg.NewWriter2(dst)
 	case "lzma":
-		matcher := lzma.BinaryTree
-		if level <= 3 {
-			matcher = lzma.HashTable4
+		if level < 7 {
+			return lzmafast.NewLZMA1Writer(dst, lzmafast.LZMA1WriteOptions{
+				DictCap:     dictCap,
+				Level:       level,
+				WriteHeader: true,
+				EOSMarker:   true,
+			})
 		}
 		cfg := lzma.WriterConfig{
 			DictCap:   dictCap,
-			Matcher:   matcher,
+			Matcher:   lzma.HashTable4,
 			EOSMarker: true,
 		}
 		return cfg.NewWriter(dst)
@@ -1016,7 +1236,7 @@ func open7zCompressor(codecID string, level, dictCap, workers int, dst io.Writer
 		} else if level <= 2 {
 			encLvl = zstd.SpeedFastest
 		}
-		return zstd.NewWriter(dst, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(workers))
+		return getPooledZstdWriter(encLvl, workers, dst)
 	case "bzip2":
 		bzLvl := cmp.Or(max(1, min(level, 9)), 6)
 		return dsbz2.NewWriter(dst, &dsbz2.WriterConfig{Level: bzLvl})
@@ -1117,13 +1337,14 @@ func (noopEntryWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (noopEntryWriter) Close() error                { return nil }
 
 type szEntryWriter struct {
-	aw        *archiveWriter
-	ctx       context.Context
-	hdr       vfs.EntryHeader
-	cleanPath string
-	crc       hash.Hash32
-	written   uint64
-	closed    bool
+	aw          *archiveWriter
+	ctx         context.Context
+	hdr         vfs.EntryHeader
+	cleanPath   string
+	entryFilter string
+	crc         hash.Hash32
+	written     uint64
+	closed      bool
 
 	// Used only in non-solid mode.
 	nonSolidSpool *packedFolderSpool
@@ -1141,10 +1362,19 @@ func (ew *szEntryWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	if ew.aw.solid {
-		if err := ew.aw.ensureSolidOpenLocked(); err != nil {
+		fk := ew.entryFilter
+		if fk == "" && ew.aw.codecID != "store" && ew.aw.filterMode == FilterAuto && looksLikeExecutableFilterCandidate(ew.cleanPath, ew.hdr.Mode.Perm()&0o111 != 0) {
+			fk = detectAutoBinaryFilter(p[:min(len(p), 512)])
+			ew.entryFilter = fk
+		}
+		if err := ew.aw.ensureSolidOpenForFilterLocked(fk); err != nil {
 			return 0, err
 		}
-		n, err := ew.aw.solidCompWriter.Write(p)
+		sink := io.Writer(ew.aw.solidCompWriter)
+		if ew.aw.solidFilterWriter != nil {
+			sink = ew.aw.solidFilterWriter
+		}
+		n, err := sink.Write(p)
 		if n > 0 {
 			_, _ = ew.crc.Write(p[:n])
 			_, _ = ew.aw.solidFolderCRC.Write(p[:n])
@@ -1155,15 +1385,19 @@ func (ew *szEntryWriter) Write(p []byte) (int, error) {
 	}
 
 	if ew.nonSolidPipe == nil {
+		fk := ew.entryFilter
+		if fk == "" && ew.aw.codecID != "store" && ew.aw.filterMode == FilterAuto && looksLikeExecutableFilterCandidate(ew.cleanPath, ew.hdr.Mode.Perm()&0o111 != 0) {
+			fk = detectAutoBinaryFilter(p[:min(len(p), 512)])
+		}
 		sp := &packedFolderSpool{limitBytes: 8 << 20}
-		pipe, err := ew.aw.openFolderStream(sp, ew.aw.workers <= 1)
+		pipe, err := ew.aw.openFolderStream(sp, ew.aw.workers <= 1, fk)
 		if err != nil {
 			return 0, err
 		}
 		ew.nonSolidSpool = sp
 		ew.nonSolidPipe = pipe
 	}
-	n, err := ew.nonSolidPipe.compWriter.Write(p)
+	n, err := ew.nonSolidPipe.writeSink().Write(p)
 	if n > 0 {
 		_, _ = ew.crc.Write(p[:n])
 		ew.written += uint64(n)
@@ -1260,21 +1494,28 @@ func (ew *szEntryWriter) Close() error {
 	return nil
 }
 
-func (aw *archiveWriter) ensureSolidOpenLocked() error {
+func (aw *archiveWriter) ensureSolidOpenForFilterLocked(filterKind string) error {
 	aw.mu.Lock()
 	defer aw.mu.Unlock()
 	if aw.solidActive {
-		return nil
+		if aw.solidFilterKind == filterKind {
+			return nil
+		}
+		if err := aw.closeSolidFolderLocked(); err != nil {
+			return err
+		}
 	}
-	pipe, err := aw.openFolderStream(aw.dataSink, false)
+	pipe, err := aw.openFolderStream(aw.dataSink, false, filterKind)
 	if err != nil {
 		return err
 	}
 	aw.solidActive = true
+	aw.solidFilterKind = pipe.filterKind
 	aw.solidPackCnt = pipe.packCnt
 	aw.solidAES = pipe.aesW
 	aw.solidAESProps = pipe.aesProps
 	aw.solidCompWriter = pipe.compWriter
+	aw.solidFilterWriter = pipe.filterWriter
 	aw.solidCompStrip = pipe.stripHdr
 	aw.solidCompRaw = pipe.compRawCnt
 	aw.solidFolderCRC = crc32.NewIEEE()
@@ -1285,6 +1526,11 @@ func (aw *archiveWriter) ensureSolidOpenLocked() error {
 func (aw *archiveWriter) closeSolidFolderLocked() error {
 	if !aw.solidActive {
 		return nil
+	}
+	if aw.solidFilterWriter != nil {
+		if err := aw.solidFilterWriter.Close(); err != nil {
+			return err
+		}
 	}
 	if err := aw.solidCompWriter.Close(); err != nil {
 		return err
@@ -1300,16 +1546,15 @@ func (aw *archiveWriter) closeSolidFolderLocked() error {
 	}
 	var coders []szCoderMeta
 	if aw.solidAES != nil {
-		coders = []szCoderMeta{
-			{
-				id:         coder7zAES,
-				properties: aw.solidAESProps,
-				unpackSize: aw.solidCompRaw.n,
-			},
-			compCoder,
-		}
-	} else {
-		coders = []szCoderMeta{compCoder}
+		coders = append(coders, szCoderMeta{
+			id:         coder7zAES,
+			properties: aw.solidAESProps,
+			unpackSize: aw.solidCompRaw.n,
+		})
+	}
+	coders = append(coders, compCoder)
+	if fc, hasFilter := makeFilterCoderMeta(aw.solidFilterKind, aw.solidRawBytes); hasFilter {
+		coders = append(coders, fc)
 	}
 	subs := slices.Clone(aw.solidSubStreams)
 	aw.folders = append(aw.folders, szFolderMeta{
@@ -1321,6 +1566,9 @@ func (aw *archiveWriter) closeSolidFolderLocked() error {
 	})
 	aw.totalPackBytes += aw.solidPackCnt.n
 	aw.solidActive = false
+	aw.solidFilterWriter = nil
+	aw.solidFilterKind = ""
+	aw.solidSubStreams = nil
 	return nil
 }
 
@@ -1413,22 +1661,11 @@ func (aw *archiveWriter) Close() error {
 }
 
 func (aw *archiveWriter) compressHeaderOnly(plainHeader []byte, packPos uint64) ([]byte, szFolderMeta, error) {
-	var compBuf bytes.Buffer
-	code := lzma.EncodeDictCap(max(int64(len(plainHeader)), 64<<10))
-	dict, _ := lzma.DecodeDictCap(code)
-	lw, err := (lzma.Writer2Config{DictCap: int(dict), Matcher: lzma.HashTable4}).NewWriter2(&compBuf)
-	if err != nil {
-		return nil, szFolderMeta{}, err
-	}
-	if _, err := lw.Write(plainHeader); err != nil {
-		_ = lw.Close()
-		return nil, szFolderMeta{}, err
-	}
-	if err := lw.Close(); err != nil {
-		return nil, szFolderMeta{}, err
-	}
+	code := lzmafast.EncodeDictCap(max(int64(len(plainHeader)), 64<<10))
+	dict, _ := lzmafast.DecodeDictCap(code)
+	comp := lzmafast.EncodeLZMA2Block(nil, plainHeader, int(dict), 3, true)
 	_ = packPos
-	return compBuf.Bytes(), szFolderMeta{
+	return comp, szFolderMeta{
 		coders: []szCoderMeta{
 			{
 				id:         coderLZMA2,
@@ -1436,7 +1673,7 @@ func (aw *archiveWriter) compressHeaderOnly(plainHeader []byte, packPos uint64) 
 				unpackSize: uint64(len(plainHeader)),
 			},
 		},
-		packSize:  uint64(compBuf.Len()),
+		packSize:  uint64(len(comp)),
 		unpackCRC: crc32.ChecksumIEEE(plainHeader),
 		hasCRC:    true,
 	}, nil
@@ -1444,20 +1681,9 @@ func (aw *archiveWriter) compressHeaderOnly(plainHeader []byte, packPos uint64) 
 
 func (aw *archiveWriter) encodeAndEncryptHeader(plainHeader []byte, packPos uint64) ([]byte, szFolderMeta, error) {
 	_ = packPos
-	var compBuf bytes.Buffer
-	code := lzma.EncodeDictCap(max(int64(len(plainHeader)), 64<<10))
-	dict, _ := lzma.DecodeDictCap(code)
-	lw, err := (lzma.Writer2Config{DictCap: int(dict), Matcher: lzma.HashTable4}).NewWriter2(&compBuf)
-	if err != nil {
-		return nil, szFolderMeta{}, err
-	}
-	if _, err := lw.Write(plainHeader); err != nil {
-		_ = lw.Close()
-		return nil, szFolderMeta{}, err
-	}
-	if err := lw.Close(); err != nil {
-		return nil, szFolderMeta{}, err
-	}
+	code := lzmafast.EncodeDictCap(max(int64(len(plainHeader)), 64<<10))
+	dict, _ := lzmafast.DecodeDictCap(code)
+	comp := lzmafast.EncodeLZMA2Block(nil, plainHeader, int(dict), 3, true)
 
 	var encBuf bytes.Buffer
 	iv := make([]byte, szIVLen)
@@ -1468,7 +1694,7 @@ func (aw *archiveWriter) encodeAndEncryptHeader(plainHeader []byte, packPos uint
 	if err != nil {
 		return nil, szFolderMeta{}, err
 	}
-	if _, err := awCrypt.Write(compBuf.Bytes()); err != nil {
+	if _, err := awCrypt.Write(comp); err != nil {
 		_ = awCrypt.Close()
 		return nil, szFolderMeta{}, err
 	}
@@ -1481,7 +1707,7 @@ func (aw *archiveWriter) encodeAndEncryptHeader(plainHeader []byte, packPos uint
 			{
 				id:         coder7zAES,
 				properties: make7zAESProps(szDefaultCycles, aw.aesSalt, iv),
-				unpackSize: uint64(compBuf.Len()),
+				unpackSize: uint64(len(comp)),
 			},
 			{
 				id:         coderLZMA2,

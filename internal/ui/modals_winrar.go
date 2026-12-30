@@ -69,8 +69,9 @@ func (wb *Workbench) renderEncryptConvertModal() {
 				ui.Column().
 					OnClick(func() {}).
 					Style(
-						s.Width(620),
+						s.Width(640),
 						s.MaxWidth(s.Percent(94)),
+						s.MaxHeight(s.Percent(92)),
 						s.Radius(0),
 						s.Background(s.Palette.Surface),
 						s.BorderWidth(1),
@@ -97,19 +98,15 @@ func (wb *Workbench) renderEncryptConvertModal() {
 								renderSquareHeaderBtn("", icons.Close, wb.tPeek("search.close"), func() { wb.EncryptModal.Set(false) })
 							})
 
-							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(12)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10), s.Grow(1), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
 								// Target format selector
 								ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 									ui.Text(wb.tPeek("enc.target_format")).
 										Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-									renderSquareSegmented([]input.SegmentOption{
-										{Key: "zip", Label: wb.tPeek("enc.fmt.zip")},
-										{Key: "zip.zst", Label: wb.tPeek("enc.fmt.zip_zst")},
-										{Key: "7z", Label: ".7z (LZMA2)"},
-										{Key: "tar.zst", Label: ".tar.zst"},
-										{Key: "tar.xz", Label: ".tar.xz"},
-										{Key: "tar.gz", Label: ".tar.gz"},
-									}, wb.EncryptFormat, func(fmtKey string) {
+									onFmtSelect := func(fmtKey string) {
+										if wb.EncryptCodec != nil {
+											wb.EncryptCodec.Set("")
+										}
 										if !strings.HasPrefix(fmtKey, "zip") && fmtKey != "7z" {
 											wb.EncryptEnablePwd.Set(false)
 											wb.EncryptInPlace.Set(false)
@@ -119,6 +116,19 @@ func (wb *Workbench) renderEncryptConvertModal() {
 												wb.EncryptInPlace.Set(false)
 											}
 										}
+									}
+									renderSquareSegmented([]input.SegmentOption{
+										{Key: "zip", Label: wb.tPeek("enc.fmt.zip")},
+										{Key: "zip.zst", Label: wb.tPeek("enc.fmt.zip_zst")},
+										{Key: "7z", Label: ".7z"},
+										{Key: "tar.zst", Label: ".tar.zst"},
+										{Key: "tar.xz", Label: ".tar.xz"},
+										{Key: "tar.gz", Label: ".tar.gz"},
+										{Key: "tar.bz2", Label: ".tar.bz2"},
+									}, wb.EncryptFormat, onFmtSelect)
+									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Text(wb.tPeek("pack.more_formats")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+										renderSquareSegmented(extendedFormatSegmentOptions, wb.EncryptFormat, onFmtSelect)
 									})
 								})
 
@@ -143,6 +153,17 @@ func (wb *Workbench) renderEncryptConvertModal() {
 											renderSquareSwitch(wb.EncryptInPlace, wb.tPeek("enc.inplace.switch"), nil)
 										})
 									}
+									if wb.EncryptCodec != nil {
+										if codecOpts := codecOptionsForFormat(wb.tPeek("pack.codec.default"), fmtChoice); len(codecOpts) > 0 {
+											ui.Row().Style(
+												s.Width(s.Fill), s.Padding(6, 10), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6),
+												s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+											).Children(func() {
+												ui.Text(wb.tPeek("pack.codec_override")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+												renderSquareSegmented(codecOpts, wb.EncryptCodec, nil)
+											})
+										}
+									}
 									if fmtChoice == "7z" && wb.EncryptSolid != nil {
 										ui.Row().Style(
 											s.Width(s.Fill), s.Padding(8, 10), s.Align(s.Center), s.Justify(s.SpaceBetween),
@@ -152,6 +173,21 @@ func (wb *Workbench) renderEncryptConvertModal() {
 												Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 											renderSquareSwitch(wb.EncryptSolid, wb.tPeek("pack.solid_7z"), nil)
 										})
+										if wb.EncryptFilter != nil {
+											ui.Row().Style(
+												s.Width(s.Fill), s.Padding(6, 10), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(6),
+												s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+											).Children(func() {
+												ui.Text(wb.tPeek("pack.filter_7z")).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+												renderSquareSegmented([]input.SegmentOption{
+													{Key: "auto", Label: wb.tPeek("pack.filter.auto")},
+													{Key: "none", Label: wb.tPeek("pack.filter.none")},
+													{Key: "bcj", Label: wb.tPeek("pack.filter.bcj")},
+													{Key: "arm64", Label: wb.tPeek("pack.filter.arm64")},
+													{Key: "delta", Label: wb.tPeek("pack.filter.delta")},
+												}, wb.EncryptFilter, nil)
+											})
+										}
 									}
 								})
 
@@ -176,11 +212,20 @@ func (wb *Workbench) renderEncryptConvertModal() {
 											{Key: "2G", Label: "2G"},
 											{Key: "4092M", Label: "4092M"},
 											{Key: "4480M", Label: "4480M"},
+											{Key: "custom", Label: wb.tPeek("pack.split.custom_mb")},
 										}, wb.EncryptSplitSize, func(v string) {
 											if v != "0" {
 												wb.EncryptInPlace.Set(false)
 											}
 										})
+										if wb.EncryptSplitSize.Get() == "custom" && wb.EncryptSplitCustomMB != nil {
+											ui.Box().Style(s.Width(130)).Children(func() {
+												input.Text(wb.EncryptSplitCustomMB, input.TextOptions{
+													Placeholder: wb.tPeek("pack.custom_mb_ph"),
+													OuterStyle:  []s.Attr{s.Width(s.Fill), s.Radius(0)},
+												})
+											})
+										}
 									})
 								})
 

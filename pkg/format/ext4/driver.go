@@ -72,10 +72,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "ext4",
+		MinLevel:       0,
+		MaxLevel:       0,
+		DefaultLevel:   0,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newExt4Writer(ctx, w, opts)
 }
 
 func isValidExtSuperblock(sb []byte) bool {
@@ -140,6 +148,8 @@ type extReader struct {
 	bgdTable       []byte
 	entries        []vfs.Entry
 	inodes         []extInode
+	inoCacheOff    int64
+	inoCacheBuf    []byte
 }
 
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
@@ -229,12 +239,14 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		volumeLabel:    volumeLabel,
 		bgdTableOff:    bgdTableOff,
 		bgdTable:       bgdTable,
+		inoCacheOff:    -1,
 	}
 
 	visited := make(map[uint32]bool)
 	if err := er.walkDir("", extRootInode, 0, visited, opts.OnEntryIndexed); err != nil {
 		return nil, err
 	}
+	er.inoCacheBuf = nil
 	return er, nil
 }
 
@@ -275,9 +287,29 @@ func (er *extReader) readInode(ino uint32) (extInode, error) {
 	if inoOff < 0 || inoOff+128 > er.size {
 		return extInode{}, vfs.ErrCorruptArchive
 	}
-	var raw [128]byte
-	if _, err := er.r.ReadAt(raw[:], inoOff); err != nil {
-		return extInode{}, err
+	var rawBuf [128]byte
+	var raw []byte
+	blkAlign := (inoOff / er.blockSize) * er.blockSize
+	inBlkOff := int(inoOff - blkAlign)
+	if er.blockSize >= 1024 && er.blockSize <= 65536 && inBlkOff+128 <= int(er.blockSize) && blkAlign+er.blockSize <= er.size {
+		if er.inoCacheOff != blkAlign || len(er.inoCacheBuf) != int(er.blockSize) {
+			if cap(er.inoCacheBuf) < int(er.blockSize) {
+				er.inoCacheBuf = make([]byte, er.blockSize)
+			} else {
+				er.inoCacheBuf = er.inoCacheBuf[:er.blockSize]
+			}
+			if _, err := er.r.ReadAt(er.inoCacheBuf, blkAlign); err != nil {
+				er.inoCacheOff = -1
+				return extInode{}, err
+			}
+			er.inoCacheOff = blkAlign
+		}
+		raw = er.inoCacheBuf[inBlkOff : inBlkOff+128]
+	} else {
+		if _, err := er.r.ReadAt(rawBuf[:], inoOff); err != nil {
+			return extInode{}, err
+		}
+		raw = rawBuf[:]
 	}
 
 	mode := binary.LittleEndian.Uint16(raw[0:2])
@@ -678,6 +710,24 @@ func (er *extReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	node := er.inodes[id]
 	if node.flags&extFlagInlineData != 0 && node.size <= int64(len(node.iBlock)) {
 		return io.NopCloser(bytes.NewReader(node.iBlock[:node.size])), nil
+	}
+	// Fast path for contiguous single-extent files (avoids extent slice allocations).
+	if node.flags&extFlagExtents != 0 && binary.LittleEndian.Uint16(node.iBlock[0:2]) == extExtentMagic {
+		entries := int(binary.LittleEndian.Uint16(node.iBlock[2:4]))
+		depth := binary.LittleEndian.Uint16(node.iBlock[6:8])
+		if depth == 0 && entries == 1 {
+			eeBlock := uint64(binary.LittleEndian.Uint32(node.iBlock[12:16]))
+			eeLen := uint64(binary.LittleEndian.Uint16(node.iBlock[16:18]))
+			startHi := uint64(binary.LittleEndian.Uint16(node.iBlock[18:20]))
+			startLo := uint64(binary.LittleEndian.Uint32(node.iBlock[20:24]))
+			phys := (startHi << 32) | startLo
+			if eeBlock == 0 && eeLen <= 32768 && phys != 0 && int64(eeLen)*er.blockSize >= e.UncompressedSize {
+				absOff := er.partOff + int64(phys)*er.blockSize
+				if absOff >= 0 && absOff+e.UncompressedSize <= er.size {
+					return io.NopCloser(io.NewSectionReader(er.r, absOff, e.UncompressedSize)), nil
+				}
+			}
+		}
 	}
 	spans, err := er.collectSpans(node)
 	if err != nil {

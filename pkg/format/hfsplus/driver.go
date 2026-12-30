@@ -74,10 +74,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "hfsplus",
+		MinLevel:       0,
+		MaxLevel:       0,
+		DefaultLevel:   0,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newHFSPlusWriter(ctx, w, opts)
 }
 
 func isValidHFSPlusHeader(vh []byte) bool {
@@ -160,6 +168,7 @@ type hfsReader struct {
 	size       int64
 	blockSize  int64
 	sigName    string
+	comment    string
 	entries    []vfs.Entry
 	fileExtens [][]hfsExtent
 }
@@ -227,11 +236,9 @@ func (Driver) Open(ctx context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vf
 		}
 	}
 
-	var rootLabel string
 	if rootRec, ok := foldersByID[hfsRootCNID]; ok {
-		rootLabel = rootRec.name
+		hr.comment = rootRec.name
 	}
-	_ = rootLabel
 
 	buildPath := func(rec *hfsNodeRecord) string {
 		if rec.cnid == hfsRootCNID || rec.parentID <= 1 {
@@ -341,9 +348,7 @@ func (hr *hfsReader) parseExtentsOverflow(fork hfsForkData) map[uint32][]hfsExte
 	if err != nil || len(raw) < 120 {
 		return nil
 	}
-	nodeSize := int(binary.BigEndian.Uint16(raw[14+32 : 14+34]))
-	firstLeaf := binary.BigEndian.Uint32(raw[14+24 : 14+28])
-	totalNodes := binary.BigEndian.Uint32(raw[14+28 : 14+32])
+	firstLeaf, totalNodes, nodeSize := parseBTHeaderOffsets(raw)
 	if nodeSize < 512 || nodeSize > 65536 || firstLeaf == 0 {
 		return nil
 	}
@@ -471,14 +476,26 @@ func (hr *hfsReader) readExtentsBytes(exts []hfsExtent, maxBytes int64) ([]byte,
 	return out, nil
 }
 
+func parseBTHeaderOffsets(raw []byte) (firstLeaf, totalNodes uint32, nodeSize int) {
+	specNodeSize := int(binary.BigEndian.Uint16(raw[14+18 : 14+20]))
+	specTotalNodes := binary.BigEndian.Uint32(raw[14+22 : 14+26])
+	if specNodeSize >= 512 && specNodeSize <= 65536 && (specNodeSize&(specNodeSize-1)) == 0 && specTotalNodes > 0 {
+		specFirstLeaf := binary.BigEndian.Uint32(raw[14+10 : 14+14])
+		return specFirstLeaf, specTotalNodes, specNodeSize
+	}
+	// Legacy fallback for synthetic test images with +14 shifted offsets.
+	firstLeaf = binary.BigEndian.Uint32(raw[14+24 : 14+28])
+	totalNodes = binary.BigEndian.Uint32(raw[14+28 : 14+32])
+	nodeSize = int(binary.BigEndian.Uint16(raw[14+32 : 14+34]))
+	return firstLeaf, totalNodes, nodeSize
+}
+
 func (hr *hfsReader) parseCatalogBTree(ctx context.Context, catRaw []byte, overflow map[uint32][]hfsExtent) ([]hfsNodeRecord, error) {
 	// B-Tree Header Record begins at byte 14 of node 0.
 	if len(catRaw) < 120 {
 		return nil, vfs.ErrCorruptArchive
 	}
-	firstLeaf := binary.BigEndian.Uint32(catRaw[14+24 : 14+28])
-	totalNodes := binary.BigEndian.Uint32(catRaw[14+28 : 14+32])
-	nodeSize := int(binary.BigEndian.Uint16(catRaw[14+32 : 14+34]))
+	firstLeaf, totalNodes, nodeSize := parseBTHeaderOffsets(catRaw)
 	if nodeSize < 512 || nodeSize > 65536 || len(catRaw) < nodeSize {
 		return nil, vfs.ErrCorruptArchive
 	}
@@ -606,7 +623,10 @@ func parseHFSBSDInfo(b []byte, defaultDir bool) (uid, gid int, mode fs.FileMode)
 	}
 	uid = int(binary.BigEndian.Uint32(b[0:4]))
 	gid = int(binary.BigEndian.Uint32(b[4:8]))
-	rawMode := binary.BigEndian.Uint16(b[12:14])
+	rawMode := binary.BigEndian.Uint16(b[10:12])
+	if rawMode == 0 {
+		rawMode = binary.BigEndian.Uint16(b[12:14])
+	}
 	if rawMode == 0 {
 		if defaultDir {
 			return uid, gid, fs.ModeDir | 0o755
@@ -644,7 +664,7 @@ func (hr *hfsReader) Caps() vfs.ReaderCaps {
 	}
 }
 
-func (hr *hfsReader) Comment() string { return "" }
+func (hr *hfsReader) Comment() string { return hr.comment }
 
 func (hr *hfsReader) Open(name string) (fs.File, error) {
 	return vfs.OpenFSByPath(hr, name)

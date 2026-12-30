@@ -41,7 +41,7 @@ func init() {
 	vfs.Register(Driver{})
 }
 
-// Driver implements read-only mounting, browsing, auditing, and extraction for XAR and macOS .pkg archives.
+// Driver implements reading, browsing, auditing, extraction, and creation for XAR and macOS .pkg archives.
 type Driver struct{}
 
 func (Driver) ID() string { return "xar" }
@@ -59,10 +59,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "xar",
+		MinLevel:       0,
+		MaxLevel:       9,
+		DefaultLevel:   6,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newXARWriter(ctx, w, opts)
 }
 
 type xmlXAR struct {

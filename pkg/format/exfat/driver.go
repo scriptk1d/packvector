@@ -69,10 +69,17 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:     "exfat",
+		MinLevel:     0,
+		MaxLevel:     0,
+		DefaultLevel: 0,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newExFATWriter(ctx, w, opts)
 }
 
 func isValidExFATBootSector(b []byte) bool {
@@ -254,23 +261,27 @@ func (er *exfatReader) readDirBytes(first uint32, noFatChain bool) ([]byte, erro
 	const maxDirBytes = 64 << 20
 	total := min(int64(len(clusters))*er.clusterSize, maxDirBytes)
 	out := make([]byte, 0, total)
-	buf := make([]byte, er.clusterSize)
-	for _, c := range clusters {
-		if int64(len(out)) >= maxDirBytes {
-			break
+	for i := 0; i < len(clusters) && int64(len(out)) < maxDirBytes; {
+		runStart := clusters[i]
+		runLen := int64(1)
+		for i+int(runLen) < len(clusters) && clusters[i+int(runLen)] == runStart+uint32(runLen) &&
+			int64(len(out))+runLen*er.clusterSize < maxDirBytes {
+			runLen++
 		}
-		off := er.clusterOffset(c)
+		off := er.clusterOffset(runStart)
 		if off < 0 || off >= er.size {
 			break
 		}
-		want := min(er.clusterSize, er.size-off)
-		n, err := er.r.ReadAt(buf[:want], off)
-		if n > 0 {
-			out = append(out, buf[:n]...)
-		}
+		want := min(runLen*er.clusterSize, er.size-off)
+		want = min(want, maxDirBytes-int64(len(out)))
+		startLen := len(out)
+		out = out[:startLen+int(want)]
+		n, err := er.r.ReadAt(out[startLen:], off)
+		out = out[:startLen+n]
 		if err != nil && err != io.EOF {
 			return out, err
 		}
+		i += int(runLen)
 	}
 	return out, nil
 }
@@ -580,13 +591,19 @@ func (s *exfatClusterReader) Read(p []byte) (int, error) {
 			s.off = 0
 			continue
 		}
+		// Coalesce contiguous subsequent clusters into one ReadAt when len(p) exceeds a single cluster.
+		runIdx := s.idx
+		for avail < int64(len(p)) && avail < s.validRem && runIdx+1 < len(s.clusters) &&
+			s.clusters[runIdx+1] == s.clusters[runIdx]+1 {
+			runIdx++
+			avail = min(avail+s.er.clusterSize, s.validRem)
+		}
 		take := int(min(int64(len(p)), avail))
 		physOff := s.er.clusterOffset(s.clusters[s.idx]) + s.off
 		if physOff < 0 || physOff >= s.er.size {
 			clear(p[:take])
-			s.off += int64(take)
-			s.validRem -= int64(take)
-			s.rem -= int64(take)
+			consumed := int64(take)
+			s.advanceClusters(consumed)
 			return take, nil
 		}
 		readCap := int(min(int64(take), s.er.size-physOff))
@@ -596,9 +613,9 @@ func (s *exfatClusterReader) Read(p []byte) (int, error) {
 			n = take
 			err = nil
 		}
-		s.off += int64(n)
-		s.validRem -= int64(n)
-		s.rem -= int64(n)
+		if n > 0 {
+			s.advanceClusters(int64(n))
+		}
 		if err == io.EOF && n > 0 {
 			return n, nil
 		}
@@ -611,6 +628,18 @@ func (s *exfatClusterReader) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return 0, io.EOF
+}
+
+func (s *exfatClusterReader) advanceClusters(consumed int64) {
+	s.validRem -= consumed
+	s.rem -= consumed
+	totalOff := s.off + consumed
+	if totalOff < s.er.clusterSize {
+		s.off = totalOff
+		return
+	}
+	s.idx += int(totalOff / s.er.clusterSize)
+	s.off = totalOff % s.er.clusterSize
 }
 
 func (s *exfatClusterReader) Close() error { return nil }

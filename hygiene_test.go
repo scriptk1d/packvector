@@ -219,7 +219,7 @@ func TestStrictLayeringAndModularityContract(t *testing.T) {
 	}
 
 	const maxLines = 1000
-	for _, modDir := range []string{filepath.Join("internal", "engine"), filepath.Join("internal", "cli"), filepath.Join("internal", "ui")} {
+	for _, modDir := range []string{filepath.Join("internal", "security"), filepath.Join("internal", "engine"), filepath.Join("internal", "cli"), filepath.Join("internal", "ui")} {
 		entries, err := os.ReadDir(modDir)
 		if err != nil {
 			t.Fatalf("readdir %s: %v", modDir, err)

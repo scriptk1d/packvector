@@ -11,17 +11,140 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/bodgit/sevenzip"
+	"github.com/klauspost/compress/zstd"
+	"github.com/scriptk1d/packvector/pkg/lzmafast"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 var sevenzMagic = []byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}
 
+type szWrapReadCloser struct {
+	dec io.ReadCloser
+	src io.ReadCloser
+}
+
+func (w *szWrapReadCloser) Read(p []byte) (int, error) {
+	return w.dec.Read(p)
+}
+
+func (w *szWrapReadCloser) Close() error {
+	var err1, err2 error
+	if w.dec != nil {
+		err1 = w.dec.Close()
+		w.dec = nil
+	}
+	if w.src != nil {
+		err2 = w.src.Close()
+		w.src = nil
+	}
+	return errors.Join(err1, err2)
+}
+
+var szZstdDecPool sync.Pool
+
+type szPooledZstdReadCloser struct {
+	dec *zstd.Decoder
+	src io.ReadCloser
+}
+
+func (z *szPooledZstdReadCloser) Read(p []byte) (int, error) {
+	if z.dec == nil {
+		return 0, errors.New("sevenz: zstd reader closed")
+	}
+	n, err := z.dec.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, fmt.Errorf("zstd: error reading: %w", err)
+	}
+	return n, err
+}
+
+func (z *szPooledZstdReadCloser) Close() error {
+	if z.src == nil {
+		return errors.New("sevenz: zstd reader already closed")
+	}
+	if z.dec != nil {
+		_ = z.dec.Reset(nil)
+		szZstdDecPool.Put(z.dec)
+		z.dec = nil
+	}
+	err := z.src.Close()
+	z.src = nil
+	return err
+}
+
 func init() {
 	vfs.Register(Driver{})
+
+	// Override bodgit/sevenzip's default decompressors with fast pooled/zero-alloc decoders.
+	sevenzip.RegisterDecompressor([]byte{0x21}, func(p []byte, uncomp uint64, readers []io.ReadCloser) (io.ReadCloser, error) {
+		if len(readers) != 1 {
+			return nil, errors.New("lzma2: need exactly one reader")
+		}
+		if len(p) != 1 {
+			return nil, errors.New("lzma2: invalid properties")
+		}
+		dictCap, err := lzmafast.DecodeDictCap(p[0])
+		if err != nil {
+			return nil, fmt.Errorf("lzma2: %w", err)
+		}
+		effDict := int(dictCap)
+		if uncomp > 0 && uncomp != ^uint64(0) && uncomp < uint64(effDict) {
+			effDict = max(int(uncomp), lzmafast.MinDictCap)
+		}
+		lr, err := lzmafast.NewLZMA2Reader(readers[0], effDict)
+		if err != nil {
+			return nil, err
+		}
+		return &szWrapReadCloser{dec: lr, src: readers[0]}, nil
+	})
+
+	sevenzip.RegisterDecompressor([]byte{0x03, 0x01, 0x01}, func(p []byte, uncomp uint64, readers []io.ReadCloser) (io.ReadCloser, error) {
+		if len(readers) != 1 {
+			return nil, errors.New("lzma: need exactly one reader")
+		}
+		if len(p) != 5 {
+			return nil, errors.New("lzma: invalid properties")
+		}
+		var props [5]byte
+		copy(props[:], p[:5])
+		size := int64(-1)
+		if uncomp != ^uint64(0) {
+			if uncomp > uint64(1)<<50 {
+				return nil, errors.New("lzma: uncompressed size too large")
+			}
+			size = int64(uncomp)
+		}
+		lr, err := lzmafast.NewLZMA1ReaderRaw(readers[0], props, size)
+		if err != nil {
+			return nil, err
+		}
+		return &szWrapReadCloser{dec: lr, src: readers[0]}, nil
+	})
+
+	sevenzip.RegisterDecompressor([]byte{0x04, 0xf7, 0x11, 0x01}, func(_ []byte, _ uint64, readers []io.ReadCloser) (io.ReadCloser, error) {
+		if len(readers) != 1 {
+			return nil, errors.New("zstd: need exactly one reader")
+		}
+		dec, ok := szZstdDecPool.Get().(*zstd.Decoder)
+		if ok {
+			if err := dec.Reset(readers[0]); err != nil {
+				return nil, fmt.Errorf("zstd: error resetting: %w", err)
+			}
+		} else {
+			var err error
+			dec, err = zstd.NewReader(readers[0], zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+			if err != nil {
+				return nil, fmt.Errorf("zstd: error creating reader: %w", err)
+			}
+			runtime.SetFinalizer(dec, (*zstd.Decoder).Close)
+		}
+		return &szPooledZstdReadCloser{dec: dec, src: readers[0]}, nil
+	})
 }
 
 // Driver implements pure-Go read and batch extraction for 7-Zip (.7z, .7z.001, SFX) archives.
@@ -304,16 +427,28 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	rc, err := f.Open()
 	if err == nil {
 		// Probe first byte to catch payload-only encrypted folders (unencrypted header, AES stream)
-		// before returning a raw stream that will immediately fail decompression with empty key.
-		wrapped := wrapSevenZipCRC(rc, f.CRC32, f.UncompressedSize, isEncEntry)
-		if !isEncEntry && f.UncompressedSize > 0 && f.UncompressedSize <= (4<<20) {
-			probeData, readErr := io.ReadAll(wrapped)
+		// without buffering whole entries via io.ReadAll on the heap.
+		wrapped := newSevenZipCRCCloser(rc, f.CRC32, isEncEntry)
+		if !isEncEntry && f.UncompressedSize > 0 {
+			var probe [1]byte
+			n := 0
+			var readErr error
+			for n == 0 && readErr == nil {
+				n, readErr = wrapped.Read(probe[:])
+			}
+			if readErr == nil || (n == 1 && errors.Is(readErr, io.EOF)) {
+				wrapped.setFirstByte(probe[0], errors.Is(readErr, io.EOF))
+				return wrapped, nil
+			}
 			_ = wrapped.Close()
-			if readErr == nil {
-				return io.NopCloser(bytes.NewReader(probeData)), nil
+			if errors.Is(readErr, io.EOF) {
+				readErr = io.ErrUnexpectedEOF
 			}
 			err = readErr
 		} else {
+			if f.UncompressedSize == 0 {
+				return rc, nil
+			}
 			return wrapped, nil
 		}
 	}
@@ -372,40 +507,68 @@ func (r *archiveReader) OpenEntry(ctx context.Context, id vfs.EntryID) (io.ReadC
 	return nil, err
 }
 
-func wrapSevenZipCRC(rc io.ReadCloser, expected uint32, size uint64, encrypted bool) io.ReadCloser {
-	if size == 0 {
-		return rc
-	}
+func newSevenZipCRCCloser(rc io.ReadCloser, expected uint32, encrypted bool) *szCRCVerifyCloser {
 	return &szCRCVerifyCloser{
 		rc:        rc,
-		h:         crc32.NewIEEE(),
 		expected:  expected,
 		encrypted: encrypted,
 	}
 }
 
-type szCRCVerifyCloser struct {
-	rc io.ReadCloser
-	h  interface {
-		io.Writer
-		Sum32() uint32
+func wrapSevenZipCRC(rc io.ReadCloser, expected uint32, size uint64, encrypted bool) io.ReadCloser {
+	if size == 0 {
+		return rc
 	}
-	expected  uint32
-	encrypted bool
+	return newSevenZipCRCCloser(rc, expected, encrypted)
 }
 
-func (c *szCRCVerifyCloser) Read(p []byte) (int, error) {
+type szCRCVerifyCloser struct {
+	rc        io.ReadCloser
+	crc       uint32
+	expected  uint32
+	encrypted bool
+	first     byte
+	hasFirst  bool
+	firstEOF  bool
+}
+
+func (c *szCRCVerifyCloser) setFirstByte(b byte, eof bool) {
+	c.first = b
+	c.hasFirst = true
+	c.firstEOF = eof
+}
+
+func (c *szCRCVerifyCloser) readInner(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
-	if n > 0 {
-		_, _ = c.h.Write(p[:n])
+	if n > 0 && c.expected != 0 {
+		c.crc = crc32.Update(c.crc, crc32.IEEETable, p[:n])
 	}
-	if errors.Is(err, io.EOF) && c.expected != 0 && c.h.Sum32() != c.expected {
+	if errors.Is(err, io.EOF) && c.expected != 0 && c.crc != c.expected {
 		if c.encrypted {
 			return n, vfs.ErrInvalidPassword
 		}
 		return n, vfs.ErrCorruptArchive
 	}
 	return n, err
+}
+
+func (c *szCRCVerifyCloser) Read(p []byte) (int, error) {
+	if c.hasFirst {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		p[0] = c.first
+		c.hasFirst = false
+		if c.firstEOF {
+			return 1, io.EOF
+		}
+		if len(p) == 1 {
+			return 1, nil
+		}
+		n, err := c.readInner(p[1:])
+		return 1 + n, err
+	}
+	return c.readInner(p)
 }
 
 func (c *szCRCVerifyCloser) Close() error { return c.rc.Close() }

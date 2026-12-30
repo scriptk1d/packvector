@@ -167,10 +167,18 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:       "squashfs",
+		MinLevel:       0,
+		MaxLevel:       9,
+		DefaultLevel:   5,
+		PreservesPOSIX: true,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newSquashFSWriter(ctx, w, opts)
 }
 
 type superblock struct {
@@ -223,6 +231,7 @@ type sqfsReader struct {
 	entries []vfs.Entry
 	locs    []fileLoc
 	frags   []fragEntry
+	ids     []uint32
 
 	metaMu    sync.Mutex
 	metaCache map[uint64]metaBlock
@@ -286,6 +295,9 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		metaCache: make(map[uint64]metaBlock, 64),
 	}
 
+	if err := sr.loadIDTable(); err != nil {
+		return nil, err
+	}
 	if err := sr.loadFragmentTable(); err != nil {
 		return nil, err
 	}
@@ -316,10 +328,28 @@ func (sr *sqfsReader) compName() string {
 	}
 }
 
+const sqfsDefaultBlkBufSize = 128 << 10
+
 var (
 	sqfsZstdOnce sync.Once
 	sqfsZstdDec  *zstd.Decoder
 	sqfsZstdErr  error
+
+	sqfsZeroBlock [sqfsDefaultBlkBufSize]byte
+
+	sqfsBlkBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, sqfsDefaultBlkBufSize)
+			return &b
+		},
+	}
+	sqfsBytesReaderPool = sync.Pool{
+		New: func() any { return new(bytes.Reader) },
+	}
+	sqfsGzipPool = sync.Pool{
+		New: func() any { return new(gzip.Reader) },
+	}
+	sqfsZlibPool sync.Pool
 )
 
 func getSqfsZstdDecoder() (*zstd.Decoder, error) {
@@ -329,48 +359,132 @@ func getSqfsZstdDecoder() (*zstd.Decoder, error) {
 	return sqfsZstdDec, sqfsZstdErr
 }
 
+func readAllLimitInto(r io.Reader, dst []byte, maxOut int) ([]byte, error) {
+	if maxOut <= 0 {
+		return nil, nil
+	}
+	if cap(dst) < maxOut {
+		dst = make([]byte, 0, maxOut)
+	} else {
+		dst = dst[:0]
+	}
+	for {
+		if len(dst) < maxOut {
+			n, err := r.Read(dst[len(dst):maxOut])
+			dst = dst[:len(dst)+n]
+			if err == io.EOF {
+				return dst, nil
+			}
+			if err != nil {
+				return dst, err
+			}
+			continue
+		}
+		var probe [1]byte
+		n, err := r.Read(probe[:])
+		if n > 0 {
+			dst = append(dst, probe[0])
+			return dst, nil
+		}
+		if err == io.EOF || err == nil {
+			return dst, nil
+		}
+		return dst, err
+	}
+}
+
 func (sr *sqfsReader) decompressBlock(raw []byte, maxOut int) ([]byte, error) {
+	var dst []byte
+	if maxOut > 0 {
+		dst = make([]byte, 0, maxOut)
+	}
+	return sr.decompressBlockInto(raw, dst, maxOut)
+}
+
+func (sr *sqfsReader) decompressBlockInto(raw []byte, dst []byte, maxOut int) ([]byte, error) {
 	switch sr.sb.compressionID {
 	case compGzip:
+		br := sqfsBytesReaderPool.Get().(*bytes.Reader)
+		br.Reset(raw)
 		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-			gr, err := gzip.NewReader(bytes.NewReader(raw))
-			if err != nil {
+			gr := sqfsGzipPool.Get().(*gzip.Reader)
+			if err := gr.Reset(br); err != nil {
+				br.Reset(nil)
+				sqfsBytesReaderPool.Put(br)
+				sqfsGzipPool.Put(gr)
 				return nil, err
 			}
-			defer gr.Close()
-			return io.ReadAll(io.LimitReader(gr, int64(maxOut)+1))
+			res, err := readAllLimitInto(gr, dst, maxOut)
+			_ = gr.Close()
+			br.Reset(nil)
+			sqfsBytesReaderPool.Put(br)
+			sqfsGzipPool.Put(gr)
+			return res, err
 		}
-		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		var (
+			zr  io.ReadCloser
+			err error
+		)
+		if v := sqfsZlibPool.Get(); v != nil {
+			zr = v.(io.ReadCloser)
+			err = zr.(zlib.Resetter).Reset(br, nil)
+		} else {
+			zr, err = zlib.NewReader(br)
+		}
 		if err != nil {
+			br.Reset(nil)
+			sqfsBytesReaderPool.Put(br)
 			return nil, err
 		}
-		defer zr.Close()
-		return io.ReadAll(io.LimitReader(zr, int64(maxOut)+1))
+		res, rErr := readAllLimitInto(zr, dst, maxOut)
+		_ = zr.Close()
+		br.Reset(nil)
+		sqfsBytesReaderPool.Put(br)
+		sqfsZlibPool.Put(zr)
+		return res, rErr
 	case compLZMA:
-		lr, err := lzma.NewReader(bytes.NewReader(raw))
+		br := sqfsBytesReaderPool.Get().(*bytes.Reader)
+		br.Reset(raw)
+		lr, err := lzma.NewReader(br)
 		if err != nil {
+			br.Reset(nil)
+			sqfsBytesReaderPool.Put(br)
 			return nil, err
 		}
-		return io.ReadAll(io.LimitReader(lr, int64(maxOut)+1))
+		res, rErr := readAllLimitInto(lr, dst, maxOut)
+		br.Reset(nil)
+		sqfsBytesReaderPool.Put(br)
+		return res, rErr
 	case compZstd:
 		dec, err := getSqfsZstdDecoder()
 		if err != nil {
 			return nil, err
 		}
-		return dec.DecodeAll(raw, nil)
+		return dec.DecodeAll(raw, dst[:0])
 	case compXZ:
-		xr, err := uxz.NewReader(bytes.NewReader(raw))
+		br := sqfsBytesReaderPool.Get().(*bytes.Reader)
+		br.Reset(raw)
+		xr, err := uxz.NewReader(br)
 		if err != nil {
+			br.Reset(nil)
+			sqfsBytesReaderPool.Put(br)
 			return nil, err
 		}
-		return io.ReadAll(io.LimitReader(xr, int64(maxOut)+1))
+		res, rErr := readAllLimitInto(xr, dst, maxOut)
+		br.Reset(nil)
+		sqfsBytesReaderPool.Put(br)
+		return res, rErr
 	case compLZ4:
-		out := make([]byte, maxOut)
-		n, err := lz4.UncompressBlock(raw, out)
+		if cap(dst) < maxOut {
+			dst = make([]byte, maxOut)
+		} else {
+			dst = dst[:maxOut]
+		}
+		n, err := lz4.UncompressBlock(raw, dst)
 		if err != nil {
 			return nil, err
 		}
-		return out[:n], nil
+		return dst[:n], nil
 	default:
 		return nil, fmt.Errorf("squashfs: unsupported compression codec id %d", sr.sb.compressionID)
 	}
@@ -454,6 +568,40 @@ func (mc *metaCursor) read(n int) ([]byte, error) {
 	return out, nil
 }
 
+func (sr *sqfsReader) loadIDTable() error {
+	if sr.sb.idCount == 0 || sr.sb.idTableStart == ^uint64(0) || sr.sb.idTableStart < uint64(sqfsSuperblockLen) {
+		return nil
+	}
+	blocks := int((uint32(sr.sb.idCount) + 2047) / 2048)
+	if int64(sr.sb.idTableStart)+int64(blocks)*8 > sr.size {
+		return vfs.ErrCorruptArchive
+	}
+	ptrBuf := make([]byte, blocks*8)
+	if _, err := sr.r.ReadAt(ptrBuf, int64(sr.sb.idTableStart)); err != nil {
+		return err
+	}
+
+	sr.ids = make([]uint32, 0, sr.sb.idCount)
+	for i := range blocks {
+		blkOff := binary.LittleEndian.Uint64(ptrBuf[i*8 : (i+1)*8])
+		mb, err := sr.readMetaBlock(blkOff)
+		if err != nil {
+			return err
+		}
+		for pos := 0; pos+4 <= len(mb.data) && uint16(len(sr.ids)) < sr.sb.idCount; pos += 4 {
+			sr.ids = append(sr.ids, binary.LittleEndian.Uint32(mb.data[pos:pos+4]))
+		}
+	}
+	return nil
+}
+
+func (sr *sqfsReader) lookupID(idx uint16) int {
+	if int(idx) < len(sr.ids) {
+		return int(sr.ids[idx])
+	}
+	return 0
+}
+
 func (sr *sqfsReader) loadFragmentTable() error {
 	if sr.sb.fragmentCount == 0 || sr.sb.fragTableStart == ^uint64(0) {
 		return nil
@@ -514,7 +662,19 @@ func (sr *sqfsReader) walkInode(
 		return err
 	}
 	iType := binary.LittleEndian.Uint16(hdr[0:2])
-	perm := fs.FileMode(binary.LittleEndian.Uint16(hdr[2:4]) & 0o777)
+	rawMode := binary.LittleEndian.Uint16(hdr[2:4])
+	perm := fs.FileMode(rawMode & 0o777)
+	if rawMode&0o4000 != 0 {
+		perm |= fs.ModeSetuid
+	}
+	if rawMode&0o2000 != 0 {
+		perm |= fs.ModeSetgid
+	}
+	if rawMode&0o1000 != 0 {
+		perm |= fs.ModeSticky
+	}
+	uid := sr.lookupID(binary.LittleEndian.Uint16(hdr[4:6]))
+	gid := sr.lookupID(binary.LittleEndian.Uint16(hdr[6:8]))
 	mtime := time.Unix(int64(binary.LittleEndian.Uint32(hdr[8:12])), 0).UTC()
 
 	switch iType {
@@ -550,6 +710,8 @@ func (sr *sqfsReader) walkInode(
 				Path:    dirPath,
 				Mode:    fs.ModeDir | perm,
 				ModTime: mtime,
+				UID:     uid,
+				GID:     gid,
 				Method:  sr.compName(),
 				Flags:   vfs.EntryFlagRawUTF8,
 			}, fileLoc{})
@@ -679,6 +841,8 @@ func (sr *sqfsReader) walkInode(
 			PhysicalOffset:   int64(loc.blocksStart),
 			Mode:             perm,
 			ModTime:          mtime,
+			UID:              uid,
+			GID:              gid,
 			Method:           sr.compName(),
 			Flags:            flags,
 		}, loc)
@@ -704,6 +868,8 @@ func (sr *sqfsReader) walkInode(
 			Path:       entryPath,
 			Mode:       fs.ModeSymlink | perm,
 			ModTime:    mtime,
+			UID:        uid,
+			GID:        gid,
 			Method:     sr.compName(),
 			Flags:      vfs.EntryFlagRawUTF8,
 			LinkTarget: string(targetBytes),
@@ -760,6 +926,8 @@ type sqfsFileStream struct {
 	buf      []byte
 	bufPos   int
 	fragDone bool
+	rawPtr   *[]byte
+	decPtr   *[]byte
 }
 
 func (f *sqfsFileStream) Read(p []byte) (int, error) {
@@ -790,11 +958,31 @@ func (f *sqfsFileStream) loadNextChunk() error {
 		if rawLen == 0 {
 			// Sparse zero block
 			want := int(min(uint64(blkSize), f.remSize))
-			f.buf = make([]byte, want)
+			if want <= len(sqfsZeroBlock) {
+				f.buf = sqfsZeroBlock[:want]
+			} else {
+				if f.decPtr == nil {
+					f.decPtr = sqfsBlkBufPool.Get().(*[]byte)
+				}
+				if cap(*f.decPtr) < want {
+					b := make([]byte, want)
+					f.decPtr = &b
+				}
+				b := (*f.decPtr)[:want]
+				clear(b)
+				f.buf = b
+			}
 			f.bufPos = 0
 			return nil
 		}
-		raw := make([]byte, rawLen)
+		if f.rawPtr == nil {
+			f.rawPtr = sqfsBlkBufPool.Get().(*[]byte)
+		}
+		if cap(*f.rawPtr) < rawLen {
+			b := make([]byte, rawLen)
+			f.rawPtr = &b
+		}
+		raw := (*f.rawPtr)[:rawLen]
 		if _, err := f.sr.r.ReadAt(raw, int64(f.curOff)); err != nil {
 			return err
 		}
@@ -802,10 +990,14 @@ func (f *sqfsFileStream) loadNextChunk() error {
 		if uncomp {
 			f.buf = raw
 		} else {
-			dec, err := f.sr.decompressBlock(raw, blkSize)
+			if f.decPtr == nil {
+				f.decPtr = sqfsBlkBufPool.Get().(*[]byte)
+			}
+			dec, err := f.sr.decompressBlockInto(raw, *f.decPtr, blkSize)
 			if err != nil {
 				return err
 			}
+			*f.decPtr = dec[:cap(dec)]
 			f.buf = dec
 		}
 		f.bufPos = 0
@@ -852,16 +1044,35 @@ func (sr *sqfsReader) readFragment(fragIdx uint32) ([]byte, error) {
 	if rawLen <= 0 || int64(fe.start) < 0 || int64(fe.start) >= sr.size || int64(rawLen) > sr.size-int64(fe.start) {
 		return nil, vfs.ErrCorruptArchive
 	}
-	raw := make([]byte, rawLen)
-	if _, err := sr.r.ReadAt(raw, int64(fe.start)); err != nil {
-		return nil, err
-	}
 	var fragData []byte
 	if uncomp {
+		raw := make([]byte, rawLen)
+		if _, err := sr.r.ReadAt(raw, int64(fe.start)); err != nil {
+			return nil, err
+		}
 		fragData = raw
 	} else {
+		var (
+			rawPtr *[]byte
+			raw    []byte
+		)
+		if rawLen <= sqfsDefaultBlkBufSize {
+			rawPtr = sqfsBlkBufPool.Get().(*[]byte)
+			raw = (*rawPtr)[:rawLen]
+		} else {
+			raw = make([]byte, rawLen)
+		}
+		if _, err := sr.r.ReadAt(raw, int64(fe.start)); err != nil {
+			if rawPtr != nil {
+				sqfsBlkBufPool.Put(rawPtr)
+			}
+			return nil, err
+		}
 		var err error
 		fragData, err = sr.decompressBlock(raw, int(sr.sb.blockSize))
+		if rawPtr != nil {
+			sqfsBlkBufPool.Put(rawPtr)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -896,7 +1107,22 @@ func (sr *sqfsReader) readFragment(fragIdx uint32) ([]byte, error) {
 	return fragData, nil
 }
 
-func (f *sqfsFileStream) Close() error { return nil }
+func (f *sqfsFileStream) Close() error {
+	f.buf = nil
+	if f.rawPtr != nil {
+		if cap(*f.rawPtr) <= 256<<10 {
+			sqfsBlkBufPool.Put(f.rawPtr)
+		}
+		f.rawPtr = nil
+	}
+	if f.decPtr != nil {
+		if cap(*f.decPtr) <= 256<<10 {
+			sqfsBlkBufPool.Put(f.decPtr)
+		}
+		f.decPtr = nil
+	}
+	return nil
+}
 
 func (sr *sqfsReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
 	if len(targets) == 0 {

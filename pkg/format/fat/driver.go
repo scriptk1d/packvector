@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -24,6 +25,13 @@ const (
 	maxEntriesLimit = 1_000_000
 	maxClusterChain = 1 << 20
 )
+
+var fatReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
 
 func init() {
 	vfs.Register(Driver{})
@@ -64,10 +72,17 @@ func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	return 0
 }
 
-func (Driver) WriterCaps() (vfs.WriterCaps, bool) { return vfs.WriterCaps{}, false }
+func (Driver) WriterCaps() (vfs.WriterCaps, bool) {
+	return vfs.WriterCaps{
+		FormatID:     "fat",
+		MinLevel:     0,
+		MaxLevel:     0,
+		DefaultLevel: 0,
+	}, true
+}
 
-func (Driver) Create(_ context.Context, _ io.Writer, _ vfs.WriteOptions) (vfs.ArchiveWriter, error) {
-	return nil, vfs.ErrReadOnlyFormat
+func (Driver) Create(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.ArchiveWriter, error) {
+	return newFATWriter(ctx, w, opts)
 }
 
 func isValidFATBootSector(b []byte) bool {
@@ -322,24 +337,43 @@ func (fr *fatReader) readClusterChain(startCluster uint32, maxBytes int64) ([]by
 	var out bytes.Buffer
 	seen := make(map[uint32]bool)
 	cur := startCluster
+	buf := vfs.GetLargeBuf()
+	defer vfs.PutLargeBuf(buf)
+
 	for cur >= 2 && cur < fr.totalClusters+2 && len(seen) < maxClusterChain {
 		if seen[cur] {
 			break
 		}
 		seen[cur] = true
-		off := fr.clusterOffset(cur)
+		runStart := cur
+		runBytes := fr.clusterBytes
+		for {
+			if maxBytes > 0 && int64(out.Len())+runBytes >= maxBytes {
+				break
+			}
+			if runBytes+fr.clusterBytes > int64(len(buf)) || len(seen) >= maxClusterChain {
+				break
+			}
+			next, ok := fr.nextCluster(cur)
+			if !ok || next != cur+1 || next >= fr.totalClusters+2 || seen[next] {
+				break
+			}
+			seen[next] = true
+			cur = next
+			runBytes += fr.clusterBytes
+		}
+		off := fr.clusterOffset(runStart)
 		if off < 0 || off >= fr.size {
 			break
 		}
-		toRead := min(fr.clusterBytes, fr.size-off)
+		toRead := min(runBytes, min(fr.size-off, int64(len(buf))))
 		if maxBytes > 0 && int64(out.Len())+toRead > maxBytes {
 			toRead = maxBytes - int64(out.Len())
 		}
 		if toRead <= 0 {
 			break
 		}
-		buf := make([]byte, toRead)
-		n, err := fr.r.ReadAt(buf, off)
+		n, err := fr.r.ReadAt(buf[:toRead], off)
 		if n > 0 {
 			out.Write(buf[:n])
 		}
@@ -612,63 +646,175 @@ func (fr *fatReader) OpenEntry(_ context.Context, id vfs.EntryID) (io.ReadCloser
 	}
 	loc := fr.locs[id]
 	return &fatFileStream{
-		fr:      fr,
-		curClus: loc.firstCluster,
-		rem:     loc.size,
-		seen:    make(map[uint32]bool),
+		fr:       fr,
+		curClus:  loc.firstCluster,
+		slowClus: loc.firstCluster,
+		rem:      loc.size,
 	}, nil
 }
 
 type fatFileStream struct {
-	fr       *fatReader
-	curClus  uint32
-	clusOff  int64
-	rem      int64
-	seen     map[uint32]bool
-	finished bool
+	fr        *fatReader
+	curClus   uint32
+	slowClus  uint32
+	tick      bool
+	finished  bool
+	steps     int
+	rem       int64
+	extOff    int64
+	extLen    int64
+	rbuf      *[]byte
+	rbufPos   int
+	rbufLen   int
+	stickyErr error
+}
+
+func (s *fatFileStream) advanceCluster() bool {
+	if s.steps >= maxClusterChain {
+		s.finished = true
+		return false
+	}
+	next, ok := s.fr.nextCluster(s.curClus)
+	if !ok || next < 2 || next >= s.fr.totalClusters+2 {
+		s.finished = true
+		return false
+	}
+	if s.tick {
+		s.slowClus, _ = s.fr.nextCluster(s.slowClus)
+	}
+	s.tick = !s.tick
+	if next == s.slowClus {
+		s.finished = true
+		return false
+	}
+	s.curClus = next
+	s.steps++
+	return true
+}
+
+func (s *fatFileStream) loadExtent() bool {
+	if s.finished || s.rem <= 0 || s.curClus < 2 || s.curClus >= s.fr.totalClusters+2 {
+		return false
+	}
+	if s.steps == 0 {
+		s.steps = 1
+	}
+	absOff := s.fr.clusterOffset(s.curClus)
+	if absOff < 0 || absOff >= s.fr.size {
+		s.finished = true
+		return false
+	}
+	limit := min(s.rem, int64(1<<20))
+	extBytes := min(s.rem, s.fr.clusterBytes)
+	advancedNext := false
+	for extBytes < limit {
+		prev := s.curClus
+		if !s.advanceCluster() {
+			advancedNext = true
+			break
+		}
+		if s.curClus != prev+1 {
+			advancedNext = true
+			break
+		}
+		extBytes = min(s.rem, extBytes+s.fr.clusterBytes)
+	}
+	if !advancedNext {
+		_ = s.advanceCluster()
+	}
+	extBytes = min(extBytes, s.fr.size-absOff)
+	if extBytes <= 0 {
+		s.finished = true
+		return false
+	}
+	s.extOff = absOff
+	s.extLen = extBytes
+	return true
 }
 
 func (s *fatFileStream) Read(p []byte) (int, error) {
-	if s.rem <= 0 || s.finished || s.curClus < 2 {
+	if s.rem <= 0 {
 		return 0, io.EOF
 	}
-	if s.clusOff == 0 {
-		if s.seen[s.curClus] {
-			s.finished = true
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if s.rbufPos < s.rbufLen {
+		n := copy(p, (*s.rbuf)[s.rbufPos:s.rbufLen])
+		if int64(n) > s.rem {
+			n = int(s.rem)
+		}
+		s.rbufPos += n
+		s.rem -= int64(n)
+		if s.rbufPos >= s.rbufLen && s.stickyErr != nil {
+			err := s.stickyErr
+			s.stickyErr = nil
+			return n, err
+		}
+		return n, nil
+	}
+	if s.stickyErr != nil {
+		err := s.stickyErr
+		s.stickyErr = nil
+		return 0, err
+	}
+	for s.extLen <= 0 {
+		if !s.loadExtent() {
 			return 0, io.EOF
 		}
-		s.seen[s.curClus] = true
 	}
 
-	availInClus := s.fr.clusterBytes - s.clusOff
-	want := min(int64(len(p)), min(s.rem, availInClus))
-	absOff := s.fr.clusterOffset(s.curClus) + s.clusOff
-	if absOff < 0 || absOff >= s.fr.size {
-		s.finished = true
-		return 0, io.EOF
-	}
-	want = min(want, s.fr.size-absOff)
-	n, err := s.fr.r.ReadAt(p[:want], absOff)
-	if n > 0 {
-		s.rem -= int64(n)
-		s.clusOff += int64(n)
-		if s.clusOff >= s.fr.clusterBytes {
-			s.clusOff = 0
-			next, ok := s.fr.nextCluster(s.curClus)
-			if !ok {
-				s.finished = true
-			} else {
-				s.curClus = next
-			}
+	if len(p) < 16<<10 && s.extLen > int64(len(p)) {
+		if s.rbuf == nil {
+			s.rbuf = fatReadBufPool.Get().(*[]byte)
 		}
+		buf := *s.rbuf
+		want := min(int64(len(buf)), min(s.extLen, s.rem))
+		nr, err := s.fr.r.ReadAt(buf[:want], s.extOff)
+		s.extOff += int64(nr)
+		s.extLen -= int64(nr)
+		if nr > 0 {
+			n := copy(p, buf[:nr])
+			if int64(n) > s.rem {
+				n = int(s.rem)
+			}
+			s.rbufPos = n
+			s.rbufLen = nr
+			s.rem -= int64(n)
+			if err != nil && err != io.EOF {
+				if s.rbufPos >= s.rbufLen {
+					return n, err
+				}
+				s.stickyErr = err
+			}
+			return n, nil
+		}
+		if err == io.EOF && s.rem > 0 && (s.extLen > 0 || !s.finished) {
+			return 0, nil
+		}
+		return 0, err
 	}
-	if err == io.EOF && s.rem > 0 && !s.finished {
+
+	want := min(int64(len(p)), min(s.extLen, s.rem))
+	n, err := s.fr.r.ReadAt(p[:want], s.extOff)
+	if n > 0 {
+		s.extOff += int64(n)
+		s.extLen -= int64(n)
+		s.rem -= int64(n)
+	}
+	if err == io.EOF && s.rem > 0 && (s.extLen > 0 || !s.finished) {
 		err = nil
 	}
 	return n, err
 }
 
-func (s *fatFileStream) Close() error { return nil }
+func (s *fatFileStream) Close() error {
+	if s.rbuf != nil {
+		fatReadBufPool.Put(s.rbuf)
+		s.rbuf = nil
+	}
+	return nil
+}
 
 func (fr *fatReader) ExtractBatch(ctx context.Context, targets []vfs.EntryID, sink vfs.EntrySink) error {
 	if len(targets) == 0 {
