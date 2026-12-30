@@ -17,7 +17,7 @@ import (
 )
 
 // AppVersion is the current PackVector semantic version (overridable at build time via -ldflags -X).
-var AppVersion = "0.7.1"
+var AppVersion = "0.7.2"
 
 const (
 	AppName           = "PackVector"

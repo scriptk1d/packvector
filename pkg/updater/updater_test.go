@@ -398,6 +398,38 @@ func TestPrivilegedApplyForDEB_RPM_AndReadOnlyOptDir(t *testing.T) {
 	if !errors.Is(err, ErrElevationRequired) {
 		t.Fatalf("expected ErrElevationRequired for rejected RPM auth, got %v", err)
 	}
+	var rpmScript string
+	if _, err = ApplyUpdateWithOptions(context.Background(), rpmDL, ApplyOptions{
+		SudoPassword: "secret-rpm-password",
+		PrivilegedRunner: func(_ context.Context, script, pw string) (string, error) {
+			rpmScript = script
+			seenPw = pw
+			return "", nil
+		},
+	}); err != nil {
+		t.Fatalf("ApplyUpdateWithOptions(RPM) error: %v", err)
+	}
+	if seenPw != "secret-rpm-password" ||
+		!strings.Contains(rpmScript, "rpm -Uvh --nosignature --replacepkgs") ||
+		!strings.Contains(rpmScript, "--nogpgcheck") ||
+		!strings.Contains(rpmScript, "--no-gpg-checks") ||
+		strings.Contains(rpmScript, "--nodigest") {
+		t.Fatalf("unexpected unsigned RPM upgrade script=%q pw=%q", rpmScript, seenPw)
+	}
+	_ = os.WriteFile(rpmPath, []byte("fake-rpm-downgrade"), 0o600)
+	if _, err = ApplyUpdateWithOptions(context.Background(), rpmDL, ApplyOptions{
+		SudoPassword:   "secret-rpm-password",
+		AllowDowngrade: true,
+		PrivilegedRunner: func(_ context.Context, script, _ string) (string, error) {
+			rpmScript = script
+			return "", nil
+		},
+	}); err != nil {
+		t.Fatalf("ApplyUpdateWithOptions(RPM downgrade) error: %v", err)
+	}
+	if !strings.Contains(rpmScript, "--oldpackage") || !strings.Contains(rpmScript, "dnf downgrade -y --nogpgcheck") {
+		t.Fatalf("expected RPM downgrade flags in script=%q", rpmScript)
+	}
 
 	// 3. Read-only /opt installation using portable .tar.gz elevates binary install cleanly
 	if os.Geteuid() != 0 {

@@ -405,13 +405,24 @@ func applyLinuxRPM(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) 
 	if opts.PrivilegedRunner == nil {
 		return ApplyResult{}, ErrElevationRequired
 	}
-	rpmFlags := "-Uvh"
+	rpmFlags := "-Uvh --nosignature --replacepkgs"
+	dnfCmd := `dnf install -y --nogpgcheck "$TMP_PKG"`
+	zypperCmd := `zypper --non-interactive --no-gpg-checks install "$TMP_PKG"`
+	yumCmd := `yum localinstall -y --nogpgcheck "$TMP_PKG"`
 	if opts.AllowDowngrade {
-		rpmFlags = "-Uvh --oldpackage"
+		rpmFlags += " --oldpackage"
+		dnfCmd = `dnf downgrade -y --nogpgcheck "$TMP_PKG" || dnf install -y --nogpgcheck "$TMP_PKG"`
+		zypperCmd = `zypper --non-interactive --no-gpg-checks install --oldpackage "$TMP_PKG"`
+		yumCmd = `yum downgrade -y --nogpgcheck "$TMP_PKG" || yum localinstall -y --nogpgcheck "$TMP_PKG"`
 	}
 	script := fmt.Sprintf(
-		`TMP_PKG=$(mktemp /tmp/packvector-pkg.XXXXXXXX.rpm) && trap 'rm -f "$TMP_PKG"' EXIT && cp -f -- %s "$TMP_PKG" && chmod 0644 "$TMP_PKG" && rpm %s "$TMP_PKG"`,
-		shellSingleQuote(dl.LocalPath), rpmFlags,
+		`TMP_PKG=$(mktemp /tmp/packvector-pkg.XXXXXXXX.rpm) && trap 'rm -f "$TMP_PKG"' EXIT && cp -f -- %s "$TMP_PKG" && chmod 0644 "$TMP_PKG" && `+
+			`if ! rpm %s "$TMP_PKG"; then `+
+			`if command -v dnf >/dev/null 2>&1; then %s; `+
+			`elif command -v zypper >/dev/null 2>&1; then %s; `+
+			`elif command -v yum >/dev/null 2>&1; then %s; `+
+			`else exit 1; fi; fi`,
+		shellSingleQuote(dl.LocalPath), rpmFlags, dnfCmd, zypperCmd, yumCmd,
 	)
 	out, err := opts.PrivilegedRunner(ctx, script, opts.SudoPassword)
 	if err != nil {
