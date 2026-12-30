@@ -2298,29 +2298,29 @@ func TestTraditionalMultiSelectMarqueeAndDisabledControls(t *testing.T) {
 	kC := keyFor("c_three.txt")
 	kD := keyFor("d_four.txt")
 
-	// 2a. Ctrl+Click multi-select toggle
+	// 2a. Ctrl+Click (Cmd+Click on macOS) multi-select toggle
 	if err := tester.Click("a_one.txt"); err != nil {
 		t.Fatalf("click a_one.txt: %v", err)
 	}
 	tester.Frame()
-	tester.HoldModifiers(ui.Ctrl)
+	tester.HoldModifiers(ui.Cmd)
 	if err := tester.Click("c_three.txt"); err != nil {
-		t.Fatalf("ctrl-click c_three.txt: %v", err)
+		t.Fatalf("ctrl/cmd-click c_three.txt: %v", err)
 	}
 	tester.Frame()
 	sel := wb.SelectedRows.Peek()
 	if !sel[kA] || !sel[kC] || sel[kB] || len(sel) != 2 {
-		t.Fatalf("expected Ctrl+Click to select a_one and c_three only, got %+v", sel)
+		t.Fatalf("expected Ctrl/Cmd+Click to select a_one and c_three only, got %+v", sel)
 	}
 
-	// Ctrl+Click again toggles a_one off cleanly
+	// Ctrl/Cmd+Click again toggles a_one off cleanly
 	if err := tester.Click("a_one.txt"); err != nil {
-		t.Fatalf("ctrl-click toggle off a_one.txt: %v", err)
+		t.Fatalf("ctrl/cmd-click toggle off a_one.txt: %v", err)
 	}
 	tester.Frame()
 	sel = wb.SelectedRows.Peek()
 	if sel[kA] || !sel[kC] || len(sel) != 1 {
-		t.Fatalf("expected Ctrl+Click to deselect a_one leaving c_three, got %+v", sel)
+		t.Fatalf("expected Ctrl/Cmd+Click to deselect a_one leaving c_three, got %+v", sel)
 	}
 
 	// 2b. Shift+Click range selection (anchor=a_one -> click d_four spans all 4)
@@ -2365,7 +2365,7 @@ func TestTraditionalMultiSelectMarqueeAndDisabledControls(t *testing.T) {
 		t.Fatalf("expected marquee drag from b_two to c_three to select only b_two and c_three, got %+v", sel)
 	}
 
-	// 2d. Switch to Grid view and verify Ctrl+Click works identically
+	// 2d. Switch to Grid view and verify Ctrl/Cmd+Click works identically
 	wb.BrowserViewMode.Set("grid")
 	tester.Frame()
 	wb.SelectedRows.Set(map[string]bool{})
@@ -2376,9 +2376,9 @@ func TestTraditionalMultiSelectMarqueeAndDisabledControls(t *testing.T) {
 		t.Fatalf("grid click a_one.txt: %v", err)
 	}
 	tester.Frame()
-	tester.HoldModifiers(ui.Ctrl)
+	tester.HoldModifiers(ui.Cmd)
 	if err := tester.Click("d_four.txt"); err != nil {
-		t.Fatalf("grid ctrl-click d_four.txt: %v", err)
+		t.Fatalf("grid ctrl/cmd-click d_four.txt: %v", err)
 	}
 	tester.HoldModifiers(0)
 	tester.Frame()

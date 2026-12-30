@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -176,9 +177,11 @@ func TestSevenZipWindowsPEAndPOSIXSFXCreation(t *testing.T) {
 	if !bytes.Contains(rawSH, []byte("# PACKVECTOR_7Z_PAYLOAD_BELOW")) {
 		t.Fatalf("expected 7z SFX marker in %s", shPath)
 	}
-	st, err := os.Stat(shPath)
-	if err != nil || st.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("expected executable permissions on 7z POSIX SFX, got mode=%v err=%v", st.Mode(), err)
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(shPath)
+		if err != nil || st.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("expected executable permissions on 7z POSIX SFX, got mode=%v err=%v", st.Mode(), err)
+		}
 	}
 
 	sessSH := engine.NewSession()

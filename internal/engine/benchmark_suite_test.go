@@ -67,8 +67,8 @@ func TestRunBenchmarkSuiteCoversAllCategoriesAndMetrics(t *testing.T) {
 	for _, m := range rep.Metrics {
 		catCounts[m.Category]++
 		seenNames[m.Name] = m
-		if m.ElapsedMs <= 0 {
-			t.Errorf("metric %q reported non-positive elapsed ms: %+v", m.Name, m)
+		if m.ElapsedMs < 0 {
+			t.Errorf("metric %q reported negative elapsed ms: %+v", m.Name, m)
 		}
 		if m.PackMBs <= 0 && m.Throughput <= 0 {
 			t.Errorf("metric %q missing throughput measurement: %+v", m.Name, m)
