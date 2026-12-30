@@ -455,6 +455,8 @@ func TestXARHybridSpoolOver16MiBAndGuaranteedCleanup(t *testing.T) {
 	ctx := context.Background()
 	spoolDir := t.TempDir()
 	t.Setenv("TMPDIR", spoolDir)
+	t.Setenv("TMP", spoolDir)
+	t.Setenv("TEMP", spoolDir)
 
 	// Write 17.5 MiB with store encoding to cross the 16 MiB hybrid spool threshold.
 	const payloadLen = (17 << 20) + (512 << 10)
@@ -469,6 +471,7 @@ func TestXARHybridSpoolOver16MiBAndGuaranteedCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer outFile.Close()
 
 	aw, err := (Driver{}).Create(ctx, outFile, vfs.WriteOptions{CodecID: "store"})
 	if err != nil {
@@ -720,6 +723,8 @@ func TestXARWriteBatchSpoolLeakPreventionOnErrorAndCancel(t *testing.T) {
 	ctx := context.Background()
 	spoolDir := t.TempDir()
 	t.Setenv("TMPDIR", spoolDir)
+	t.Setenv("TMP", spoolDir)
+	t.Setenv("TEMP", spoolDir)
 
 	assertNoTempLeaks := func(stage string) {
 		t.Helper()

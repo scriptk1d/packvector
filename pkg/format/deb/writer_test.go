@@ -818,6 +818,8 @@ func TestDebSpillOver16MiBCleanup(t *testing.T) {
 	ctx := context.Background()
 	spoolDir := t.TempDir()
 	t.Setenv("TMPDIR", spoolDir)
+	t.Setenv("TMP", spoolDir)
+	t.Setenv("TEMP", spoolDir)
 
 	const payloadLen = (17 << 20) + (128 << 10)
 	payload := make([]byte, payloadLen)

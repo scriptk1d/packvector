@@ -720,6 +720,8 @@ func TestSquashFSSpoolCleanupOnSuccessErrorAndCancel(t *testing.T) {
 	ctx := context.Background()
 	spoolDir := t.TempDir()
 	t.Setenv("TMPDIR", spoolDir)
+	t.Setenv("TMP", spoolDir)
+	t.Setenv("TEMP", spoolDir)
 
 	// Build a >16 MiB store payload to force sqfsSpool to spill to disk.
 	const payloadLen = (17 << 20) + (256 << 10)

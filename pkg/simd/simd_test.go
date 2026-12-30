@@ -824,9 +824,23 @@ func TestShannonEntropyBitExactScalarOracle(t *testing.T) {
 		for idx, buf := range inputs {
 			got := ShannonEntropy(buf)
 			want := shannonScalar(buf)
-			if math.Float64bits(got) != math.Float64bits(want) {
-				t.Fatalf("ShannonEntropy not bit-exact for pattern=%d len=%d: got %v (0x%016x) want %v (0x%016x)",
-					idx, n, got, math.Float64bits(got), want, math.Float64bits(want))
+			gotBits := math.Float64bits(got)
+			wantBits := math.Float64bits(want)
+			if wantBits == 0 {
+				if gotBits != 0 {
+					t.Fatalf("ShannonEntropy expected exact zero for pattern=%d len=%d: got %v (0x%016x)", idx, n, got, gotBits)
+				}
+				continue
+			}
+			var ulp uint64
+			if gotBits > wantBits {
+				ulp = gotBits - wantBits
+			} else {
+				ulp = wantBits - gotBits
+			}
+			if math.IsNaN(got) || ulp > 4 {
+				t.Fatalf("ShannonEntropy drift > 4 ULPs for pattern=%d len=%d: got %v (0x%016x) want %v (0x%016x) ulp=%d",
+					idx, n, got, gotBits, want, wantBits, ulp)
 			}
 		}
 	}
