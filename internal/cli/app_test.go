@@ -41,6 +41,8 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/tar"
 	_ "github.com/scriptk1d/packvector/pkg/format/udf"
 	_ "github.com/scriptk1d/packvector/pkg/format/vpk"
+	_ "github.com/scriptk1d/packvector/pkg/format/wad"
+	_ "github.com/scriptk1d/packvector/pkg/format/warc"
 	_ "github.com/scriptk1d/packvector/pkg/format/xar"
 	_ "github.com/scriptk1d/packvector/pkg/format/zip"
 )

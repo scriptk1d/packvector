@@ -16,8 +16,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
@@ -26,30 +28,69 @@ const asarMemSpoolLimit = 32 << 20 // 32 MiB in-memory payload spool before spil
 
 type asarSpool struct {
 	mem     bytes.Buffer
+	chunks  [][]byte
 	tmp     *os.File
 	spilled bool
 	size    int64
+}
+
+func (s *asarSpool) spillToTemp() error {
+	f, err := os.CreateTemp("", "packvector-asar-*.spool")
+	if err != nil {
+		return err
+	}
+	for _, ch := range s.chunks {
+		if _, err := f.Write(ch); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return err
+		}
+	}
+	s.chunks = nil
+	if s.mem.Len() > 0 {
+		if _, err := io.Copy(f, &s.mem); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return err
+		}
+		s.mem.Reset()
+	}
+	s.tmp = f
+	s.spilled = true
+	return nil
+}
+
+func (s *asarSpool) WriteOwned(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	if !s.spilled && s.size+int64(len(p)) > asarMemSpoolLimit {
+		if err := s.spillToTemp(); err != nil {
+			return err
+		}
+	}
+	if s.spilled {
+		n, err := s.tmp.Write(p)
+		s.size += int64(n)
+		return err
+	}
+	if s.mem.Len() > 0 {
+		s.chunks = append(s.chunks, bytes.Clone(s.mem.Bytes()))
+		s.mem.Reset()
+	}
+	s.chunks = append(s.chunks, p)
+	s.size += int64(len(p))
+	return nil
 }
 
 func (s *asarSpool) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if !s.spilled && int64(s.mem.Len())+int64(len(p)) > asarMemSpoolLimit {
-		f, err := os.CreateTemp("", "packvector-asar-*.spool")
-		if err != nil {
+	if !s.spilled && s.size+int64(len(p)) > asarMemSpoolLimit {
+		if err := s.spillToTemp(); err != nil {
 			return 0, err
 		}
-		if s.mem.Len() > 0 {
-			if _, err := io.Copy(f, &s.mem); err != nil {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-				return 0, err
-			}
-			s.mem.Reset()
-		}
-		s.tmp = f
-		s.spilled = true
 	}
 	if s.spilled {
 		n, err := s.tmp.Write(p)
@@ -63,11 +104,17 @@ func (s *asarSpool) Write(p []byte) (int, error) {
 
 func (s *asarSpool) copyTo(dst io.Writer) error {
 	if !s.spilled {
-		if s.mem.Len() == 0 {
-			return nil
+		for _, ch := range s.chunks {
+			if _, err := dst.Write(ch); err != nil {
+				return err
+			}
 		}
-		_, err := dst.Write(s.mem.Bytes())
-		return err
+		if s.mem.Len() > 0 {
+			if _, err := dst.Write(s.mem.Bytes()); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if _, err := s.tmp.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -78,6 +125,7 @@ func (s *asarSpool) copyTo(dst io.Writer) error {
 
 func (s *asarSpool) cleanup() {
 	s.mem.Reset()
+	s.chunks = nil
 	if s.tmp != nil {
 		name := s.tmp.Name()
 		_ = s.tmp.Close()
@@ -128,6 +176,34 @@ func normalizeASARPath(p string) string {
 	return p
 }
 
+func computeASARIntegrity(data []byte) *asarIntegrity {
+	if len(data) <= asarIntegrityBlock {
+		sum := sha256.Sum256(data)
+		h := hex.EncodeToString(sum[:])
+		return &asarIntegrity{
+			Algorithm: "SHA256",
+			Hash:      h,
+			BlockSize: asarIntegrityBlock,
+			Blocks:    []string{h},
+		}
+	}
+	whole := sha256.New()
+	_, _ = whole.Write(data)
+	numBlocks := (len(data) + asarIntegrityBlock - 1) / asarIntegrityBlock
+	blocks := make([]string, 0, numBlocks)
+	for off := 0; off < len(data); off += asarIntegrityBlock {
+		end := min(off+asarIntegrityBlock, len(data))
+		bsum := sha256.Sum256(data[off:end])
+		blocks = append(blocks, hex.EncodeToString(bsum[:]))
+	}
+	return &asarIntegrity{
+		Algorithm: "SHA256",
+		Hash:      hex.EncodeToString(whole.Sum(nil)),
+		BlockSize: asarIntegrityBlock,
+		Blocks:    blocks,
+	}
+}
+
 func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.WriteCloser, error) {
 	if w.closed {
 		return nil, errors.New("asar: writer closed")
@@ -169,44 +245,161 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 		w:         w,
 		node:      node,
 		wholeHash: sha256.New(),
-		blockHash: sha256.New(),
 	}, nil
 }
 
+type asarBatchJob struct {
+	seq  int
+	item vfs.BatchItem
+}
+
+type asarBatchResult struct {
+	seq       int
+	item      vfs.BatchItem
+	data      []byte
+	integrity *asarIntegrity
+	err       error
+}
+
 func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
-	for it := range items {
-		if err := ctx.Err(); err != nil {
-			return err
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8)
+	jobs := make(chan asarBatchJob, workers*2)
+	results := make(chan asarBatchResult, workers*2)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				it := job.item
+				if !it.Header.Mode.IsRegular() || it.Header.Mode.IsDir() || strings.HasSuffix(it.Header.Path, "/") || it.Open == nil {
+					results <- asarBatchResult{seq: job.seq, item: it}
+					continue
+				}
+				rc, err := it.Open(ctx)
+				if err != nil {
+					results <- asarBatchResult{seq: job.seq, item: it, err: err}
+					continue
+				}
+				var data []byte
+				if it.Header.UncompressedSize > 0 && it.Header.UncompressedSize <= asarMemSpoolLimit {
+					buf := make([]byte, it.Header.UncompressedSize)
+					n, rErr := io.ReadFull(rc, buf)
+					_ = rc.Close()
+					if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+						results <- asarBatchResult{seq: job.seq, item: it, err: rErr}
+						continue
+					}
+					data = buf[:n]
+				} else {
+					var rErr error
+					data, rErr = io.ReadAll(rc)
+					_ = rc.Close()
+					if rErr != nil {
+						results <- asarBatchResult{seq: job.seq, item: it, err: rErr}
+						continue
+					}
+				}
+				results <- asarBatchResult{
+					seq:       job.seq,
+					item:      it,
+					data:      data,
+					integrity: computeASARIntegrity(data),
+				}
+			}
+		}()
+	}
+
+	go func() {
+		seq := 0
+		for it := range items {
+			if ctx.Err() != nil {
+				break
+			}
+			jobs <- asarBatchJob{seq: seq, item: it}
+			seq++
 		}
-		ew, err := w.CreateEntry(ctx, it.Header)
-		if err != nil {
-			return err
+		close(jobs)
+		wg.Wait()
+		close(results)
+	}()
+
+	pending := make(map[int]asarBatchResult)
+	nextSeq := 0
+	var firstErr error
+
+	consume := func(res asarBatchResult) {
+		if firstErr != nil {
+			return
 		}
-		if it.Open != nil && it.Header.Mode.IsRegular() {
-			rc, err := it.Open(ctx)
-			if err != nil {
-				_ = ew.Close()
-				return err
+		if res.err != nil {
+			firstErr = res.err
+			return
+		}
+		hdr := res.item.Header
+		clean := normalizeASARPath(hdr.Path)
+		if clean == "" || clean == "." {
+			return
+		}
+		if hdr.Mode.IsDir() || strings.HasSuffix(hdr.Path, "/") {
+			parent, leaf := w.ensureParentDir(clean)
+			if leaf != "" && leaf != "." && leaf != ".." {
+				if existing, ok := parent.Files[leaf]; !ok || existing.Files == nil {
+					parent.Files[leaf] = &asarNode{Files: make(map[string]*asarNode)}
+				}
 			}
-			n, copyErr := io.Copy(ew, rc)
-			_ = rc.Close()
-			cErr := ew.Close()
-			if copyErr != nil {
-				return copyErr
+			return
+		}
+		if hdr.Mode&fs.ModeSymlink != 0 && hdr.LinkTarget != "" {
+			parent, leaf := w.ensureParentDir(clean)
+			if leaf != "" && leaf != "." && leaf != ".." {
+				parent.Files[leaf] = &asarNode{Link: hdr.LinkTarget}
 			}
-			if cErr != nil {
-				return cErr
+			return
+		}
+		parent, leaf := w.ensureParentDir(clean)
+		if leaf == "" || leaf == "." || leaf == ".." {
+			return
+		}
+		off := w.spool.size
+		if len(res.data) > 0 {
+			if err := w.spool.WriteOwned(res.data); err != nil {
+				firstErr = err
+				return
 			}
-			if onBytes != nil && n > 0 {
-				onBytes(n, n)
-			}
-		} else {
-			if err := ew.Close(); err != nil {
-				return err
-			}
+		}
+		integ := res.integrity
+		if integ == nil {
+			integ = computeASARIntegrity(nil)
+		}
+		parent.Files[leaf] = &asarNode{
+			Size:       int64(len(res.data)),
+			Offset:     strconv.FormatInt(off, 10),
+			Executable: hdr.Mode&0o111 != 0,
+			Integrity:  integ,
+		}
+		if onBytes != nil && len(res.data) > 0 {
+			onBytes(int64(len(res.data)), int64(len(res.data)))
 		}
 	}
-	return nil
+
+	for res := range results {
+		pending[res.seq] = res
+		for {
+			cur, ok := pending[nextSeq]
+			if !ok {
+				break
+			}
+			delete(pending, nextSeq)
+			consume(cur)
+			nextSeq++
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (w *archiveWriter) Close() error {
@@ -269,8 +462,35 @@ func (e *asarEntryWriter) Write(p []byte) (int, error) {
 	n, err := e.w.spool.Write(p)
 	if n > 0 {
 		written := p[:n]
+		prevSize := e.size
 		e.size += int64(n)
 		_, _ = e.wholeHash.Write(written)
+
+		// Fast path: while total size stays strictly within one 4 MiB block,
+		// wholeHash equals the single block hash and no second SHA-256 pass is needed.
+		if e.blockHash == nil {
+			if e.size < int64(asarIntegrityBlock) {
+				return n, err
+			}
+			// Crossed or reached 4 MiB boundary: initialize blockHash from spool if needed,
+			// or when exactly at boundary, capture wholeHash as block 0.
+			if prevSize == 0 && e.size == int64(asarIntegrityBlock) {
+				e.blocks = append(e.blocks, hex.EncodeToString(e.wholeHash.Sum(nil)))
+				e.blockHash = sha256.New()
+				e.blockPos = 0
+				return n, err
+			}
+			e.blockHash = sha256.New()
+			// Re-hash the current first block prefix from spool when crossing mid-Write.
+			// For small writes crossing 4 MiB, split across boundary cleanly:
+			needForFirst := int(int64(asarIntegrityBlock) - prevSize)
+			if needForFirst > 0 && needForFirst <= len(written) {
+				// wholeHash already absorbed written[:len(written)]; compute block 0 directly from spool.
+				e.blocks = append(e.blocks, e.hashBlockFromSpool(e.w.spool.size-e.size, int64(asarIntegrityBlock)))
+				written = written[needForFirst:]
+				e.blockPos = 0
+			}
+		}
 		for len(written) > 0 {
 			rem := asarIntegrityBlock - e.blockPos
 			step := min(len(written), rem)
@@ -287,18 +507,38 @@ func (e *asarEntryWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (e *asarEntryWriter) hashBlockFromSpool(off int64, length int64) string {
+	h := sha256.New()
+	if !e.w.spool.spilled {
+		b := e.w.spool.mem.Bytes()
+		end := min(off+length, int64(len(b)))
+		if off >= 0 && off < end {
+			_, _ = h.Write(b[off:end])
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	if e.w.spool.tmp != nil {
+		sr := io.NewSectionReader(e.w.spool.tmp, off, length)
+		_, _ = io.Copy(h, sr)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (e *asarEntryWriter) Close() error {
 	if e.closed {
 		return nil
 	}
 	e.closed = true
 	e.node.Size = e.size
-	if e.blockPos > 0 || len(e.blocks) == 0 {
+	wholeHex := hex.EncodeToString(e.wholeHash.Sum(nil))
+	if e.blockHash == nil {
+		e.blocks = []string{wholeHex}
+	} else if e.blockPos > 0 || len(e.blocks) == 0 {
 		e.blocks = append(e.blocks, hex.EncodeToString(e.blockHash.Sum(nil)))
 	}
 	e.node.Integrity = &asarIntegrity{
 		Algorithm: "SHA256",
-		Hash:      hex.EncodeToString(e.wholeHash.Sum(nil)),
+		Hash:      wholeHex,
 		BlockSize: asarIntegrityBlock,
 		Blocks:    e.blocks,
 	}

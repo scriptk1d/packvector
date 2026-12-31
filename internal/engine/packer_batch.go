@@ -196,6 +196,10 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 		return ".vpk"
 	case "pak":
 		return ".pak"
+	case "wad":
+		return ".wad"
+	case "warc":
+		return ".warc"
 	case "squashfs", "sqfs", "sfs":
 		return ".squashfs"
 	case "erofs":

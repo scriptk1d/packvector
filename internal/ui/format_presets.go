@@ -29,6 +29,8 @@ var extendedFormatSegmentOptions = []input.SegmentOption{
 	{Key: "asar", Label: ".asar"},
 	{Key: "vpk", Label: ".vpk"},
 	{Key: "pak", Label: ".pak"},
+	{Key: "wad", Label: ".wad"},
+	{Key: "warc", Label: ".warc"},
 	{Key: "tar.Z", Label: ".tar.Z"},
 	{Key: "tar.lz", Label: ".tar.lz"},
 	{Key: "tar.lzo", Label: ".tar.lzo"},
@@ -88,6 +90,10 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"vpk", "", ".vpk", false, false}
 	case "pak":
 		spec = packFormatSpec{"pak", "", ".pak", false, false}
+	case "wad":
+		spec = packFormatSpec{"wad", "", ".wad", false, false}
+	case "warc":
+		spec = packFormatSpec{"warc", "", ".warc", false, false}
 	case "iso":
 		spec = packFormatSpec{"iso", "", ".iso", false, true}
 	case "udf":
