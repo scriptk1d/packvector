@@ -416,6 +416,82 @@ func (wb *Workbench) renderEntryTablePane() {
 				})
 			})
 
+		// UI1 Selection Summary Bar (shows selected count, filter-hidden count, and 1-click Clear)
+		ui.Show(func() bool { return len(wb.SelectedRows.Get()) > 0 }, func() {
+			ui.Row().
+				Label("Selection Summary Bar").
+				Style(
+					s.Width(s.Fill),
+					s.Height(28),
+					s.Shrink(0),
+					s.Padding(0, 10),
+					s.Gap(8),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Background(s.Palette.Accent.Alpha(0.10)),
+					s.BorderWidth(1, 0, 0, 0),
+					s.BorderColor(s.Palette.Accent.Alpha(0.35)),
+				).
+				Children(func() {
+					ui.Dynamic(func() {
+						_ = wb.Language.Get()
+						selMap := wb.SelectedRows.Get()
+						rows := sortedRowsMemo.Get()
+						visSet := make(map[string]struct{}, len(rows))
+						for i := range rows {
+							visSet[rows[i].Key] = struct{}{}
+						}
+						hiddenSel := 0
+						for k, v := range selMap {
+							if !v {
+								continue
+							}
+							if _, ok := visSet[k]; !ok {
+								hiddenSel++
+							}
+						}
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text(wb.tPeek("table.sel_summary", len(selMap))).
+								Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+							if hiddenSel > 0 {
+								ui.Text(wb.tPeek("table.sel_hidden", hiddenSel)).
+									Style(
+										s.FontSize(10.5), s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Warning),
+										s.Padding(1, 6),
+										s.Background(s.Palette.Warning.Alpha(0.14)),
+										s.SingleLine(true),
+									)
+							}
+						})
+					})
+					ui.ButtonBase().
+						Label("Clear Selection").
+						OnClick(func() {
+							wb.SelectedRows.Set(map[string]bool{})
+							wb.SelectionAnchor.Set("")
+						}).
+						Style(
+							s.Height(24),
+							s.Padding(0, 8),
+							s.Radius(0),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Background(s.Palette.Background),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.BorderStrong),
+							s.TextColor(s.Palette.Text),
+							s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+							s.Cursor(s.CursorPointer),
+							s.Shrink(0),
+						).
+						Children(func() {
+							ui.Text(func() string { return wb.t("table.sel_clear") }).
+								Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.SingleLine(true))
+						})
+				})
+		})
+
 		// Lightweight footer counter & hint bar
 		ui.Row().Style(
 			s.Width(s.Fill),

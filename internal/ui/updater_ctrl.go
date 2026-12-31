@@ -496,3 +496,23 @@ func looksLikeElevationError(errMsg string) bool {
 		strings.Contains(low, "sudo") ||
 		strings.Contains(low, "permission denied")
 }
+
+// CancelUpdateCheck aborts an in-flight update check cleanly without blocking UI (UI3).
+func (wb *Workbench) CancelUpdateCheck() {
+	if wb == nil || wb.Updater == nil {
+		return
+	}
+	u := wb.Updater
+	u.checkMu.Lock()
+	cancel := u.checkCancel
+	u.checkCancel = nil
+	u.checkGen.Add(1)
+	u.checkMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	u.Checking.Set(false)
+	if wb.ToastMgr != nil {
+		wb.ToastMgr.Push(wb.tPeek("about.title"), wb.tPeek("upd.check_canceled"), feedback.ToneAccent)
+	}
+}

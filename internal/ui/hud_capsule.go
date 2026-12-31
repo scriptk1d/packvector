@@ -32,7 +32,7 @@ import (
 func (wb *Workbench) renderBottomStatusBar() {
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Height(26),
+		s.Height(28),
 		s.Shrink(0),
 		s.Padding(0, 10),
 		s.Gap(8),
@@ -55,7 +55,7 @@ func (wb *Workbench) renderBottomStatusBar() {
 						wb.TransferMinimized.Update(func(v bool) bool { return !v })
 					}).
 					Style(
-						s.Height(20),
+						s.Height(24),
 						s.Padding(0, 6),
 						s.Gap(6),
 						s.Radius(0),
@@ -109,6 +109,86 @@ func (wb *Workbench) renderBottomStatusBar() {
 					})
 			})
 
+			// UI5: Unsaved preview edits indicator pill
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				dirtyText := wb.PreviewEditText != nil && wb.PreviewEditOrig != nil && wb.PreviewEditText.Get() != wb.PreviewEditOrig.Get()
+				dirtyHex := wb.PreviewHexDirty != nil && len(wb.PreviewHexDirty.Get()) > 0
+				if !dirtyText && !dirtyHex {
+					return
+				}
+				badge.Pill(wb.tPeek("status.unsaved_edits"), badge.ToneWarning)
+			})
+
+			// UI3: Recent Notifications History button (24px hit target) powered by nothing/feedback ToastManager.Recent()
+			ui.Dynamic(func() {
+				_ = wb.Language.Get()
+				var recent []feedback.Toast
+				if wb.ToastMgr != nil {
+					hist := wb.ToastMgr.History.Get()
+					active := wb.ToastMgr.Items.Get()
+					recent = make([]feedback.Toast, 0, len(hist)+len(active))
+					recent = append(recent, hist...)
+					recent = append(recent, active...)
+				}
+				tip := wb.tPeek("status.notifications")
+				if len(recent) > 0 {
+					tip = fmt.Sprintf("%s (%d)", tip, len(recent))
+				}
+				ui.ButtonBase().
+					Label("Recent Notifications").
+					Tooltip(tip).
+					PopoverMenuButton(func(m *ui.Menu) {
+						applySquareMenuTheme(m)
+						if len(recent) == 0 {
+							m.Item(wb.tPeek("status.notifications_empty")).Disabled(true)
+							return
+						}
+						for i := len(recent) - 1; i >= 0 && i >= len(recent)-8; i-- {
+							tItem := recent[i]
+							line := strings.TrimSpace(tItem.Title)
+							if msg := strings.TrimSpace(tItem.Message); msg != "" {
+								if line != "" {
+									line += ": " + msg
+								} else {
+									line = msg
+								}
+							}
+							if len(line) > 72 {
+								line = line[:69] + "..."
+							}
+							m.Item(line).Disabled(true)
+						}
+						m.Separator()
+						m.Item(wb.tPeek("status.notifications_clear")).OnClick(func() {
+							if wb.ToastMgr != nil {
+								wb.ToastMgr.Clear()
+								wb.ToastMgr.History.Set(nil)
+							}
+						})
+					}).
+					Style(
+						s.MinWidth(24),
+						s.Height(24),
+						s.Padding(0, 5),
+						s.Gap(4),
+						s.Radius(0),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.TextColor(s.Palette.TextMuted),
+						s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+						s.Cursor(s.CursorPointer),
+						s.Shrink(0),
+					).
+					Children(func() {
+						ui.Icon(icons.Info).Style(s.Width(12), s.Height(12), s.Shrink(0))
+						if len(recent) > 0 {
+							ui.Text(fmt.Sprintf("%d", len(recent))).
+								Style(s.Font("monospace"), s.FontSize(9.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+						}
+					})
+			})
+
 			// Compact Space Analysis icon button placed right next to the bottom-right zoom indicator
 			ui.Dynamic(func() {
 				_ = wb.Language.Get()
@@ -132,8 +212,8 @@ func (wb *Workbench) renderBottomStatusBar() {
 						}
 					}).
 					Style(
-						s.Width(22),
-						s.Height(20),
+						s.Width(24),
+						s.Height(24),
 						s.Radius(0),
 						s.Align(s.Center),
 						s.Justify(s.Center),

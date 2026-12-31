@@ -47,11 +47,17 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 				compact := tier == "compact"
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.Shrink(0)).Children(func() {
+					extractHereTip := wb.tPeek("toolbar.extract_here.tip")
+					extractToTip := wb.tPeek("toolbar.extract_to.tip")
+					if !hasArc {
+						extractHereTip = wb.tPeek("toolbar.disabled.no_archive")
+						extractToTip = wb.tPeek("toolbar.disabled.no_archive")
+					}
 					if compact {
 						renderSquareToolbarIconButton(wb.tPeek("toolbar.open"), wb.tPeek("toolbar.open.tip"), icons.FolderOpen, false, func() {
 							wb.TriggerNativeOpenArchive()
 						})
-						renderSquareToolbarIconButtonState(wb.tPeek("toolbar.extract_here"), wb.tPeek("toolbar.extract_here.tip"), icons.Download, true, !hasArc, func() {
+						renderSquareToolbarIconButtonState(wb.tPeek("toolbar.extract_here"), extractHereTip, icons.Download, true, !hasArc, func() {
 							wb.TriggerExtractHere()
 						})
 						renderSquareToolbarIconButton(wb.tPeek("toolbar.pack"), wb.tPeek("toolbar.pack.tip"), icons.Plus, false, func() {
@@ -61,11 +67,11 @@ func (wb *Workbench) renderUnifiedTopToolbar() {
 						renderSquareToolbarButton(wb.tPeek("toolbar.open"), wb.tPeek("toolbar.open.tip"), icons.FolderOpen, false, func() {
 							wb.TriggerNativeOpenArchive()
 						})
-						renderSquareToolbarButtonState(wb.tPeek("toolbar.extract_here"), wb.tPeek("toolbar.extract_here.tip"), icons.Download, true, !hasArc, func() {
+						renderSquareToolbarButtonState(wb.tPeek("toolbar.extract_here"), extractHereTip, icons.Download, true, !hasArc, func() {
 							wb.TriggerExtractHere()
 						})
 						if tier == "wide" {
-							renderSquareToolbarButtonState(wb.tPeek("toolbar.extract_to"), wb.tPeek("toolbar.extract_to.tip"), icons.Explorer, false, !hasArc, func() {
+							renderSquareToolbarButtonState(wb.tPeek("toolbar.extract_to"), extractToTip, icons.Explorer, false, !hasArc, func() {
 								wb.TriggerExtractToFolder()
 							})
 						}
@@ -321,13 +327,25 @@ func (wb *Workbench) renderToolbarBreadcrumbBar(
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
-			renderBreadcrumbNavIconBtn("Back", wb.tPeek("nav.back.tip"), icons.ArrowLeft, canBack, func() {
+			backTip := wb.tPeek("nav.back.tip")
+			if !canBack {
+				backTip = wb.tPeek("toolbar.disabled.no_back")
+			}
+			fwdTip := wb.tPeek("nav.forward.tip")
+			if !canFwd {
+				fwdTip = wb.tPeek("toolbar.disabled.no_forward")
+			}
+			upTip := wb.tPeek("nav.up.tip")
+			if !canUp {
+				upTip = wb.tPeek("toolbar.disabled.at_root")
+			}
+			renderBreadcrumbNavIconBtn("Back", backTip, icons.ArrowLeft, canBack, func() {
 				wb.NavigateBack()
 			})
-			renderBreadcrumbNavIconBtn("Forward", wb.tPeek("nav.forward.tip"), icons.ArrowRight, canFwd, func() {
+			renderBreadcrumbNavIconBtn("Forward", fwdTip, icons.ArrowRight, canFwd, func() {
 				wb.NavigateForward()
 			})
-			renderBreadcrumbNavIconBtn("Up", wb.tPeek("nav.up.tip"), svgBreadcrumbUp, canUp, func() {
+			renderBreadcrumbNavIconBtn("Up", upTip, svgBreadcrumbUp, canUp, func() {
 				wb.NavigateUp()
 			})
 
@@ -410,9 +428,10 @@ func renderBreadcrumbNavIconBtn(label, tip string, ic *ui.SVG, enabled bool, onC
 	btn := ui.ButtonBase().
 		Label(label).
 		Tooltip(tip).
+		Disabled(!enabled).
 		Style(
-			s.Width(18),
-			s.Height(19),
+			s.Width(24),
+			s.Height(24),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Radius(0),
@@ -690,7 +709,7 @@ func renderSquareSegmented(options []input.SegmentOption, active *ui.Signal[stri
 						}
 					}).
 					Style(
-						s.Height(22),
+						s.Height(24),
 						s.Padding(0, 9),
 						s.Radius(0),
 						s.Align(s.Center),
@@ -742,7 +761,7 @@ func renderSquareSegmentedWrap(options []input.SegmentOption, active *ui.Signal[
 						}
 					}).
 					Style(
-						s.Height(23),
+						s.Height(24),
 						s.Padding(0, 8),
 						s.Radius(0),
 						s.Align(s.Center),
@@ -776,16 +795,21 @@ func renderSquareCheck(checked bool, label string, onClick func()) {
 		Label(label).
 		OnClick(onClick).
 		Style(
-			s.Width(15), s.Height(15), s.Radius(0),
+			s.Width(24), s.Height(24), s.Radius(0),
 			s.Align(s.Center), s.Justify(s.Center),
-			s.Background(bg),
-			s.BorderWidth(1), s.BorderColor(borderCol),
 			s.Cursor(s.CursorPointer), s.Shrink(0),
 		).
 		Children(func() {
-			if checked {
-				ui.Icon(svgCheckMark).Style(s.Width(10), s.Height(10), s.TextColor(s.Hex("#ffffff")))
-			}
+			ui.Box().Style(
+				s.Width(15), s.Height(15), s.Radius(0),
+				s.Align(s.Center), s.Justify(s.Center),
+				s.Background(bg),
+				s.BorderWidth(1), s.BorderColor(borderCol),
+			).Children(func() {
+				if checked {
+					ui.Icon(svgCheckMark).Style(s.Width(10), s.Height(10), s.TextColor(s.Hex("#ffffff")))
+				}
+			})
 		})
 }
 

@@ -150,10 +150,12 @@ type Workbench struct {
 	toastScheduled map[string]*time.Timer
 	toastClosed    bool
 
-	DrawerOpen   *ui.Signal[bool]
-	StatusText   *ui.Signal[string]
-	ThroughputMB *ui.Signal[float64]
-	RateHistory  *ui.Signal[[]float64]
+	DrawerOpen        *ui.Signal[bool]
+	CloseGuardModal   *ui.Signal[bool]
+	NotificationsOpen *ui.Signal[bool]
+	StatusText        *ui.Signal[string]
+	ThroughputMB      *ui.Signal[float64]
+	RateHistory       *ui.Signal[[]float64]
 
 	BrowserState
 	PreviewControllerState
@@ -249,10 +251,12 @@ func NewWorkbench(initialArchivePath, initialView string) *Workbench {
 		ToastTTL:       3 * time.Second,
 		toastScheduled: make(map[string]*time.Timer),
 
-		DrawerOpen:   ui.NewSignal(false),
-		StatusText:   ui.NewSignal(i18n.T(defCfg.Language, "status.ready")),
-		ThroughputMB: ui.NewSignal(0.0),
-		RateHistory:  ui.NewSignalFunc([]float64{0, 0, 0, 0, 0, 0, 0, 0}, slices.Equal),
+		DrawerOpen:        ui.NewSignal(false),
+		CloseGuardModal:   ui.NewSignal(false),
+		NotificationsOpen: ui.NewSignal(false),
+		StatusText:        ui.NewSignal(i18n.T(defCfg.Language, "status.ready")),
+		ThroughputMB:      ui.NewSignal(0.0),
+		RateHistory:       ui.NewSignalFunc([]float64{0, 0, 0, 0, 0, 0, 0, 0}, slices.Equal),
 
 		BrowserState:           newBrowserState(startView, cwd, defCfg),
 		PreviewControllerState: newPreviewControllerState(),
@@ -605,4 +609,42 @@ func (wb *Workbench) postUI(fn func()) {
 	} else {
 		fn()
 	}
+}
+
+// HasUnsavedPreviewEdits reports whether the in-place text or hex editor has unsaved changes (UI5).
+func (wb *Workbench) HasUnsavedPreviewEdits() bool {
+	if wb == nil {
+		return false
+	}
+	if wb.PreviewEditText != nil && wb.PreviewEditOrig != nil && wb.PreviewEditText.Peek() != wb.PreviewEditOrig.Peek() {
+		return true
+	}
+	if wb.PreviewHexDirty != nil && len(wb.PreviewHexDirty.Peek()) > 0 {
+		return true
+	}
+	return false
+}
+
+// HasActiveWork reports whether any background task or unsaved preview edit would be lost on close (UI3/UI5).
+func (wb *Workbench) HasActiveWork() bool {
+	if wb == nil {
+		return false
+	}
+	if wb.TransferActive.Peek() || wb.LoadingActive.Peek() || wb.AuditRunning.Peek() {
+		return true
+	}
+	if wb.Updater != nil && (wb.Updater.Downloading.Peek() || wb.Updater.Applying.Peek()) {
+		return true
+	}
+	return wb.HasUnsavedPreviewEdits()
+}
+
+// RequestCloseWorkbench guards closing the window when active tasks or unsaved edits exist (UI3/UI5).
+// Returns true when it is safe to close immediately, or false after opening CloseGuardModal.
+func (wb *Workbench) RequestCloseWorkbench() bool {
+	if wb.HasActiveWork() {
+		wb.CloseGuardModal.Set(true)
+		return false
+	}
+	return true
 }

@@ -9,6 +9,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/scriptk1d/nothing/dialog"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/input"
 )
@@ -434,66 +435,37 @@ func (wb *Workbench) renderNamePromptModal() {
 	})
 }
 
-// 3. Delete Entries from Archive Confirmation Modal
+// 3. Delete Entries from Archive Confirmation Modal (UI2 consequence-aware Danger dialog)
 func (wb *Workbench) renderDeleteConfirmModal() {
 	ui.Show(wb.DeleteConfirmModal.Get, func() {
-		ui.Box().
-			OnClick(func() { wb.DeleteConfirmModal.Set(false) }).
-			Style(
-				s.Position(s.Absolute),
-				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Background(s.RGBA(0, 0, 0, 0.56)),
-			).
-			Children(func() {
-				ui.Column().
-					OnClick(func() {}).
-					Style(
-						s.Width(440),
-						s.MaxWidth(s.Percent(92)),
-						s.Radius(0),
-						s.Background(s.Palette.Surface),
-						s.BorderWidth(1),
-						s.BorderColor(s.Palette.Danger),
-						s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.5)}),
-					).
-					Children(func() {
-						ui.Dynamic(func() {
-							_ = wb.Language.Get()
-							targets := wb.DeleteTargetPaths.Get()
-							ui.Row().Style(
-								s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Align(s.Center),
-								s.Background(s.Palette.Background), s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
-							).Children(func() {
-								ui.Icon(icons.Trash).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Danger))
-								ui.Text(wb.tPeek("del.title")).Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.Grow(1))
-							})
-
-							ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(8)).Children(func() {
-								ui.Text(wb.tPeek("del.prompt", len(targets))).
-									Style(s.FontSize(11.5), s.TextColor(s.Palette.Text))
-								preview := strings.Join(targets[:min(len(targets), 4)], ", ")
-								if len(targets) > 4 {
-									preview += wb.tPeek("del.more", len(targets)-4)
-								}
-								ui.Text(preview).
-									Style(s.Font("monospace"), s.FontSize(10.5), s.TextColor(s.Palette.Accent), s.SingleLine(true))
-							})
-
-							ui.Row().Style(
-								s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Justify(s.End),
-								s.Background(s.Palette.Background), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border),
-							).Children(func() {
-								renderSquareToolbarButton(wb.tPeek("pack.cancel"), wb.tPeek("pack.cancel"), nil, false, func() {
-									wb.DeleteConfirmModal.Set(false)
-								})
-								renderSquareToolbarButton(wb.tPeek("del.confirm_btn"), wb.tPeek("del.confirm_btn"), icons.Trash, true, func() {
-									wb.ConfirmDeletePaths()
-								})
-							})
-						})
-					})
+		ui.Dynamic(func() {
+			_ = wb.Language.Get()
+			targets := wb.DeleteTargetPaths.Get()
+			preview := strings.Join(targets[:min(len(targets), 4)], ", ")
+			if len(targets) > 4 {
+				preview += wb.tPeek("del.more", len(targets)-4)
+			}
+			impact := wb.tPeek("del.impact", len(targets))
+			if preview != "" {
+				impact += " (" + preview + ")"
+			}
+			dialog.Confirm(dialog.ConfirmConfig{
+				Open:                   wb.DeleteConfirmModal,
+				Title:                  wb.tPeek("del.title"),
+				Message:                wb.tPeek("del.prompt", len(targets)),
+				Impact:                 impact,
+				Severity:               dialog.SeverityDanger,
+				ConfirmLabel:           wb.tPeek("del.confirm_btn"),
+				CancelLabel:            wb.tPeek("pack.cancel"),
+				PreventBackdropDismiss: true,
+				Width:                  460,
+				OnConfirm: func() {
+					wb.ConfirmDeletePaths()
+				},
+				OnCancel: func() {
+					wb.DeleteConfirmModal.Set(false)
+				},
 			})
+		})
 	})
 }

@@ -6,11 +6,13 @@ package ui
 import (
 	"fmt"
 	"runtime"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/scriptk1d/nothing"
+	"github.com/scriptk1d/nothing/dialog"
 	"github.com/scriptk1d/nothing/feedback"
 	"github.com/scriptk1d/nothing/icons"
 	"github.com/scriptk1d/nothing/layout"
@@ -572,11 +574,19 @@ func (wb *Workbench) RenderRootView() {
 
 			wb.renderBottomStatusBar()
 			wb.renderModalsAndDrawers()
+			wb.renderCloseGuardModal()
 			feedback.RenderToastViewport(wb.ToastMgr)
 		})
 }
 
 func (wb *Workbench) handleEscapeKey() bool {
+	if wb.CancelMarquee() {
+		return true
+	}
+	if wb.CloseGuardModal != nil && wb.CloseGuardModal.Peek() {
+		wb.CloseGuardModal.Set(false)
+		return true
+	}
 	if wb.LoadingActive.Peek() {
 		wb.CancelActiveLoad()
 		return true
@@ -749,5 +759,44 @@ func (wb *Workbench) renderArchiveLoadingOverlay() {
 					})
 				})
 			})
+	})
+}
+
+// renderCloseGuardModal protects against closing the window with active tasks or unsaved preview edits (UI3/UI5).
+func (wb *Workbench) renderCloseGuardModal() {
+	if wb.CloseGuardModal == nil {
+		return
+	}
+	ui.Show(wb.CloseGuardModal.Get, func() {
+		ui.Dynamic(func() {
+			_ = wb.Language.Get()
+			var impacts []string
+			if wb.TransferActive.Get() || wb.LoadingActive.Get() || wb.AuditRunning.Get() {
+				impacts = append(impacts, wb.tPeek("close_guard.impact_tasks"))
+			}
+			if wb.HasUnsavedPreviewEdits() {
+				impacts = append(impacts, wb.tPeek("close_guard.impact_unsaved"))
+			}
+			dialog.Confirm(dialog.ConfirmConfig{
+				Open:                   wb.CloseGuardModal,
+				Title:                  wb.tPeek("close_guard.title"),
+				Message:                wb.tPeek("close_guard.msg"),
+				Impact:                 strings.Join(impacts, " · "),
+				Severity:               dialog.SeverityWarning,
+				ConfirmLabel:           wb.tPeek("close_guard.confirm"),
+				CancelLabel:            wb.tPeek("pack.cancel"),
+				PreventBackdropDismiss: true,
+				Width:                  440,
+				OnConfirm: func() {
+					wb.CloseGuardModal.Set(false)
+					if wb.MainWin != nil {
+						wb.MainWin.Close()
+					}
+				},
+				OnCancel: func() {
+					wb.CloseGuardModal.Set(false)
+				},
+			})
+		})
 	})
 }

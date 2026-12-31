@@ -387,6 +387,15 @@ func (wb *Workbench) renderZeroPathPackModal() {
 												})
 											})
 										})
+										ui.Dynamic(func() {
+											_ = wb.Language.Get()
+											p1 := wb.PackPassword.Get()
+											p2 := wb.PackPasswordConfirm.Get()
+											if p2 != "" && p1 != p2 {
+												ui.Text(wb.tPeek("pack.err.pwd_mismatch")).
+													Style(s.FontSize(10.5), s.TextColor(s.Palette.Danger))
+											}
+										})
 										ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Justify(s.End)).Children(func() {
 											if entries := wb.PasswordBook.Get(); len(entries) > 0 {
 												ui.ButtonBase().

@@ -13,7 +13,7 @@ require (
 	github.com/klauspost/pgzip v1.3.1
 	github.com/nwaples/rardecode/v2 v2.4.6
 	github.com/pierrec/lz4/v4 v4.2.0
-	github.com/scriptk1d/nothing v0.6.0
+	github.com/scriptk1d/nothing v0.9.0
 	github.com/stangelandcl/ppmd v0.1.1
 	github.com/ulikunitz/xz v0.5.18
 	golang.org/x/sys v0.50.0

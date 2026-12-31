@@ -34,6 +34,7 @@ type MarqueeController struct {
 	pressMods   ui.Modifiers
 	clickedRow  *engine.EntryRow
 	baseSel     map[string]bool
+	preDragSel  map[string]bool
 	viewportPtr *ui.Rect
 	rowRects    map[string]ui.Rect
 	Overlay     *ui.Signal[marqueeRectSnapshot]
@@ -202,10 +203,11 @@ func (wb *Workbench) handleBrowserViewportPointer(ev ui.PointerEvent, clickedRow
 			}
 		}
 
+		preDrag := cloneSelectionMap(wb.SelectedRows.Peek())
 		additive := ev.Mods&(ui.Ctrl|ui.Cmd) != 0
 		var base map[string]bool
 		if additive {
-			base = cloneSelectionMap(wb.SelectedRows.Peek())
+			base = preDrag
 		}
 
 		mc.mu.Lock()
@@ -216,6 +218,7 @@ func (wb *Workbench) handleBrowserViewportPointer(ev ui.PointerEvent, clickedRow
 		mc.pressMods = ev.Mods
 		mc.clickedRow = rowCopy
 		mc.baseSel = base
+		mc.preDragSel = preDrag
 		mc.mu.Unlock()
 
 	case ui.PointerMove:
@@ -291,14 +294,34 @@ func (wb *Workbench) handleBrowserViewportPointer(ev ui.PointerEvent, clickedRow
 		}
 
 	case ui.PointerCancel:
-		mc.mu.Lock()
-		mc.pressed = false
-		mc.dragging = false
-		mc.clickedRow = nil
-		mc.baseSel = nil
-		mc.mu.Unlock()
-		mc.Overlay.Set(marqueeRectSnapshot{})
+		wb.CancelMarquee()
 	}
+}
+
+// CancelMarquee aborts an active marquee drag and rolls back to pre-gesture selection (UI6).
+func (wb *Workbench) CancelMarquee() bool {
+	if wb == nil || wb.Marquee == nil {
+		return false
+	}
+	mc := wb.Marquee
+	mc.mu.Lock()
+	wasActive := mc.pressed || mc.dragging
+	wasDragging := mc.dragging
+	restore := mc.preDragSel
+	mc.pressed = false
+	mc.dragging = false
+	mc.clickedRow = nil
+	mc.baseSel = nil
+	mc.preDragSel = nil
+	mc.mu.Unlock()
+	mc.Overlay.Set(marqueeRectSnapshot{})
+	if wasDragging {
+		if restore == nil {
+			restore = map[string]bool{}
+		}
+		wb.SelectedRows.Set(restore)
+	}
+	return wasActive
 }
 
 func (wb *Workbench) drawMarqueeOverlay(p *ui.Painter, viewportRect ui.Rect) {

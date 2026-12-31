@@ -223,11 +223,16 @@ func (wb *Workbench) renderAboutModalBody() {
 						if u.Checking.Get() {
 							lbl = wb.tPeek("upd.checking")
 						}
-						renderSquareToolbarButton(lbl, updater.DefaultReleasesURL, icons.Refresh, !busy, func() {
+						renderSquareToolbarButtonState(lbl, updater.DefaultReleasesURL, icons.Refresh, !busy, busy, func() {
 							if !busy {
 								wb.CheckForUpdatesAsync(false)
 							}
 						})
+						if u.Checking.Get() {
+							renderSquareToolbarButton(wb.tPeek("upd.cancel_check"), wb.tPeek("upd.cancel_check"), icons.Close, false, func() {
+								wb.CancelUpdateCheck()
+							})
+						}
 					})
 				})
 			})
