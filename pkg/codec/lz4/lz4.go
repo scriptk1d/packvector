@@ -34,12 +34,14 @@ type lz4DecPoolEntry struct {
 type lz4EncKey struct {
 	level   plz4.CompressionLevel
 	workers int
+	blkSize plz4.BlockSize
 }
 
 type lz4EncPoolEntry struct {
 	pool    sync.Pool
 	concOpt plz4.Option
 	lvlOpt  plz4.Option
+	blkOpt  plz4.Option
 }
 
 func getLZ4DecPool(workers int) *lz4DecPoolEntry {
@@ -60,6 +62,7 @@ func getLZ4EncPool(key lz4EncKey) *lz4EncPoolEntry {
 	entry := &lz4EncPoolEntry{
 		concOpt: plz4.ConcurrencyOption(key.workers),
 		lvlOpt:  plz4.CompressionLevelOption(key.level),
+		blkOpt:  plz4.BlockSizeOption(key.blkSize),
 	}
 	p, _ := lz4EncPools.LoadOrStore(key, entry)
 	return p.(*lz4EncPoolEntry)
@@ -193,7 +196,11 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 	}
 	workers = min(workers, 32)
 	lvl := lz4Level(opts.Level)
-	entry := getLZ4EncPool(lz4EncKey{level: lvl, workers: workers})
+	blkSize := plz4.Block256Kb
+	if opts.SizeHint > 16<<20 {
+		blkSize = plz4.Block1Mb
+	}
+	entry := getLZ4EncPool(lz4EncKey{level: lvl, workers: workers, blkSize: blkSize})
 
 	if pooled, _ := entry.pool.Get().(*plz4.Writer); pooled != nil {
 		pooled.Reset(w)
@@ -201,7 +208,7 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 	}
 
 	lw := plz4.NewWriter(w)
-	if err := lw.Apply(entry.concOpt, entry.lvlOpt); err != nil {
+	if err := lw.Apply(entry.concOpt, entry.lvlOpt, entry.blkOpt); err != nil {
 		return nil, err
 	}
 	return &pooledLZ4Writer{lw: lw, entry: entry}, nil

@@ -171,13 +171,48 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 		gid:  uint8(hdr.GID),
 	}
 	parent.children[leaf] = node
-	return &cramfsEntryBuf{node: node}, nil
+	eb := &cramfsEntryBuf{node: node}
+	if hdr.UncompressedSize > 0 && hdr.UncompressedSize <= cramfsMaxFileSize {
+		eb.buf.Grow(int(hdr.UncompressedSize))
+	}
+	return eb, nil
 }
 
 func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
 	for it := range items {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if it.Open != nil && it.Header.Mode.IsRegular() && it.Header.UncompressedSize > 0 && it.Header.UncompressedSize <= cramfsMaxFileSize {
+			clean := strings.Trim(strings.ReplaceAll(it.Header.Path, "\\", "/"), "/")
+			if clean == "" || clean == "." {
+				continue
+			}
+			parent, leaf := w.ensureParent(clean)
+			if leaf == "" || leaf == "." || leaf == ".." {
+				continue
+			}
+			rc, err := it.Open(ctx)
+			if err != nil {
+				return err
+			}
+			buf := make([]byte, it.Header.UncompressedSize)
+			n, rErr := io.ReadFull(rc, buf)
+			_ = rc.Close()
+			if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+				return rErr
+			}
+			parent.children[leaf] = &cramfsWriteNode{
+				name: leaf,
+				mode: modeToCramFSPOSIX(it.Header.Mode),
+				uid:  uint16(max(it.Header.UID, 0)),
+				gid:  uint8(max(it.Header.GID, 0)),
+				data: buf[:n],
+			}
+			if onBytes != nil && n > 0 {
+				onBytes(int64(n), int64(n))
+			}
+			continue
 		}
 		ew, err := w.CreateEntry(ctx, it.Header)
 		if err != nil {
@@ -334,6 +369,26 @@ func (w *archiveWriter) Close() error {
 	return err
 }
 
+var cramfsZlibEncPools [10]sync.Pool
+
+func getCramFSZlibWriter(level int, dst io.Writer) (*kpzlib.Writer, error) {
+	lvl := max(1, min(level, 9))
+	if zw, _ := cramfsZlibEncPools[lvl].Get().(*kpzlib.Writer); zw != nil {
+		zw.Reset(dst)
+		return zw, nil
+	}
+	return kpzlib.NewWriterLevel(dst, lvl)
+}
+
+func putCramFSZlibWriter(level int, zw *kpzlib.Writer) {
+	if zw == nil {
+		return
+	}
+	lvl := max(1, min(level, 9))
+	zw.Reset(io.Discard)
+	cramfsZlibEncPools[lvl].Put(zw)
+}
+
 func (w *archiveWriter) compressDataNodes(nodes []*cramfsWriteNode, totalBlocks *uint32) error {
 	if len(nodes) == 0 {
 		return nil
@@ -358,10 +413,12 @@ func (w *archiveWriter) compressDataNodes(nodes []*cramfsWriteNode, totalBlocks 
 	workers := min(w.workers, len(jobs))
 	if workers <= 1 || len(jobs) < 4 {
 		var buf bytes.Buffer
-		zw, err := kpzlib.NewWriterLevel(&buf, w.level)
+		buf.Grow(cramfsBlockSize + 64)
+		zw, err := getCramFSZlibWriter(w.level, &buf)
 		if err != nil {
 			return err
 		}
+		defer putCramFSZlibWriter(w.level, zw)
 		for _, j := range jobs {
 			buf.Reset()
 			zw.Reset(&buf)
@@ -387,7 +444,8 @@ func (w *archiveWriter) compressDataNodes(nodes []*cramfsWriteNode, totalBlocks 
 		go func() {
 			defer wg.Done()
 			var buf bytes.Buffer
-			zw, err := kpzlib.NewWriterLevel(&buf, w.level)
+			buf.Grow(cramfsBlockSize + 64)
+			zw, err := getCramFSZlibWriter(w.level, &buf)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {
@@ -396,6 +454,7 @@ func (w *archiveWriter) compressDataNodes(nodes []*cramfsWriteNode, totalBlocks 
 				errMu.Unlock()
 				return
 			}
+			defer putCramFSZlibWriter(w.level, zw)
 			for j := range jobCh {
 				buf.Reset()
 				zw.Reset(&buf)
@@ -437,7 +496,7 @@ func (e *cramfsEntryBuf) Write(p []byte) (int, error) {
 }
 
 func (e *cramfsEntryBuf) Close() error {
-	e.node.data = bytes.Clone(e.buf.Bytes())
+	e.node.data = e.buf.Bytes()
 	return nil
 }
 

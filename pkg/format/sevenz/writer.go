@@ -1196,7 +1196,18 @@ func getPooledZstdWriter(encLvl zstd.EncoderLevel, workers int, dst io.Writer) (
 		cached.Reset(dst)
 		return &szPooledZstdWriter{enc: cached, pool: pool}, nil
 	}
-	enc, err := zstd.NewWriter(dst, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(effW))
+	winSize := 2 << 20
+	if encLvl == zstd.SpeedFastest {
+		winSize = 1 << 20
+	} else if encLvl == zstd.SpeedBestCompression {
+		winSize = 4 << 20
+	}
+	enc, err := zstd.NewWriter(dst,
+		zstd.WithEncoderLevel(encLvl),
+		zstd.WithEncoderConcurrency(effW),
+		zstd.WithWindowSize(winSize),
+		zstd.WithLowerEncoderMem(true),
+	)
 	if err != nil {
 		return nil, err
 	}

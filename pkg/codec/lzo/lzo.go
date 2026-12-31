@@ -81,13 +81,24 @@ func (Driver) MatchMagic(header []byte) bool {
 	return len(header) >= len(lzopMagic) && bytes.Equal(header[:len(lzopMagic)], lzopMagic)
 }
 
-func (Driver) NewReader(r io.Reader, _ int) (io.ReadCloser, error) {
+func (Driver) NewReader(r io.Reader, concurrency int) (io.ReadCloser, error) {
 	if r == nil {
 		return nil, errLZONilReader
 	}
-	lr := &lzopReader{br: bufio.NewReaderSize(r, 64<<10)}
+	workers := concurrency
+	if workers <= 0 {
+		workers = max(runtime.GOMAXPROCS(0), 1)
+	}
+	workers = min(workers, 16)
+	lr := &lzopReader{
+		br:      bufio.NewReaderSize(r, 64<<10),
+		workers: workers,
+	}
 	if err := lr.readHeader(); err != nil {
 		return nil, err
+	}
+	if workers > 1 {
+		lr.startParallel()
 	}
 	return lr, nil
 }
@@ -116,14 +127,39 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 	return lw, nil
 }
 
+type lzopDecJob struct {
+	uncompLen  uint32
+	compLen    uint32
+	wantAdlerD uint32
+	wantCRC32D uint32
+	wantAdlerC uint32
+	wantCRC32C uint32
+	rawIn      []byte
+	inBufPtr   *[]byte
+	rawOut     []byte
+	outBufPtr  *[]byte
+	err        error
+	eof        bool
+	done       chan struct{}
+}
+
 type lzopReader struct {
-	br     *bufio.Reader
-	flags  uint32
-	buf    []byte
-	pos    int
-	eof    bool
-	rawIn  []byte
-	rawOut []byte
+	br      *bufio.Reader
+	flags   uint32
+	workers int
+	buf     []byte
+	bufPtr  *[]byte
+	pos     int
+	eof     bool
+	rawIn   []byte
+	rawOut  []byte
+
+	// Parallel decoding pipeline (active when workers > 1).
+	parallel   bool
+	orderedCh  chan *lzopDecJob
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	producerWg sync.WaitGroup
 }
 
 func (r *lzopReader) readHeader() error {
@@ -303,12 +339,249 @@ func (r *lzopReader) nextBlock() error {
 	return nil
 }
 
+func (r *lzopReader) releaseCurBuf() {
+	if r.bufPtr != nil {
+		lzoRawBufPool.Put(r.bufPtr)
+		r.bufPtr = nil
+	}
+	r.buf = nil
+	r.pos = 0
+}
+
+func (r *lzopReader) readBlockJob() *lzopDecJob {
+	job := &lzopDecJob{done: make(chan struct{}, 1)}
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r.br, lenBuf[:]); err != nil {
+		job.err = err
+		return job
+	}
+	uncompLen := binary.BigEndian.Uint32(lenBuf[:])
+	if uncompLen == 0 {
+		job.eof = true
+		return job
+	}
+	if uncompLen > lzopMaxBlockSize {
+		job.err = errLZOBlockSize
+		return job
+	}
+	if _, err := io.ReadFull(r.br, lenBuf[:]); err != nil {
+		job.err = err
+		return job
+	}
+	compLen := binary.BigEndian.Uint32(lenBuf[:])
+	if compLen == 0 || compLen > uncompLen || compLen > lzopMaxBlockSize {
+		job.err = errLZOBlockSize
+		return job
+	}
+	job.uncompLen = uncompLen
+	job.compLen = compLen
+
+	if r.flags&lzopFlagAdler32D != 0 {
+		if _, err := io.ReadFull(r.br, lenBuf[:]); err != nil {
+			job.err = err
+			return job
+		}
+		job.wantAdlerD = binary.BigEndian.Uint32(lenBuf[:])
+	}
+	if r.flags&lzopFlagCRC32D != 0 {
+		if _, err := io.ReadFull(r.br, lenBuf[:]); err != nil {
+			job.err = err
+			return job
+		}
+		job.wantCRC32D = binary.BigEndian.Uint32(lenBuf[:])
+	}
+	if compLen < uncompLen {
+		if r.flags&lzopFlagAdler32C != 0 {
+			if _, err := io.ReadFull(r.br, lenBuf[:]); err != nil {
+				job.err = err
+				return job
+			}
+			job.wantAdlerC = binary.BigEndian.Uint32(lenBuf[:])
+		}
+		if r.flags&lzopFlagCRC32C != 0 {
+			if _, err := io.ReadFull(r.br, lenBuf[:]); err != nil {
+				job.err = err
+				return job
+			}
+			job.wantCRC32C = binary.BigEndian.Uint32(lenBuf[:])
+		}
+	}
+
+	if compLen == uncompLen {
+		if int(uncompLen) <= lzopDefaultBlockSize {
+			bp := lzoRawBufPool.Get().(*[]byte)
+			job.outBufPtr = bp
+			job.rawOut = (*bp)[:uncompLen]
+		} else {
+			job.rawOut = make([]byte, uncompLen)
+		}
+		if _, err := io.ReadFull(r.br, job.rawOut); err != nil {
+			job.err = err
+		}
+		return job
+	}
+
+	if int(compLen) <= lzopDefaultBlockSize+lzopDefaultBlockSize/16+64 {
+		bp := lzoCompBufPool.Get().(*[]byte)
+		job.inBufPtr = bp
+		job.rawIn = (*bp)[:compLen]
+	} else {
+		job.rawIn = make([]byte, compLen)
+	}
+	if _, err := io.ReadFull(r.br, job.rawIn); err != nil {
+		job.err = err
+	}
+	return job
+}
+
+func (r *lzopReader) decodeBlockJob(job *lzopDecJob) {
+	if job.err != nil || job.eof {
+		return
+	}
+	if job.compLen < job.uncompLen {
+		if r.flags&lzopFlagAdler32C != 0 && adler32.Checksum(job.rawIn) != job.wantAdlerC {
+			job.err = errLZOBlockCRC
+			return
+		}
+		if r.flags&lzopFlagCRC32C != 0 && crc32.ChecksumIEEE(job.rawIn) != job.wantCRC32C {
+			job.err = errLZOBlockCRC
+			return
+		}
+		if int(job.uncompLen) <= lzopDefaultBlockSize {
+			bp := lzoRawBufPool.Get().(*[]byte)
+			job.outBufPtr = bp
+			job.rawOut = (*bp)[:job.uncompLen]
+		} else {
+			job.rawOut = make([]byte, job.uncompLen)
+		}
+		decN, err := decompressLZO1X(job.rawIn, job.rawOut)
+		if job.inBufPtr != nil {
+			lzoCompBufPool.Put(job.inBufPtr)
+			job.inBufPtr = nil
+		}
+		job.rawIn = nil
+		if err != nil {
+			job.err = err
+			return
+		}
+		if decN != int(job.uncompLen) {
+			job.err = errLZOOutputOverrun
+			return
+		}
+	}
+	if r.flags&lzopFlagAdler32D != 0 && adler32.Checksum(job.rawOut) != job.wantAdlerD {
+		job.err = errLZOBlockCRC
+		return
+	}
+	if r.flags&lzopFlagCRC32D != 0 && crc32.ChecksumIEEE(job.rawOut) != job.wantCRC32D {
+		job.err = errLZOBlockCRC
+		return
+	}
+}
+
+func (r *lzopReader) startParallel() {
+	r.parallel = true
+	queueCap := r.workers * 2
+	r.orderedCh = make(chan *lzopDecJob, queueCap)
+	r.stopCh = make(chan struct{})
+	workCh := make(chan *lzopDecJob, queueCap)
+
+	var workersWg sync.WaitGroup
+	for range r.workers {
+		workersWg.Add(1)
+		go func() {
+			defer workersWg.Done()
+			for job := range workCh {
+				r.decodeBlockJob(job)
+				job.done <- struct{}{}
+			}
+		}()
+	}
+
+	r.producerWg.Add(1)
+	go func() {
+		defer func() {
+			close(workCh)
+			workersWg.Wait()
+			close(r.orderedCh)
+			r.producerWg.Done()
+		}()
+		for {
+			select {
+			case <-r.stopCh:
+				return
+			default:
+			}
+			job := r.readBlockJob()
+			if job.eof || job.err != nil {
+				job.done <- struct{}{}
+				select {
+				case r.orderedCh <- job:
+				case <-r.stopCh:
+				}
+				return
+			}
+			select {
+			case r.orderedCh <- job:
+			case <-r.stopCh:
+				if job.inBufPtr != nil {
+					lzoCompBufPool.Put(job.inBufPtr)
+				}
+				if job.outBufPtr != nil {
+					lzoRawBufPool.Put(job.outBufPtr)
+				}
+				return
+			}
+			select {
+			case workCh <- job:
+			case <-r.stopCh:
+				job.done <- struct{}{}
+				return
+			}
+		}
+	}()
+}
+
+func (r *lzopReader) nextParallelBlock() error {
+	r.releaseCurBuf()
+	job, ok := <-r.orderedCh
+	if !ok {
+		r.eof = true
+		return io.EOF
+	}
+	<-job.done
+	if job.inBufPtr != nil {
+		lzoCompBufPool.Put(job.inBufPtr)
+		job.inBufPtr = nil
+	}
+	if job.eof {
+		r.eof = true
+		return io.EOF
+	}
+	if job.err != nil {
+		if job.outBufPtr != nil {
+			lzoRawBufPool.Put(job.outBufPtr)
+		}
+		return job.err
+	}
+	r.buf = job.rawOut
+	r.bufPtr = job.outBufPtr
+	r.pos = 0
+	return nil
+}
+
 func (r *lzopReader) Read(p []byte) (int, error) {
 	if r.eof {
 		return 0, io.EOF
 	}
 	if r.pos >= len(r.buf) {
-		if err := r.nextBlock(); err != nil {
+		var err error
+		if r.parallel {
+			err = r.nextParallelBlock()
+		} else {
+			err = r.nextBlock()
+		}
+		if err != nil {
 			return 0, err
 		}
 	}
@@ -317,7 +590,23 @@ func (r *lzopReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *lzopReader) Close() error { return nil }
+func (r *lzopReader) Close() error {
+	if r.parallel {
+		r.stopOnce.Do(func() { close(r.stopCh) })
+		for job := range r.orderedCh {
+			<-job.done
+			if job.inBufPtr != nil {
+				lzoCompBufPool.Put(job.inBufPtr)
+			}
+			if job.outBufPtr != nil {
+				lzoRawBufPool.Put(job.outBufPtr)
+			}
+		}
+		r.producerWg.Wait()
+	}
+	r.releaseCurBuf()
+	return nil
+}
 
 type lzoBlockResult struct {
 	rawLen  uint32
