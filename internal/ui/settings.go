@@ -120,8 +120,16 @@ func LoadSettingsFromFile(filePath string) UserSettings {
 	if cfg.ZoomPercent < 70 || cfg.ZoomPercent > 200 {
 		cfg.ZoomPercent = 100
 	}
-	if cfg.MaxBombRatio < 20 {
+	if cfg.WorkerThreads < 0 {
+		cfg.WorkerThreads = 0
+	} else if cfg.WorkerThreads > 256 {
+		cfg.WorkerThreads = 256
+	}
+	if cfg.MaxBombRatio < 20 || cfg.MaxBombRatio > 10000 {
 		cfg.MaxBombRatio = 200
+	}
+	if cfg.DeepAuditLimit < 0 {
+		cfg.DeepAuditLimit = 0
 	}
 	if cfg.DefaultFormat == "" {
 		cfg.DefaultFormat = "tar.zst"
