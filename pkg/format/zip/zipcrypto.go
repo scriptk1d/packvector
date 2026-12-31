@@ -191,10 +191,38 @@ type zipCryptoReader struct {
 	st  zipCryptoState
 }
 
+func (s *zipCryptoState) decryptSlice(p []byte) {
+	k0, k1, k2 := s.keys[0], s.keys[1], s.keys[2]
+	tab := crc32.IEEETable
+	for i, c := range p {
+		t := (k2 & 0xffff) | 2
+		b := c ^ byte((t*(t^1))>>8)
+		p[i] = b
+		k0 = tab[(k0^uint32(b))&0xff] ^ (k0 >> 8)
+		k1 = (k1+(k0&0xff))*134775813 + 1
+		k2 = tab[(k2^uint32(byte(k1>>24)))&0xff] ^ (k2 >> 8)
+	}
+	s.keys[0], s.keys[1], s.keys[2] = k0, k1, k2
+}
+
+func (s *zipCryptoState) encryptSlice(dst, src []byte) {
+	k0, k1, k2 := s.keys[0], s.keys[1], s.keys[2]
+	tab := crc32.IEEETable
+	_ = dst[len(src)-1]
+	for i, p := range src {
+		t := (k2 & 0xffff) | 2
+		dst[i] = p ^ byte((t*(t^1))>>8)
+		k0 = tab[(k0^uint32(p))&0xff] ^ (k0 >> 8)
+		k1 = (k1+(k0&0xff))*134775813 + 1
+		k2 = tab[(k2^uint32(byte(k1>>24)))&0xff] ^ (k2 >> 8)
+	}
+	s.keys[0], s.keys[1], s.keys[2] = k0, k1, k2
+}
+
 func (r *zipCryptoReader) Read(p []byte) (int, error) {
 	n, err := r.raw.Read(p)
-	for i := range n {
-		p[i] = r.st.decryptByte(p[i])
+	if n > 0 {
+		r.st.decryptSlice(p[:n])
 	}
 	return n, err
 }
@@ -210,9 +238,7 @@ func (w *zipCryptoWriter) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
 		take := min(len(p), len(w.buf))
-		for i := range take {
-			w.buf[i] = w.st.encryptByte(p[i])
-		}
+		w.st.encryptSlice(w.buf[:take], p[:take])
 		n, err := w.dst.Write(w.buf[:take])
 		w.bytes += uint64(n)
 		total += n

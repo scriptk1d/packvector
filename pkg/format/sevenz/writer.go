@@ -498,12 +498,34 @@ func derive7zAESKey(password []byte, cycles int, salt []byte) []byte {
 		return key
 	}
 	h := sha256.New()
-	var ctr [8]byte
 	rounds := uint64(1) << uint(cycles)
-	for i := range rounds {
-		binary.LittleEndian.PutUint64(ctr[:], i)
-		_, _ = h.Write(buf)
-		_, _ = h.Write(ctr[:])
+	stride := len(buf) + 8
+	const targetChunk = 8192
+	batch := targetChunk / stride
+	if batch < 1 {
+		batch = 1
+	}
+	if uint64(batch) > rounds {
+		batch = int(rounds)
+	}
+	chunk := make([]byte, batch*stride)
+	defer clear(chunk)
+	for k := range batch {
+		copy(chunk[k*stride:], buf)
+	}
+	bufLen := len(buf)
+	for i := uint64(0); i < rounds; {
+		n := uint64(batch)
+		if rem := rounds - i; rem < n {
+			n = rem
+		}
+		off := bufLen
+		for k := range n {
+			binary.LittleEndian.PutUint64(chunk[off:], i+k)
+			off += stride
+		}
+		_, _ = h.Write(chunk[:int(n)*stride])
+		i += n
 	}
 	copy(key, h.Sum(nil))
 	return key

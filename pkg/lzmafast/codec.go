@@ -1361,13 +1361,49 @@ func decodeChunkMatchStep(
 		copy(dst[outPos:outPos+ml], dst[outPos-dist:outPos-dist+ml])
 	} else if dist == 1 {
 		v := dst[outPos-1]
-		for k := range ml {
-			dst[outPos+k] = v
+		fill := dst[outPos : outPos+ml]
+		if ml >= 8 {
+			v64 := uint64(v) * 0x0101010101010101
+			k := 0
+			for ; k+8 <= ml; k += 8 {
+				binary.LittleEndian.PutUint64(fill[k:], v64)
+			}
+			for ; k < ml; k++ {
+				fill[k] = v
+			}
+		} else {
+			for k := range fill {
+				fill[k] = v
+			}
+		}
+	} else if dist == 4 && ml >= 8 {
+		v64 := uint64(binary.LittleEndian.Uint32(dst[outPos-4:])) * 0x0000000100000001
+		fill := dst[outPos : outPos+ml]
+		k := 0
+		for ; k+8 <= ml; k += 8 {
+			binary.LittleEndian.PutUint64(fill[k:], v64)
+		}
+		for ; k < ml; k++ {
+			fill[k] = dst[outPos-4+k]
+		}
+	} else if dist == 2 && ml >= 8 {
+		v64 := uint64(binary.LittleEndian.Uint16(dst[outPos-2:])) * 0x0001000100010001
+		fill := dst[outPos : outPos+ml]
+		k := 0
+		for ; k+8 <= ml; k += 8 {
+			binary.LittleEndian.PutUint64(fill[k:], v64)
+		}
+		for ; k < ml; k++ {
+			fill[k] = dst[outPos-2+k]
 		}
 	} else {
-		srcIdx := outPos - dist
-		for k := range ml {
-			dst[outPos+k] = dst[srcIdx+k]
+		// Exponential doubling copy: O(log(ml/dist)) non-overlapping AVX2 copy() calls.
+		copied := dist
+		copy(dst[outPos:outPos+copied], dst[outPos-dist:outPos])
+		for copied < ml {
+			n := min(copied, ml-copied)
+			copy(dst[outPos+copied:outPos+copied+n], dst[outPos:outPos+n])
+			copied += n
 		}
 	}
 	return outPos + ml, nr, cd, off, nil
@@ -1758,22 +1794,24 @@ func isLikelyIncompressible(b []byte) bool {
 	if len(b) < 2048 {
 		return false
 	}
+	// Branchless 4x-unrolled 256-bit presence mask + hardware POPCNT.
 	var seen [4]uint64
-	distinct := 0
-	for i := range 1024 {
-		v := b[i]
-		w := v >> 6
-		bit := uint64(1) << (v & 63)
-		if seen[w]&bit == 0 {
-			seen[w] |= bit
-			distinct++
-		}
+	s := b[:1024]
+	for i := 0; i < 1024; i += 4 {
+		v0, v1, v2, v3 := s[i], s[i+1], s[i+2], s[i+3]
+		seen[v0>>6] |= uint64(1) << (v0 & 63)
+		seen[v1>>6] |= uint64(1) << (v1 & 63)
+		seen[v2>>6] |= uint64(1) << (v2 & 63)
+		seen[v3>>6] |= uint64(1) << (v3 & 63)
 	}
+	distinct := bits.OnesCount64(seen[0]) + bits.OnesCount64(seen[1]) +
+		bits.OnesCount64(seen[2]) + bits.OnesCount64(seen[3])
 	if distinct < 236 {
 		return false
 	}
-	// Check consecutive repeats or simple 4-byte periodicity across sparse probes.
-	for i := 0; i+8 <= len(b); i += 64 {
+	// Check consecutive repeats or simple 4-byte periodicity across bounded sparse probes.
+	limit := min(len(b), 4096)
+	for i := 0; i+8 <= limit; i += 64 {
 		v := binary.LittleEndian.Uint32(b[i:])
 		if v == binary.LittleEndian.Uint32(b[i+4:]) {
 			return false
