@@ -35,6 +35,7 @@ var extendedFormatSegmentOptions = []input.SegmentOption{
 	{Key: "squashfs", Label: ".squashfs"},
 	{Key: "erofs", Label: ".erofs"},
 	{Key: "cramfs", Label: ".cramfs"},
+	{Key: "romfs", Label: ".romfs"},
 	{Key: "ext4", Label: ".ext4"},
 	{Key: "fat", Label: ".fat"},
 	{Key: "exfat", Label: ".exfat"},
@@ -91,6 +92,8 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"erofs", "", ".erofs", false, true}
 	case "cramfs":
 		spec = packFormatSpec{"cramfs", "", ".cramfs", false, true}
+	case "romfs":
+		spec = packFormatSpec{"romfs", "", ".romfs", false, true}
 	case "ext4":
 		spec = packFormatSpec{"ext4", "", ".ext4", false, true}
 	case "fat":

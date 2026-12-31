@@ -89,6 +89,7 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".snap", "squashfs", out.CodecID},
 		{".erofs", "erofs", ""},
 		{".cramfs", "cramfs", ""},
+		{".romfs", "romfs", ""},
 		{".ext4", "ext4", ""},
 		{".ext3", "ext4", ""},
 		{".ext2", "ext4", ""},

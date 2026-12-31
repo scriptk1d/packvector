@@ -33,6 +33,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/hfsplus"
 	_ "github.com/scriptk1d/packvector/pkg/format/lzh"
 	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
+	_ "github.com/scriptk1d/packvector/pkg/format/romfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"

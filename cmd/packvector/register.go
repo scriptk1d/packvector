@@ -37,6 +37,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/ntfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/rar"
 	_ "github.com/scriptk1d/packvector/pkg/format/rawstream"
+	_ "github.com/scriptk1d/packvector/pkg/format/romfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/rpm"
 	_ "github.com/scriptk1d/packvector/pkg/format/sevenz"
 	_ "github.com/scriptk1d/packvector/pkg/format/squashfs"

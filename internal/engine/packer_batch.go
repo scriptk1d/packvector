@@ -198,6 +198,8 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 		return ".erofs"
 	case "cramfs":
 		return ".cramfs"
+	case "romfs":
+		return ".romfs"
 	case "ext4":
 		return ".ext4"
 	case "fat", "vfat":

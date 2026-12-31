@@ -281,6 +281,7 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchSuiteOptions) (BenchSuiteR
 		{BenchCatFilesystem, ".squashfs (Gzip)", "gzip SquashFS", "squashfs", "gzip", "b_gz.squashfs", vfs.WriteOptions{CodecID: "gzip", Level: 5}, false},
 		{BenchCatFilesystem, ".erofs (Compact)", "immutable EROFS", "erofs", "", "b.erofs", vfs.WriteOptions{}, false},
 		{BenchCatFilesystem, ".cramfs (Zlib ROMFS)", "4 KiB zlib ROMFS", "cramfs", "", "b.cramfs", vfs.WriteOptions{Level: 5}, false},
+		{BenchCatFilesystem, ".romfs (Linux ROMFS)", "16-byte aligned ROMFS", "romfs", "", "b.romfs", vfs.WriteOptions{}, false},
 		{BenchCatFilesystem, ".iso (ISO-9660/RR)", "Rock Ridge + Joliet", "iso", "", "b.iso", vfs.WriteOptions{}, false},
 		{BenchCatFilesystem, ".udf (ECMA-167)", "optical/disk UDF", "udf", "", "b.udf", vfs.WriteOptions{}, false},
 		{BenchCatFilesystem, ".ext4 (Linux)", "extents + CRC32c", "ext4", "", "b.ext4", vfs.WriteOptions{}, false},

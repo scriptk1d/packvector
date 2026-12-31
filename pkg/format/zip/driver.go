@@ -32,6 +32,7 @@ var (
 	zipLocalMagic = []byte{'P', 'K', 0x03, 0x04}
 	zipEmptyMagic = []byte{'P', 'K', 0x05, 0x06}
 	zipSplitMagic = []byte{'P', 'K', 0x07, 0x08}
+	crxMagic      = []byte{'C', 'r', '2', '4'}
 
 	zstdDecPool = sync.Pool{
 		New: func() any {
@@ -193,7 +194,7 @@ type Driver struct{}
 func (Driver) ID() string { return "zip" }
 
 func (Driver) Extensions() []string {
-	return []string{".zip", ".jar", ".whl", ".apk", ".ipa", ".xpi", ".nupkg"}
+	return []string{".zip", ".jar", ".whl", ".apk", ".ipa", ".xpi", ".nupkg", ".crx", ".vsix", ".epub"}
 }
 
 func (d Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
@@ -201,6 +202,12 @@ func (d Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 		sig := p.Header[:4]
 		if bytes.Equal(sig, zipLocalMagic) || bytes.Equal(sig, zipEmptyMagic) || bytes.Equal(sig, zipSplitMagic) {
 			return 100
+		}
+		if len(p.Header) >= 8 && bytes.Equal(sig, crxMagic) {
+			ver := binary.LittleEndian.Uint32(p.Header[4:8])
+			if ver == 2 || ver == 3 {
+				return 98
+			}
 		}
 	}
 	if len(p.Trailer) >= 22 && bytes.Contains(p.Trailer, zipEmptyMagic) {
@@ -250,8 +257,49 @@ func parseUnicodePathExtra(extra []byte, rawName []byte) (string, bool) {
 	return "", false
 }
 
+func unwrapCRX(src io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
+	if size < 12 {
+		return src, size, nil
+	}
+	var hdr [16]byte
+	n, err := src.ReadAt(hdr[:], 0)
+	if err != nil && err != io.EOF {
+		return src, size, nil
+	}
+	if n < 8 || !bytes.Equal(hdr[:4], crxMagic) {
+		return src, size, nil
+	}
+	ver := binary.LittleEndian.Uint32(hdr[4:8])
+	var zipOff int64
+	switch ver {
+	case 2:
+		if n < 16 {
+			return nil, 0, fmt.Errorf("zip: truncated CRX2 header")
+		}
+		pubKeyLen := int64(binary.LittleEndian.Uint32(hdr[8:12]))
+		sigLen := int64(binary.LittleEndian.Uint32(hdr[12:16]))
+		zipOff = 16 + pubKeyLen + sigLen
+	case 3:
+		if n < 12 {
+			return nil, 0, fmt.Errorf("zip: truncated CRX3 header")
+		}
+		headerLen := int64(binary.LittleEndian.Uint32(hdr[8:12]))
+		zipOff = 12 + headerLen
+	default:
+		return nil, 0, fmt.Errorf("zip: unsupported CRX version %d", ver)
+	}
+	if zipOff < 12 || zipOff >= size || size-zipOff < 22 {
+		return nil, 0, fmt.Errorf("zip: invalid CRX%d header length %d (size %d)", ver, zipOff, size)
+	}
+	return io.NewSectionReader(src, zipOff, size-zipOff), size - zipOff, nil
+}
+
 func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.ArchiveReader, error) {
 	src, srcSize, volCount, mdErr := maybeNormalizeMultiDisk(r, opts.Size)
+	if mdErr != nil {
+		return nil, mdErr
+	}
+	src, srcSize, mdErr = unwrapCRX(src, srcSize)
 	if mdErr != nil {
 		return nil, mdErr
 	}
