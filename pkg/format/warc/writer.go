@@ -192,6 +192,9 @@ func (e *warcDirectEntryWriter) Write(p []byte) (int, error) {
 	if e.closed {
 		return 0, errors.New("warc: entry writer closed")
 	}
+	if e.expected >= 0 && e.written+int64(len(p)) > e.expected {
+		return 0, fmt.Errorf("warc: write exceeds declared Content-Length %d", e.expected)
+	}
 	n, err := e.bw.Write(p)
 	e.written += int64(n)
 	return n, err
@@ -202,6 +205,9 @@ func (e *warcDirectEntryWriter) Close() error {
 		return nil
 	}
 	e.closed = true
+	if e.expected >= 0 && e.written != e.expected {
+		return fmt.Errorf("warc: entry truncated: wrote %d bytes, expected %d", e.written, e.expected)
+	}
 	_, err := e.bw.WriteString("\r\n\r\n")
 	return err
 }

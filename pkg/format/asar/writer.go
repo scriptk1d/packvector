@@ -510,11 +510,24 @@ func (e *asarEntryWriter) Write(p []byte) (int, error) {
 func (e *asarEntryWriter) hashBlockFromSpool(off int64, length int64) string {
 	h := sha256.New()
 	if !e.w.spool.spilled {
-		b := e.w.spool.mem.Bytes()
-		end := min(off+length, int64(len(b)))
-		if off >= 0 && off < end {
-			_, _ = h.Write(b[off:end])
+		end := off + length
+		var pos int64
+		writeSlice := func(b []byte) {
+			segEnd := pos + int64(len(b))
+			if segEnd > off && pos < end {
+				start := max(off-pos, 0)
+				stop := min(end-pos, int64(len(b)))
+				_, _ = h.Write(b[start:stop])
+			}
+			pos = segEnd
 		}
+		for _, ch := range e.w.spool.chunks {
+			writeSlice(ch)
+			if pos >= end {
+				return hex.EncodeToString(h.Sum(nil))
+			}
+		}
+		writeSlice(e.w.spool.mem.Bytes())
 		return hex.EncodeToString(h.Sum(nil))
 	}
 	if e.w.spool.tmp != nil {
