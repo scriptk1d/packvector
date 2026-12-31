@@ -23,9 +23,11 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 		Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
-			s.Padding(28),
+			s.Padding(20),
+			s.MinHeight(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
+			s.Overflow(s.Scroll),
 		).
 		Children(func() {
 			ui.Column().
@@ -33,14 +35,14 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 				Style(
 					s.Width(740),
 					s.MaxWidth(s.Percent(92)),
-					s.Padding(32, 32),
-					s.Gap(16),
+					s.Padding(24, 28),
+					s.Gap(14),
 					s.Radius(0),
 					s.Align(s.Center),
 					s.Background(s.Palette.Surface),
 					s.BorderWidth(1),
 					s.BorderColor(s.Palette.BorderStrong),
-					s.Overflow(s.Clip),
+					s.Shrink(0),
 				).
 				Children(func() {
 					if imgPackVectorBrand != nil {
@@ -110,93 +112,98 @@ func (wb *Workbench) renderWelcomeDropCanvas() {
 										ui.Text(wb.tPeek("recent.remove")).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 									})
 							})
-							for _, item := range recents[:maxShow] {
-								it := item
-								pinTone := s.Palette.TextMuted
-								if it.Pinned {
-									pinTone = s.Palette.Accent
-								}
-								ui.Row().
-									Style(
-										s.Width(s.Fill),
-										s.Height(28),
-										s.Padding(0, 4, 0, 8),
-										s.Gap(4),
-										s.Align(s.Center),
-										s.Background(s.Palette.Background),
-										s.BorderWidth(1),
-										s.BorderColor(s.Palette.Border),
-									).
-									Children(func() {
-										ui.ButtonBase().
-											Label(it.Name).
-											Tooltip(it.Path).
+							ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(170)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+									for _, item := range recents[:maxShow] {
+										it := item
+										pinTone := s.Palette.TextMuted
+										if it.Pinned {
+											pinTone = s.Palette.Accent
+										}
+										ui.Row().
 											Style(
-												s.Grow(1),
-												s.MinWidth(0),
-												s.Height(26),
-												s.Padding(0, 4),
-												s.Gap(8),
-												s.Align(s.Center),
-												s.Radius(0),
-												s.Cursor(s.CursorPointer),
-												s.Hover(s.Background(s.Palette.SurfaceHover)),
-											).
-											OnClick(func() {
-												wb.OpenArchivePathAsync(it.Path)
-											}).
-											Children(func() {
-												ui.Icon(icons.ArchiveZip).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.Shrink(0))
-												ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-													ui.Text(it.Name).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
-												})
-												if it.FormatID != "" {
-													badge.Pill(strings.ToUpper(it.FormatID), badge.ToneNeutral)
-												}
-												if it.SizeBytes > 0 {
-													ui.Text(explorer.FormatSize(it.SizeBytes)).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
-												}
-											})
-										ui.ButtonBase().
-											Label("Pin Recent").
-											Tooltip(wb.tPeek("recent.pin")).
-											Style(
-												s.Width(22),
-												s.Height(22),
-												s.Align(s.Center),
-												s.Justify(s.Center),
-												s.Radius(0),
-												s.Cursor(s.CursorPointer),
-												s.Hover(s.Background(s.Palette.SurfaceHover)),
+												s.Width(s.Fill),
+												s.Height(28),
 												s.Shrink(0),
-											).
-											OnClick(func() {
-												wb.TogglePinRecentArchive(it.Path)
-											}).
-											Children(func() {
-												ui.Icon(icons.ChevronUp).Style(s.Width(11), s.Height(11), s.TextColor(pinTone))
-											})
-										ui.ButtonBase().
-											Label("Remove Recent").
-											Tooltip(wb.tPeek("recent.remove")).
-											Style(
-												s.Width(22),
-												s.Height(22),
+												s.Padding(0, 4, 0, 8),
+												s.Gap(4),
 												s.Align(s.Center),
-												s.Justify(s.Center),
-												s.Radius(0),
-												s.Cursor(s.CursorPointer),
-												s.Hover(s.Background(s.Palette.SurfaceHover)),
-												s.Shrink(0),
+												s.Background(s.Palette.Background),
+												s.BorderWidth(1),
+												s.BorderColor(s.Palette.Border),
 											).
-											OnClick(func() {
-												wb.RemoveRecentArchive(it.Path)
-											}).
 											Children(func() {
-												ui.Icon(icons.Close).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.TextMuted))
+												ui.ButtonBase().
+													Label(it.Name).
+													Tooltip(it.Path).
+													Style(
+														s.Grow(1),
+														s.MinWidth(0),
+														s.Height(26),
+														s.Padding(0, 4),
+														s.Gap(8),
+														s.Align(s.Center),
+														s.Radius(0),
+														s.Cursor(s.CursorPointer),
+														s.Hover(s.Background(s.Palette.SurfaceHover)),
+													).
+													OnClick(func() {
+														wb.OpenArchivePathAsync(it.Path)
+													}).
+													Children(func() {
+														ui.Icon(icons.ArchiveZip).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.Shrink(0))
+														ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+															ui.Text(it.Name).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+														})
+														if it.FormatID != "" {
+															badge.Pill(strings.ToUpper(it.FormatID), badge.ToneNeutral)
+														}
+														if it.SizeBytes > 0 {
+															ui.Text(explorer.FormatSize(it.SizeBytes)).Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.Shrink(0))
+														}
+													})
+												ui.ButtonBase().
+													Label("Pin Recent").
+													Tooltip(wb.tPeek("recent.pin")).
+													Style(
+														s.Width(24),
+														s.Height(24),
+														s.Align(s.Center),
+														s.Justify(s.Center),
+														s.Radius(0),
+														s.Cursor(s.CursorPointer),
+														s.Hover(s.Background(s.Palette.SurfaceHover)),
+														s.Shrink(0),
+													).
+													OnClick(func() {
+														wb.TogglePinRecentArchive(it.Path)
+													}).
+													Children(func() {
+														ui.Icon(icons.ChevronUp).Style(s.Width(11), s.Height(11), s.TextColor(pinTone))
+													})
+												ui.ButtonBase().
+													Label("Remove Recent").
+													Tooltip(wb.tPeek("recent.remove")).
+													Style(
+														s.Width(24),
+														s.Height(24),
+														s.Align(s.Center),
+														s.Justify(s.Center),
+														s.Radius(0),
+														s.Cursor(s.CursorPointer),
+														s.Hover(s.Background(s.Palette.SurfaceHover)),
+														s.Shrink(0),
+													).
+													OnClick(func() {
+														wb.RemoveRecentArchive(it.Path)
+													}).
+													Children(func() {
+														ui.Icon(icons.Close).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.TextMuted))
+													})
 											})
-									})
-							}
+									}
+								})
+							})
 						})
 					})
 				})

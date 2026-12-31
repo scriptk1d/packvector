@@ -288,9 +288,9 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
-			ui.Text(func() string { return wb.t("audit.col.severity") }).Style(s.Width(82), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text(func() string { return wb.t("audit.col.rule_id") }).Style(s.Width(116), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text(func() string { return wb.t("audit.col.entry_path") }).Style(s.Width(250), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.severity") }).Style(s.Width(96), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.rule_id") }).Style(s.Width(192), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.entry_path") }).Style(s.Width(220), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text(func() string { return wb.t("audit.col.detail") }).Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text(func() string { return wb.t("audit.col.actions") }).Style(s.Width(124), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		})
@@ -367,16 +367,16 @@ func (wb *Workbench) renderVirtualizedFindingsTab() {
 								s.BorderColor(s.Palette.Border),
 								s.Hover(s.Background(s.Palette.SurfaceHover)),
 							).Children(func() {
-							ui.Row().Style(s.Width(82), s.Shrink(0)).Children(func() {
+							ui.Row().Style(s.Width(96), s.Shrink(0)).Children(func() {
 								badge.Status(string(iss.Severity), sevTone)
 							})
-							ui.Row().Style(s.Width(116), s.Shrink(0), s.Overflow(s.Clip)).Children(func() {
+							ui.Row().Tooltip(iss.RuleID).Style(s.Width(192), s.Shrink(0), s.Overflow(s.Clip)).Children(func() {
 								if iss.RuleID != "" {
 									badge.Pill(iss.RuleID, badge.ToneAccent)
 								}
 							})
 							ui.Text(iss.Path).Style(
-								s.Width(250), s.Shrink(0), s.Font("monospace"), s.FontSize(11),
+								s.Width(220), s.Shrink(0), s.Font("monospace"), s.FontSize(11),
 								s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true),
 							)
 							ui.Text(iss.Kind+" — "+iss.Detail).Style(

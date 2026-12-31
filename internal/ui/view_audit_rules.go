@@ -146,9 +146,9 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
 			ui.Text(func() string { return wb.t("audit.rules.col.on") }).Style(s.Width(24), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text(func() string { return wb.t("audit.col.rule_id") }).Style(s.Width(116), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.rule_id") }).Style(s.Width(192), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text(func() string { return wb.t("audit.rules.col.scope") }).Style(s.Width(118), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-			ui.Text(func() string { return wb.t("audit.col.severity") }).Style(s.Width(84), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return wb.t("audit.col.severity") }).Style(s.Width(96), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text(func() string { return wb.t("audit.rules.col.name") }).Style(s.Grow(1), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			ui.Text(func() string { return wb.t("audit.rules.col.actions") }).Style(s.Width(154), s.TextAlign(s.End), s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		})
@@ -214,15 +214,15 @@ func (wb *Workbench) renderVirtualizedYAMLRulesCRUDTab() {
 								wb.rescanMetadataRulesAsync("")
 							})
 						})
-						ui.Text(rc.ID).Style(
-							s.Width(116), s.Shrink(0), s.Font("monospace"), s.FontSize(10.5),
+						ui.Text(rc.ID).Tooltip(rc.ID).Style(
+							s.Width(192), s.Shrink(0), s.Font("monospace"), s.FontSize(10.5),
 							s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.SingleLine(true),
 						)
 						ui.Row().Style(s.Width(118), s.Shrink(0), s.Gap(4), s.Align(s.Center)).Children(func() {
 							badge.Pill(strings.ToUpper(string(rc.Format)), badge.ToneNeutral)
 							badge.Pill(modeTag, badge.ToneAccent)
 						})
-						ui.Row().Style(s.Width(84), s.Shrink(0)).Children(func() {
+						ui.Row().Style(s.Width(96), s.Shrink(0)).Children(func() {
 							badge.Status(string(rc.Severity), sevTone)
 						})
 						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(6), s.Align(s.Center), s.Overflow(s.Clip)).Children(func() {
