@@ -21,7 +21,7 @@ const (
 	bz2MaxTrees       = 6
 	bz2MaxCodeLen     = 20
 	bz2MaxSelectors   = 32768
-	bz2LutBits        = 10
+	bz2LutBits        = 11
 	bz2LutSize        = 1 << bz2LutBits
 	bz2MaxExpandBytes = 4 << 20
 	bz2WindowSize     = 4 << 20
@@ -305,17 +305,6 @@ func (ht *bz2HuffTree) decode(br *bz2BitReader, numSyms int) (uint16, error) {
 	return ht.decodeSlow(br, numSyms)
 }
 
-var mtfWordMask = [8]uint64{
-	0x00000000000000ff,
-	0x000000000000ffff,
-	0x0000000000ffffff,
-	0x00000000ffffffff,
-	0x000000ffffffffff,
-	0x0000ffffffffffff,
-	0x00ffffffffffffff,
-	0xffffffffffffffff,
-}
-
 type bz2BlockDecoder struct {
 	tt        [bz2MaxBlock]uint32
 	c         [256]uint32
@@ -323,7 +312,7 @@ type bz2BlockDecoder struct {
 	selectors [bz2MaxSelectors]uint8
 	lengths   [bz2MaxSyms]uint8
 	symbols   [256]byte
-	mtfWords  [32]uint64
+	mtf       [256]byte
 }
 
 var bz2BlockDecPool = sync.Pool{
@@ -511,11 +500,8 @@ func decodeBlockAfterMagic(src []byte, bodyBitPos int64, maxBlock int, dec *bz2B
 		dec.selectors[i] = v
 	}
 
-	mtfWords := &dec.mtfWords
-	clear(mtfWords[:])
-	for i := range numSymbols {
-		mtfWords[i>>3] |= uint64(dec.symbols[i]) << (uint(i&7) * 8)
-	}
+	mtf := &dec.mtf
+	copy(mtf[:numSymbols], dec.symbols[:numSymbols])
 	totalSyms := numSymbols + 2
 	eofSym := uint16(totalSyms - 1)
 
@@ -552,7 +538,6 @@ func decodeBlockAfterMagic(src []byte, bodyBitPos int64, maxBlock int, dec *bz2B
 	bufIndex := 0
 	repeat := 0
 	repeatPower := 0
-	m0 := mtfWords[0]
 
 	selIdx := 0
 	doneBlock := false
@@ -624,7 +609,7 @@ func decodeBlockAfterMagic(src []byte, bodyBitPos int64, maxBlock int, dec *bz2B
 					res.err = StructuralError("repeats past end of block")
 					return res
 				}
-				b := byte(m0)
+				b := mtf[0]
 				dec.c[b] += uint32(repeat)
 				bv := uint32(b)
 				dstTT := dec.tt[bufIndex : bufIndex+repeat]
@@ -642,28 +627,26 @@ func decodeBlockAfterMagic(src []byte, bodyBitPos int64, maxBlock int, dec *bz2B
 
 			idx := int(v - 1)
 			var b byte
-			if idx == 1 {
-				b = byte(m0 >> 8)
-				m0 = (m0 &^ 0xffff) | ((m0 & 0xff) << 8) | uint64(b)
-			} else if idx < 8 {
-				b = byte(m0 >> (uint(idx) * 8))
-				mask := mtfWordMask[idx]
-				m0 = (m0 &^ mask) | ((m0 << 8) & mask) | uint64(b)
-			} else {
-				w := idx >> 3
-				s := uint(idx&7) * 8
-				word := mtfWords[w]
-				b = byte(word >> s)
-				mask := mtfWordMask[idx&7]
-				carry := byte(m0 >> 56)
-				for k := 1; k < w; k++ {
-					wk := mtfWords[k]
-					nextCarry := byte(wk >> 56)
-					mtfWords[k] = (wk << 8) | uint64(carry)
-					carry = nextCarry
-				}
-				mtfWords[w] = (word &^ mask) | ((word << 8) & mask) | uint64(carry)
-				m0 = (m0 << 8) | uint64(b)
+			switch idx {
+			case 1:
+				b = mtf[1]
+				mtf[1] = mtf[0]
+				mtf[0] = b
+			case 2:
+				b = mtf[2]
+				mtf[2] = mtf[1]
+				mtf[1] = mtf[0]
+				mtf[0] = b
+			case 3:
+				b = mtf[3]
+				mtf[3] = mtf[2]
+				mtf[2] = mtf[1]
+				mtf[1] = mtf[0]
+				mtf[0] = b
+			default:
+				b = mtf[idx]
+				copy(mtf[1:idx+1], mtf[:idx])
+				mtf[0] = b
 			}
 
 			if bufIndex >= maxBlock {
@@ -717,6 +700,35 @@ func decodeBlockAfterMagic(src []byte, bodyBitPos int64, maxBlock int, dec *bz2B
 	lastByte := -1
 	byteRepeats := uint(0)
 	used := 0
+	for used < bufIndex && outPos+256 <= fastCap {
+		entry := tt[tPos]
+		b := byte(entry)
+		tPos = entry >> 8
+		used++
+
+		if byteRepeats == 3 {
+			rep := int(b)
+			byteRepeats = 0
+			if rep > 0 {
+				lb := byte(lastByte)
+				fill := fastBuf[outPos : outPos+rep]
+				for k := range fill {
+					fill[k] = lb
+				}
+				outPos += rep
+				lastByte = -1
+			}
+			continue
+		}
+		if lastByte == int(b) {
+			byteRepeats++
+		} else {
+			byteRepeats = 0
+		}
+		lastByte = int(b)
+		fastBuf[outPos] = b
+		outPos++
+	}
 	for used < bufIndex {
 		entry := tt[tPos]
 		b := byte(entry)

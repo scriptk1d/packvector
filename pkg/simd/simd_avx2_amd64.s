@@ -1015,15 +1015,10 @@ hist_loop64:
 	CMPQ CX, $64
 	JB   hist_8_check
 
+	// Fast periodic-run check: matches any 1-, 2-, 4-, or 8-byte repeating pattern.
 	MOVQ (SI), AX
-	MOVQ AX, DX
-	RORQ $8, DX
-	CMPQ AX, DX
-	JE   hist_maybe_uniform
-	JMP  hist_do64
-
-hist_do64_reload:
-	MOVQ (SI), AX
+	CMPQ AX, 8(SI)
+	JE   hist_maybe_periodic
 
 hist_do64:
 	MOVQ $8, BX
@@ -1068,24 +1063,50 @@ hist_do8_have_ax:
 	JNZ  hist_do8_loop
 	JMP  hist_loop64
 
-hist_maybe_uniform:
-	MOVD         AX, X0
-	VPBROADCASTB X0, Y0
-	MOVBLZX      AL, R8
+hist_maybe_periodic:
+	VPBROADCASTQ (SI), Y0
+	XORL         BX, BX
 
-hist_uniform_run:
-	VPCMPEQB  (SI), Y0, Y1
-	VPCMPEQB  32(SI), Y0, Y2
+	PCALIGN $16
+hist_periodic_run:
+	VPCMPEQQ  (SI), Y0, Y1
+	VPCMPEQQ  32(SI), Y0, Y2
 	VPAND     Y2, Y1, Y1
 	VPMOVMSKB Y1, DX
 	CMPL      DX, $0xffffffff
-	JNE       hist_do64_reload
-	ADDL      $64, (DI)(R8*4)
+	JNE       hist_periodic_flush
+	ADDL      $8, BX
 	ADDQ      $64, SI
 	SUBQ      $64, CX
 	CMPQ      CX, $64
-	JAE       hist_uniform_run
-	JMP       hist_8_check
+	JAE       hist_periodic_run
+
+hist_periodic_flush:
+	TESTL   BX, BX
+	JZ      hist_do64
+	MOVBLZX AL, R8
+	ADDL    BX, (DI)(R8*4)
+	SHRQ    $8, AX
+	MOVBLZX AL, R8
+	ADDL    BX, 1088(DI)(R8*4)
+	SHRQ    $8, AX
+	MOVBLZX AL, R8
+	ADDL    BX, 2176(DI)(R8*4)
+	SHRQ    $8, AX
+	MOVBLZX AL, R8
+	ADDL    BX, 3264(DI)(R8*4)
+	SHRQ    $8, AX
+	MOVBLZX AL, R8
+	ADDL    BX, 4352(DI)(R8*4)
+	SHRQ    $8, AX
+	MOVBLZX AL, R8
+	ADDL    BX, 5440(DI)(R8*4)
+	SHRQ    $8, AX
+	MOVBLZX AL, R8
+	ADDL    BX, 6528(DI)(R8*4)
+	SHRQ    $8, AX
+	ADDL    BX, 7616(DI)(AX*4)
+	JMP     hist_loop64
 
 hist_8_check:
 	CMPQ CX, $8

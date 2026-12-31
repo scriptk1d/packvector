@@ -529,11 +529,15 @@ func compressXPRESS(src []byte) []byte {
 // The returned slice aliases st.bw.out and remains valid until st is reused or returned.
 func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
 	n := len(src)
-	if n < 16 {
+	if n <= xpressTableBytes+4 {
 		return nil
 	}
 
-	tokens := st.tokens[:0]
+	if cap(st.tokens) < n {
+		st.tokens = make([]xpressToken, n)
+	}
+	tokBuf := st.tokens[:n]
+	tokIdx := 0
 	clear(st.freq[:])
 	freq := &st.freq
 
@@ -545,62 +549,86 @@ func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
 	st.base += n
 	head := &st.head
 
+	hashLimit := n - 4
 	pos := 0
-	for pos < n {
-		bestLen := 0
-		bestOff := 0
-		if pos+3 <= n {
-			h := xpressHash3(src[pos:])
-			prev := int(head[h]) - base
-			head[h] = int32(base + pos)
-			if prev >= 0 && prev < pos && pos-prev <= 65535 &&
-				src[prev] == src[pos] && src[prev+1] == src[pos+1] && src[prev+2] == src[pos+2] {
-				maxM := min(n-pos, 260)
-				cSlice := src[prev : prev+maxM]
-				pSlice := src[pos : pos+maxM]
-				m := 3
-				for m+8 <= maxM {
-					diff := binary.LittleEndian.Uint64(cSlice[m:]) ^ binary.LittleEndian.Uint64(pSlice[m:])
-					if diff != 0 {
-						m += bits.TrailingZeros64(diff) >> 3
-						goto matchLenDone
-					}
-					m += 8
-				}
-				for m < maxM && cSlice[m] == pSlice[m] {
-					m++
-				}
-			matchLenDone:
-				bestLen = m
-				bestOff = pos - prev
-			}
-		}
+	miss := 0
+	for pos <= hashLimit {
+		tag := binary.LittleEndian.Uint32(src[pos:]) & 0xffffff
+		h := ((tag * 0x1e35a7bd) >> 16) & 0xffff
+		prev := int(head[h]) - base
+		head[h] = int32(base + pos)
 
-		if bestLen >= 3 {
+		if prev >= 0 && pos-prev <= 65535 && (binary.LittleEndian.Uint32(src[prev:])&0xffffff) == tag {
+			maxM := min(n-pos, 260)
+			cSlice := src[prev : prev+maxM]
+			pSlice := src[pos : pos+maxM]
+			m := 3
+			for m+8 <= maxM {
+				diff := binary.LittleEndian.Uint64(cSlice[m:]) ^ binary.LittleEndian.Uint64(pSlice[m:])
+				if diff != 0 {
+					m += bits.TrailingZeros64(diff) >> 3
+					goto matchLenDone
+				}
+				m += 8
+			}
+			for m < maxM && cSlice[m] == pSlice[m] {
+				m++
+			}
+		matchLenDone:
+			bestOff := pos - prev
 			offBits := bitsFloorLog2(bestOff)
-			lenCode := min(bestLen-3, 15)
+			lenCode := min(m-3, 15)
 			sym := 256 + (offBits << 4) + lenCode
-			tokens = append(tokens, xpressToken{
+			tokBuf[tokIdx] = xpressToken{
 				sym:     uint16(sym),
-				length:  uint16(bestLen),
+				length:  uint16(m),
 				offset:  uint16(bestOff),
 				offBits: uint8(offBits),
 				isMatch: true,
-			})
-			freq[sym]++
-			limit := min(pos+bestLen, n-2)
-			for k := pos + 1; k < limit; k++ {
-				hk := xpressHash3(src[k:])
-				head[hk] = int32(base + k)
 			}
-			pos += bestLen
-		} else {
+			tokIdx++
+			freq[sym]++
+
+			// Sparse hash update: index immediate next byte and match tail rather than every covered byte.
+			if m >= 4 && pos+1 <= hashLimit {
+				t1 := binary.LittleEndian.Uint32(src[pos+1:]) & 0xffffff
+				head[((t1*0x1e35a7bd)>>16)&0xffff] = int32(base + pos + 1)
+			}
+			if m >= 6 {
+				p2 := pos + m - 2
+				if p2 <= hashLimit {
+					t2 := binary.LittleEndian.Uint32(src[p2:]) & 0xffffff
+					head[((t2*0x1e35a7bd)>>16)&0xffff] = int32(base + p2)
+				}
+			}
+			pos += m
+			miss = 0
+			continue
+		}
+
+		// Adaptive literal stride accelerates incompressible runs without hurting repetitive data.
+		step := 1 + (miss >> 5)
+		if step > 16 {
+			step = 16
+		}
+		end := min(pos+step, n)
+		for pos < end {
 			b := src[pos]
-			tokens = append(tokens, xpressToken{sym: uint16(b)})
+			tokBuf[tokIdx] = xpressToken{sym: uint16(b)}
+			tokIdx++
 			freq[b]++
 			pos++
 		}
+		miss += step
 	}
+	for pos < n {
+		b := src[pos]
+		tokBuf[tokIdx] = xpressToken{sym: uint16(b)}
+		tokIdx++
+		freq[b]++
+		pos++
+	}
+	tokens := tokBuf[:tokIdx]
 	st.tokens = tokens
 
 	// Build bounded canonical Huffman lengths (<= 15 bits) from symbol frequencies.
@@ -608,11 +636,13 @@ func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
 	assignCanonicalCodesInto(&st.lengths, &st.codes)
 
 	bw := &st.bw
-	if cap(bw.out) < n+xpressTableBytes+64 {
-		bw.out = make([]byte, 0, max(n+xpressTableBytes+64, 36<<10))
+	needCap := max(n+xpressTableBytes+64, 36<<10)
+	if cap(bw.out) < needCap {
+		bw.out = make([]byte, 0, needCap)
 	}
 	bw.writeHeaderTable(st.lengths[:])
-	out := bw.out
+	outBuf := bw.out[:needCap]
+	outPos := len(bw.out)
 	word0 := bw.word0
 	word1 := bw.word1
 	var bitBuf uint32
@@ -625,11 +655,11 @@ func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
 		l := int(lengths[sym])
 		bitBuf |= codes[sym] << uint(32-bitCnt-l)
 		bitCnt += l
-		for bitCnt > 16 {
-			binary.LittleEndian.PutUint16(out[word0:word0+2], uint16(bitBuf>>16))
+		if bitCnt > 16 {
+			binary.LittleEndian.PutUint16(outBuf[word0:], uint16(bitBuf>>16))
 			word0 = word1
-			word1 = len(out)
-			out = append(out, 0, 0)
+			word1 = outPos
+			outPos += 2
 			bitBuf <<= 16
 			bitCnt -= 16
 		}
@@ -638,13 +668,18 @@ func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
 			if lenVal >= 15 {
 				extra := lenVal - 15
 				if extra < 0xff {
-					out = append(out, byte(extra))
+					outBuf[outPos] = byte(extra)
+					outPos++
 				} else if lenVal < 0x10000 {
-					out = append(out, 0xff)
-					out = binary.LittleEndian.AppendUint16(out, uint16(lenVal))
+					outBuf[outPos] = 0xff
+					binary.LittleEndian.PutUint16(outBuf[outPos+1:], uint16(lenVal))
+					outPos += 3
 				} else {
-					out = append(out, 0xff, 0, 0)
-					out = binary.LittleEndian.AppendUint32(out, uint32(lenVal))
+					outBuf[outPos] = 0xff
+					outBuf[outPos+1] = 0
+					outBuf[outPos+2] = 0
+					binary.LittleEndian.PutUint32(outBuf[outPos+3:], uint32(lenVal))
+					outPos += 7
 				}
 			}
 			if tk.offBits > 0 {
@@ -652,26 +687,27 @@ func compressXPRESSWithState(st *xpressEncodeState, src []byte) []byte {
 				low := uint32(tk.offset) - (uint32(1) << uint(ob))
 				bitBuf |= low << uint(32-bitCnt-ob)
 				bitCnt += ob
-				for bitCnt > 16 {
-					binary.LittleEndian.PutUint16(out[word0:word0+2], uint16(bitBuf>>16))
+				if bitCnt > 16 {
+					binary.LittleEndian.PutUint16(outBuf[word0:], uint16(bitBuf>>16))
 					word0 = word1
-					word1 = len(out)
-					out = append(out, 0, 0)
+					word1 = outPos
+					outPos += 2
 					bitBuf <<= 16
 					bitCnt -= 16
 				}
 			}
 		}
-		if len(out) >= n {
-			bw.out = out
+		if outPos >= n {
+			bw.out = outBuf[:outPos]
 			return nil
 		}
 	}
 
-	binary.LittleEndian.PutUint16(out[word0:word0+2], uint16(bitBuf>>16))
-	binary.LittleEndian.PutUint16(out[word1:word1+2], uint16(bitBuf&0xffff))
+	binary.LittleEndian.PutUint16(outBuf[word0:], uint16(bitBuf>>16))
+	binary.LittleEndian.PutUint16(outBuf[word1:], uint16(bitBuf&0xffff))
+	out := outBuf[:outPos]
 	bw.out = out
-	if len(out) >= n {
+	if outPos >= n {
 		return nil
 	}
 	return out
