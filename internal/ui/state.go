@@ -119,9 +119,10 @@ type NativeDialogHooks struct {
 
 // Workbench composes domain controllers, reactive signals, panel layout managers, and native dialog hooks.
 type Workbench struct {
-	Session *engine.Session
-	MainWin *mygo.Window
-	UICtx   *ui.Context
+	Session    *engine.Session
+	MainWin    *mygo.Window
+	UICtx      *ui.Context
+	postUIHook func(func())
 
 	ThemeMgr   *theme.Manager
 	ZoomCtrl   *zoom.Controller
@@ -606,6 +607,8 @@ func (wb *Workbench) installDefaultNativePickers() {
 func (wb *Workbench) postUI(fn func()) {
 	if wb.UICtx != nil {
 		wb.UICtx.Post(fn)
+	} else if wb.postUIHook != nil {
+		wb.postUIHook(fn)
 	} else {
 		fn()
 	}

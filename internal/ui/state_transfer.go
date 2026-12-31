@@ -403,10 +403,12 @@ func (wb *Workbench) CancelActiveTransfer() {
 	if cancel != nil {
 		cancel()
 	}
-	if wb.TransferActive != nil {
-		wb.TransferActive.Set(false)
-		wb.TransferMinimized.Set(false)
-	}
+	wb.postUI(func() {
+		if wb.TransferActive != nil {
+			wb.TransferActive.Set(false)
+			wb.TransferMinimized.Set(false)
+		}
+	})
 }
 
 func formatTransferETA(sec int64, fallback string) string {

@@ -50,7 +50,15 @@ func runExtract(ctx context.Context, args []string, defaultFlat bool, stdout, st
 		return 1
 	}
 
+	if *strip < 0 {
+		fmt.Fprintf(stderr, "packvector extract: invalid -strip value %d (must be >= 0)\n", *strip)
+		return 2
+	}
 	policy := security.ParseConflictPolicy(*overwrite)
+	if strings.TrimSpace(*overwrite) != "" && policy == security.ConflictPolicyDefault {
+		fmt.Fprintf(stderr, "packvector extract: unknown -overwrite policy %q\n", *overwrite)
+		return 2
+	}
 	fastOverwrite := policy == security.ConflictPolicyOverwriteAll || policy == security.ConflictPolicyDefault
 
 	incPats := splitFilterPatterns(*inc)

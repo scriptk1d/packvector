@@ -74,6 +74,9 @@ type sourceFileItem struct {
 // When the target writer implements vfs.BatchArchiveWriter (such as multi-core parallel ZIP compression),
 // regular files are compressed concurrently across CPU cores.
 func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
+	if err := ctx.Err(); err != nil {
+		return PackResult{}, err
+	}
 	if len(job.Inputs) == 0 {
 		return PackResult{}, fmt.Errorf("engine/pack: at least one input path is required")
 	}
@@ -251,6 +254,12 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = aw.Close()
+		_ = rawOut.Close()
+		removePartial()
+		return PackResult{}, err
+	}
 	if err := aw.Close(); err != nil {
 		_ = rawOut.Close()
 		removePartial()
