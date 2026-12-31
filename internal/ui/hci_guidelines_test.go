@@ -5,6 +5,7 @@ package ui
 
 import (
 	"archive/zip"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,9 +41,13 @@ func createHCITestZip(t *testing.T) string {
 
 func TestHCIGuidelinesUI1ToUI6(t *testing.T) {
 	zipPath := createHCITestZip(t)
-	wb := NewWorkbench(zipPath, ViewBrowser)
+	wb := NewWorkbench("", ViewBrowser)
 	wb.ToastTTL = 0
 	defer wb.Close()
+	if err := wb.Session.OpenRootFile(context.Background(), zipPath, nil); err != nil {
+		t.Fatalf("open test zip: %v", err)
+	}
+	wb.ArchiveEpoch.Set(wb.ArchiveEpoch.Peek() + 1)
 	wb.Language.Set(i18n.LangEN)
 
 	tester := ui.NewTester(wb.RenderRootView, 1280, 820)
