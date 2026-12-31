@@ -32,7 +32,7 @@ func init() {
 type Driver struct{}
 
 func (Driver) ID() string           { return "rar" }
-func (Driver) Extensions() []string { return []string{".rar"} }
+func (Driver) Extensions() []string { return []string{".rar", ".cbr"} }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 8 && bytes.Equal(p.Header[:8], rar5Magic) {

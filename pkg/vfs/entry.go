@@ -122,9 +122,9 @@ type EntryHeader struct {
 var nestedExtensions = []string{
 	".zip", ".tar", ".tgz", ".tzst", ".txz", ".tbz2",
 	".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar.lz4", ".tar.br",
-	".7z", ".rar", ".deb", ".rpm", ".ar", ".cpio", ".whl", ".jar", ".apk", ".crx", ".vsix", ".epub",
+	".7z", ".rar", ".deb", ".rpm", ".ar", ".cpio", ".whl", ".jar", ".war", ".ear", ".apk", ".aab", ".crx", ".vsix", ".epub", ".cbz", ".cbr", ".cb7",
 	".iso", ".udf", ".hfs", ".hfsx", ".squashfs", ".sqfs", ".sfs", ".appimage",
-	".cab", ".xar", ".pkg", ".img", ".simg", ".vhd", ".vhdx", ".qcow2", ".vmdk", ".vdi", ".dmg", ".asar", ".cramfs", ".romfs", ".lzo", ".tzo",
+	".cab", ".xar", ".pkg", ".img", ".simg", ".vhd", ".vhdx", ".qcow2", ".vmdk", ".vdi", ".dmg", ".asar", ".vpk", ".pak", ".cramfs", ".romfs", ".lzo", ".tzo",
 	".fat", ".vfat", ".ima", ".exfat", ".ntfs", ".ext4", ".ext3", ".ext2", ".erofs",
 	".msi", ".msp", ".msg", ".wim", ".swm", ".lzh", ".lha", ".arj", ".pbzx",
 	".gz", ".zst", ".xz", ".lzma", ".lz4", ".bz2", ".br", ".z",

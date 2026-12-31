@@ -152,7 +152,7 @@ type Driver struct{}
 
 func (Driver) ID() string { return "7z" }
 
-func (Driver) Extensions() []string { return []string{".7z", ".7z.001"} }
+func (Driver) Extensions() []string { return []string{".7z", ".7z.001", ".cb7"} }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= 6 && bytes.Equal(p.Header[:6], sevenzMagic) {

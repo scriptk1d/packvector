@@ -276,6 +276,8 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchSuiteOptions) (BenchSuiteR
 		{BenchCatContainer, ".arj (Method 1)", "ARJ LZ77 Huffman", "arj", "", "b.arj", vfs.WriteOptions{Level: 5}, true},
 		{BenchCatContainer, ".cfb (Compound)", "OLE2 structured storage", "cfb", "", "b.cfb", vfs.WriteOptions{}, false},
 		{BenchCatContainer, ".asar (App Archive)", "Pickle JSON + SHA-256", "asar", "", "b.asar", vfs.WriteOptions{}, false},
+		{BenchCatContainer, ".vpk (Valve VPK v2)", "VPK v2 tree + CRC-32", "vpk", "", "b.vpk", vfs.WriteOptions{}, false},
+		{BenchCatContainer, ".pak (Quake PACK)", "id Tech PACK table", "pak", "", "b.pak", vfs.WriteOptions{}, false},
 		// Writable filesystem & disk images
 		{BenchCatFilesystem, ".squashfs (Zstd)", "4K-128K block SquashFS", "squashfs", "zstd", "b_zst.squashfs", vfs.WriteOptions{CodecID: "zstd", Level: 3}, false},
 		{BenchCatFilesystem, ".squashfs (Gzip)", "gzip SquashFS", "squashfs", "gzip", "b_gz.squashfs", vfs.WriteOptions{CodecID: "gzip", Level: 5}, false},

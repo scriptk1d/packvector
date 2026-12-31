@@ -18,7 +18,7 @@ import (
 func TestRARDriverProbeHeaderConversionAndErrors(t *testing.T) {
 	ctx := context.Background()
 	drv := Driver{}
-	if drv.ID() != "rar" || len(drv.Extensions()) != 1 || drv.Extensions()[0] != ".rar" {
+	if drv.ID() != "rar" || len(drv.Extensions()) != 2 || drv.Extensions()[0] != ".rar" || drv.Extensions()[1] != ".cbr" {
 		t.Fatalf("unexpected RAR driver metadata: id=%q exts=%v", drv.ID(), drv.Extensions())
 	}
 	if _, writable := drv.WriterCaps(); writable {

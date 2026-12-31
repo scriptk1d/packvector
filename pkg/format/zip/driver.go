@@ -194,7 +194,7 @@ type Driver struct{}
 func (Driver) ID() string { return "zip" }
 
 func (Driver) Extensions() []string {
-	return []string{".zip", ".jar", ".whl", ".apk", ".ipa", ".xpi", ".nupkg", ".crx", ".vsix", ".epub"}
+	return []string{".zip", ".jar", ".war", ".ear", ".whl", ".apk", ".aab", ".ipa", ".xpi", ".nupkg", ".crx", ".vsix", ".epub", ".cbz", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}
 }
 
 func (d Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
