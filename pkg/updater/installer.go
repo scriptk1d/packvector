@@ -9,6 +9,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -871,8 +874,23 @@ func writeLimitedFile(dstPath string, src io.Reader, perm os.FileMode) error {
 // ParseSHA256SumsRaw exposes raw sha256 map lookup helper alongside ParseSHA256Sums.
 func VerifyLocalFileAgainstSHA256(localPath string, manifestText string) (bool, error) {
 	sums := nupdater.ParseSHA256Manifest(manifestText)
-	if _, ok := sums[filepath.Base(localPath)]; !ok {
+	expected, ok := sums[filepath.Base(localPath)]
+	if !ok {
 		return false, nil
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false, err
+	}
+	gotHex := hex.EncodeToString(h.Sum(nil))
+	wantHex := strings.ToLower(strings.TrimSpace(expected))
+	if len(gotHex) != len(wantHex) || subtle.ConstantTimeCompare([]byte(gotHex), []byte(wantHex)) != 1 {
+		return false, fmt.Errorf("updater: sha256 mismatch for %s", filepath.Base(localPath))
 	}
 	return true, nil
 }
