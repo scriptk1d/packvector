@@ -103,6 +103,7 @@ func TestCaptureAllScreens(t *testing.T) {
 	demoArc := buildDemoArchive(t, tmpDir)
 
 	wb := pvui.NewWorkbench("", pvui.ViewBrowser)
+	defer wb.Close()
 	wb.ToastTTL = 0
 	defer wb.Close()
 	wb.Language.Set(lang)

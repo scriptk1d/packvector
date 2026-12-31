@@ -41,6 +41,8 @@ func createHCITestZip(t *testing.T) string {
 func TestHCIGuidelinesUI1ToUI6(t *testing.T) {
 	zipPath := createHCITestZip(t)
 	wb := NewWorkbench(zipPath, ViewBrowser)
+	wb.ToastTTL = 0
+	defer wb.Close()
 	wb.Language.Set(i18n.LangEN)
 
 	tester := ui.NewTester(wb.RenderRootView, 1280, 820)
