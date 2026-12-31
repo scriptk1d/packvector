@@ -43,12 +43,9 @@ var (
 		},
 	}
 
-	zstdEncFastPool = sync.Pool{
-		New: func() any {
-			enc, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-			return enc
-		},
-	}
+	zstdBlockEncOnce [3]sync.Once
+	zstdBlockEnc     [3]*zstd.Encoder
+	zstdBlockEncErr  [3]error
 
 	flateDecPool  sync.Pool
 	flateEncPools [10]sync.Pool
@@ -56,6 +53,32 @@ var (
 
 type pooledFlateReader struct {
 	rc io.ReadCloser
+}
+
+func getZipZstdBlockEncoder(level int) (*zstd.Encoder, error) {
+	tier := 1
+	encLvl := zstd.SpeedDefault
+	winSize := 1 << 20
+	if level >= 7 {
+		tier = 2
+		encLvl = zstd.SpeedBetterCompression
+		winSize = 4 << 20
+	} else if level > 0 && level <= 2 {
+		tier = 0
+		encLvl = zstd.SpeedFastest
+		winSize = 512 << 10
+	}
+	zstdBlockEncOnce[tier].Do(func() {
+		workers := min(max(runtime.GOMAXPROCS(0), 1), 32)
+		zstdBlockEnc[tier], zstdBlockEncErr[tier] = zstd.NewWriter(
+			nil,
+			zstd.WithEncoderLevel(encLvl),
+			zstd.WithEncoderConcurrency(workers),
+			zstd.WithLowerEncoderMem(true),
+			zstd.WithWindowSize(winSize),
+		)
+	})
+	return zstdBlockEnc[tier], zstdBlockEncErr[tier]
 }
 
 func acquireFlateReader(r io.Reader) io.ReadCloser {
@@ -154,7 +177,7 @@ func init() {
 		return newZipPPMdReader(r, -1)
 	})
 	kpzip.RegisterCompressor(MethodZstd, func(w io.Writer) (io.WriteCloser, error) {
-		return zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
+		return newZipCodecWriter(w, MethodZstd, 5, 1)
 	})
 	vfs.Register(Driver{})
 }
@@ -1070,55 +1093,15 @@ func (w *archiveWriter) compressBatchItem(ctx context.Context, it vfs.BatchItem)
 
 		switch chosenMethod {
 		case MethodZstd:
-			var enc *zstd.Encoder
-			if w.level >= 3 && w.level <= 6 {
-				enc, _ = zstdEncFastPool.Get().(*zstd.Encoder)
+			enc, err := getZipZstdBlockEncoder(w.level)
+			if err != nil {
+				compBuf.Reset()
+				zipCompBufPool.Put(compBuf)
+				releaseZipBatchSlab(rawPtr, rawBucket)
+				return compressedBatchSlot{item: it, err: err}
 			}
-			if enc != nil {
-				enc.Reset(compBuf)
-				_, wErr := enc.Write(rawBytes)
-				cErr := enc.Close()
-				zstdEncFastPool.Put(enc)
-				if wErr != nil {
-					compBuf.Reset()
-					zipCompBufPool.Put(compBuf)
-					releaseZipBatchSlab(rawPtr, rawBucket)
-					return compressedBatchSlot{item: it, err: wErr}
-				}
-				if cErr != nil {
-					compBuf.Reset()
-					zipCompBufPool.Put(compBuf)
-					releaseZipBatchSlab(rawPtr, rawBucket)
-					return compressedBatchSlot{item: it, err: cErr}
-				}
-			} else {
-				encLvl := zstd.SpeedDefault
-				if w.level >= 7 {
-					encLvl = zstd.SpeedBetterCompression
-				} else if w.level > 0 && w.level <= 2 {
-					encLvl = zstd.SpeedFastest
-				}
-				zw, err := zstd.NewWriter(compBuf, zstd.WithEncoderLevel(encLvl), zstd.WithEncoderConcurrency(1))
-				if err != nil {
-					compBuf.Reset()
-					zipCompBufPool.Put(compBuf)
-					releaseZipBatchSlab(rawPtr, rawBucket)
-					return compressedBatchSlot{item: it, err: err}
-				}
-				if _, err := zw.Write(rawBytes); err != nil {
-					_ = zw.Close()
-					compBuf.Reset()
-					zipCompBufPool.Put(compBuf)
-					releaseZipBatchSlab(rawPtr, rawBucket)
-					return compressedBatchSlot{item: it, err: err}
-				}
-				if err := zw.Close(); err != nil {
-					compBuf.Reset()
-					zipCompBufPool.Put(compBuf)
-					releaseZipBatchSlab(rawPtr, rawBucket)
-					return compressedBatchSlot{item: it, err: err}
-				}
-			}
+			encoded := enc.EncodeAll(rawBytes, compBuf.AvailableBuffer())
+			_, _ = compBuf.Write(encoded)
 
 		case MethodBZip2, MethodLZMA, MethodXZ:
 			cw, err := newZipCodecWriter(compBuf, chosenMethod, w.level, 1)

@@ -656,11 +656,14 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchSuiteOptions) (BenchSuiteR
 		low, high := simd.BuildGF256Tables(0x53)
 		dst := make([]byte, blk)
 		src := make([]byte, blk)
+		zeroBuf := make([]byte, blk)
+		asciiBuf := make([]byte, blk)
 		for i := range src {
 			src[i] = byte(i*37 + 13)
 			if i%97 == 0 {
 				src[i] = '\n'
 			}
+			asciiBuf[i] = byte(32 + (i % 95))
 		}
 		var hist [256]uint64
 		nlOff := make([]int, 0, 1024)
@@ -690,8 +693,8 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchSuiteOptions) (BenchSuiteR
 		runSIMD("SIMD ByteHistogram256", "256-bin entropy stats", func() { simd.ByteHistogram256(src, &hist) })
 		runSIMD("SIMD ShannonEntropy", "histogram + log2", func() { _ = simd.ShannonEntropy(src) })
 		runSIMD("SIMD CountByte", "newline/sentinel count", func() { _ = simd.CountByte(src, '\n') })
-		runSIMD("SIMD IsAllZero", "sparse hole detect", func() { _ = simd.IsAllZero(dst) })
-		runSIMD("SIMD IsValidASCII", "charset prefilter", func() { _ = simd.IsValidASCII(src) })
+		runSIMD("SIMD IsAllZero", "sparse hole detect", func() { _ = simd.IsAllZero(zeroBuf) })
+		runSIMD("SIMD IsValidASCII", "charset prefilter", func() { _ = simd.IsValidASCII(asciiBuf) })
 		runSIMD("SIMD IndexNewlines", "text preview indexer", func() { nlOff = simd.IndexNewlines(src, nlOff[:0], 0) })
 	}
 
