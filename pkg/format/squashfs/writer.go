@@ -115,7 +115,13 @@ func acquireSqfsZstdEncoder(level int) (*zstd.Encoder, error) {
 			return enc, nil
 		}
 	}
-	return zstd.NewWriter(nil, zstd.WithEncoderLevel(sqfsZstdLevel(level)), zstd.WithEncoderConcurrency(1))
+	return zstd.NewWriter(
+		nil,
+		zstd.WithEncoderLevel(sqfsZstdLevel(level)),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithLowerEncoderMem(true),
+		zstd.WithWindowSize(int(sqfsDefaultBlockSize)),
+	)
 }
 
 func releaseSqfsZstdEncoder(enc *zstd.Encoder, level int) {

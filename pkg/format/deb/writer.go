@@ -86,6 +86,7 @@ func newDebWriter(ctx context.Context, w io.Writer, opts vfs.WriteOptions) (vfs.
 		CodecID:     tarCodec,
 		Level:       level,
 		Concurrency: 1,
+		SizeHint:    8 << 10,
 	}
 
 	dw := &debWriter{

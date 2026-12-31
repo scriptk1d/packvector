@@ -17,7 +17,7 @@ import (
 const (
 	pbzip2BlockSize        = 900 * 1000
 	maxParallelBzip2Window = 16
-	maxParallelBzip2Dec    = 8
+	maxParallelBzip2Dec    = 16
 )
 
 var (
@@ -188,7 +188,7 @@ func (Driver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, error)
 		}
 		return &pooledBzip2Writer{bw: bw, level: lvl}, nil
 	}
-	return newParallelBzip2Writer(w, workers, lvl), nil
+	return newParallelBzip2Writer(w, workers, lvl, opts.SizeHint), nil
 }
 
 type bz2ChunkResult struct {
@@ -245,12 +245,20 @@ func bzip2LevelBlockSize(level int) int {
 	return level * 100000
 }
 
-func newParallelBzip2Writer(dst io.Writer, workers, level int) *parallelBzip2Writer {
+func newParallelBzip2Writer(dst io.Writer, workers, level int, sizeHint int64) *parallelBzip2Writer {
+	effLevel := level
+	if sizeHint > 0 && workers > 1 {
+		targetBlocks := int64(min(workers, 8))
+		if int64(effLevel*100000)*targetBlocks > sizeHint {
+			wantLevel := int((sizeHint + targetBlocks*100000 - 1) / (targetBlocks * 100000))
+			effLevel = min(max(wantLevel, dsbz2.BestSpeed), level)
+		}
+	}
 	return &parallelBzip2Writer{
 		dst:       dst,
 		workers:   workers,
-		level:     level,
-		blockSize: bzip2LevelBlockSize(level),
+		level:     effLevel,
+		blockSize: bzip2LevelBlockSize(effLevel),
 		curPtr:    getBZ2RawChunk(),
 	}
 }

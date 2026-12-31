@@ -180,6 +180,14 @@ func (XZDriver) NewWriter(w io.Writer, opts codec.Options) (io.WriteCloser, erro
 	if opts.Level > 0 && opts.Level <= 3 {
 		blockSize = 256 << 10
 	}
+	if workers > 1 && opts.SizeHint > 0 {
+		targetBlocks := int64(min(workers, 8))
+		if int64(blockSize)*targetBlocks > opts.SizeHint {
+			want := int((opts.SizeHint + targetBlocks - 1) / targetBlocks)
+			want = ((want + (64 << 10) - 1) / (64 << 10)) * (64 << 10)
+			blockSize = min(max(want, 128<<10), blockSize)
+		}
+	}
 	return newFastXZWriter(w, workers, blockSize, blockSize, opts.Level), nil
 }
 

@@ -142,6 +142,18 @@ func lzipLevelParams(opts codec.Options) (level int, dictCap int, chunkSize int)
 		chunkSize = 8 << 20
 	}
 
+	workers := normalizeConcurrency(opts.Concurrency)
+	if workers > 1 && opts.SizeHint > 0 {
+		targetMembers := int64(min(workers, 8))
+		if int64(chunkSize)*targetMembers > opts.SizeHint {
+			want := int((opts.SizeHint + targetMembers - 1) / targetMembers)
+			want = ((want + (64 << 10) - 1) / (64 << 10)) * (64 << 10)
+			chunkSize = min(max(want, 128<<10), chunkSize)
+		}
+	}
+	if dictCap > chunkSize {
+		dictCap = max(chunkSize, int(lzipMinDictSize))
+	}
 	if opts.SizeHint > 0 && opts.SizeHint < int64(dictCap) {
 		dictCap = max(int(opts.SizeHint), int(lzipMinDictSize))
 	}
