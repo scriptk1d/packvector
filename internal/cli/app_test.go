@@ -24,6 +24,7 @@ import (
 	_ "github.com/scriptk1d/packvector/pkg/format/asar"
 	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"
+	_ "github.com/scriptk1d/packvector/pkg/format/cramfs"
 	_ "github.com/scriptk1d/packvector/pkg/format/deb"
 	_ "github.com/scriptk1d/packvector/pkg/format/erofs"
 	_ "github.com/scriptk1d/packvector/pkg/format/exfat"

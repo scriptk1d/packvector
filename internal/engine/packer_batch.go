@@ -153,6 +153,8 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 			return ".tar.bz2"
 		case "lz4":
 			return ".tar.lz4"
+		case "lzo":
+			return ".tar.lzo"
 		case "brotli", "br":
 			return ".tar.br"
 		case "s2":
@@ -194,6 +196,8 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 		return ".squashfs"
 	case "erofs":
 		return ".erofs"
+	case "cramfs":
+		return ".cramfs"
 	case "ext4":
 		return ".ext4"
 	case "fat", "vfat":

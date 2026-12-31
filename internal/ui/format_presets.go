@@ -29,10 +29,12 @@ var extendedFormatSegmentOptions = []input.SegmentOption{
 	{Key: "asar", Label: ".asar"},
 	{Key: "tar.Z", Label: ".tar.Z"},
 	{Key: "tar.lz", Label: ".tar.lz"},
+	{Key: "tar.lzo", Label: ".tar.lzo"},
 	{Key: "iso", Label: ".iso"},
 	{Key: "udf", Label: ".udf"},
 	{Key: "squashfs", Label: ".squashfs"},
 	{Key: "erofs", Label: ".erofs"},
+	{Key: "cramfs", Label: ".cramfs"},
 	{Key: "ext4", Label: ".ext4"},
 	{Key: "fat", Label: ".fat"},
 	{Key: "exfat", Label: ".exfat"},
@@ -59,6 +61,8 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"tar", "compress", ".tar.Z", false, false}
 	case "tar.lz":
 		spec = packFormatSpec{"tar", "lzip", ".tar.lz", false, false}
+	case "tar.lzo":
+		spec = packFormatSpec{"tar", "lzo", ".tar.lzo", false, false}
 	case "deb":
 		spec = packFormatSpec{"deb", "zstd", ".deb", true, false}
 	case "rpm":
@@ -85,6 +89,8 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"squashfs", "gzip", ".squashfs", true, false}
 	case "erofs":
 		spec = packFormatSpec{"erofs", "", ".erofs", false, true}
+	case "cramfs":
+		spec = packFormatSpec{"cramfs", "", ".cramfs", false, true}
 	case "ext4":
 		spec = packFormatSpec{"ext4", "", ".ext4", false, true}
 	case "fat":

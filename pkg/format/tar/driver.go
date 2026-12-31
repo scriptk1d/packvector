@@ -59,6 +59,8 @@ var tarCompoundExts = []struct {
 	{".tbz2", "bzip2"},
 	{".tbz", "bzip2"},
 	{".tar.lz4", "lz4"},
+	{".tar.lzo", "lzo"},
+	{".tzo", "lzo"},
 	{".tar.br", "brotli"},
 	{".tar.s2", "s2"},
 	{".tar.sz", "s2"},

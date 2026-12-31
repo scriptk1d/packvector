@@ -124,7 +124,7 @@ var nestedExtensions = []string{
 	".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar.lz4", ".tar.br",
 	".7z", ".rar", ".deb", ".rpm", ".ar", ".cpio", ".whl", ".jar", ".apk",
 	".iso", ".udf", ".hfs", ".hfsx", ".squashfs", ".sqfs", ".sfs", ".appimage",
-	".cab", ".xar", ".pkg", ".img", ".simg", ".vhd", ".vhdx", ".qcow2", ".vmdk", ".vdi", ".dmg", ".asar",
+	".cab", ".xar", ".pkg", ".img", ".simg", ".vhd", ".vhdx", ".qcow2", ".vmdk", ".vdi", ".dmg", ".asar", ".cramfs", ".lzo", ".tzo",
 	".fat", ".vfat", ".ima", ".exfat", ".ntfs", ".ext4", ".ext3", ".ext2", ".erofs",
 	".msi", ".msp", ".msg", ".wim", ".swm", ".lzh", ".lha", ".arj", ".pbzx",
 	".gz", ".zst", ".xz", ".lzma", ".lz4", ".bz2", ".br", ".z",
