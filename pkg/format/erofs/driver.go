@@ -44,7 +44,9 @@ type Driver struct{}
 
 func (Driver) ID() string { return "erofs" }
 
-func (Driver) Extensions() []string { return []string{".erofs", ".img", ".simg", ".vhd", ".qcow2"} }
+func (Driver) Extensions() []string {
+	return []string{".erofs", ".img", ".simg", ".vhd", ".qcow2", ".vdi"}
+}
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
 	if len(p.Header) >= erofsSuperblockOff+84 && isValidEROFSSuperblock(p.Header[erofsSuperblockOff:]) {

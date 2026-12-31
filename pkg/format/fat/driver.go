@@ -43,7 +43,7 @@ type Driver struct{}
 func (Driver) ID() string { return "fat" }
 
 func (Driver) Extensions() []string {
-	return []string{".img", ".fat", ".vfat", ".ima", ".vhd", ".qcow2"}
+	return []string{".img", ".fat", ".vfat", ".ima", ".vhd", ".qcow2", ".vdi"}
 }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {

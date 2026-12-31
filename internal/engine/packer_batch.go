@@ -178,6 +178,8 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 		return ".cpio"
 	case "ar":
 		return ".ar"
+	case "asar":
+		return ".asar"
 	case "xar":
 		return ".xar"
 	case "deb", "ipk":

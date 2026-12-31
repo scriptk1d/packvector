@@ -316,6 +316,11 @@ func UnwrapDiskContainer(r io.ReaderAt, size int64, header []byte) (io.ReaderAt,
 			return vr, vSize, "vmdk"
 		}
 	}
+	if IsVDIHeader(header) {
+		if vr, vSize, err := OpenVDIReaderAt(r, size); err == nil && vSize > 0 {
+			return vr, vSize, "vdi"
+		}
+	}
 	if size >= 512 {
 		if vr, vSize, err := OpenVHDReaderAt(r, size); err == nil && vSize > 0 {
 			return vr, vSize, "vhd"

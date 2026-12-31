@@ -20,6 +20,7 @@ import (
 	// Register all pure-Go archive container drivers.
 	_ "github.com/scriptk1d/packvector/pkg/format/ar"
 	_ "github.com/scriptk1d/packvector/pkg/format/arj"
+	_ "github.com/scriptk1d/packvector/pkg/format/asar"
 	_ "github.com/scriptk1d/packvector/pkg/format/cab"
 	_ "github.com/scriptk1d/packvector/pkg/format/cfb"
 	_ "github.com/scriptk1d/packvector/pkg/format/cpio"

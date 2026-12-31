@@ -58,7 +58,7 @@ func checkLayerWritable(hintPath string, caps vfs.ReaderCaps, entries []vfs.Entr
 		return false, caps.FormatID, "self-extracting (SFX) archives cannot be modified in-place (use Convert / Encrypt)"
 	}
 	lowerHint := strings.ToLower(hintPath)
-	for _, wrappedExt := range []string{".vhd", ".vhdx", ".qcow2", ".vmdk", ".dmg", ".simg", ".appimage"} {
+	for _, wrappedExt := range []string{".vhd", ".vhdx", ".qcow2", ".vmdk", ".vdi", ".dmg", ".simg", ".appimage"} {
 		if strings.HasSuffix(lowerHint, wrappedExt) {
 			return false, caps.FormatID, fmt.Sprintf("wrapped %s disk/app container cannot be modified in-place (use Convert / Encrypt to export as a standalone archive or image)", strings.ToUpper(strings.TrimPrefix(wrappedExt, ".")))
 		}

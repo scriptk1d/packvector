@@ -47,7 +47,7 @@ type Driver struct{}
 func (Driver) ID() string { return "ntfs" }
 
 func (Driver) Extensions() []string {
-	return []string{".ntfs", ".img", ".vhd", ".qcow2", ".dmg"}
+	return []string{".ntfs", ".img", ".vhd", ".qcow2", ".vdi", ".dmg"}
 }
 
 func (Driver) Probe(_ context.Context, p vfs.ProbeContext) int {
