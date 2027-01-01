@@ -276,6 +276,8 @@ func RunBenchmarkSuite(ctx context.Context, opts BenchSuiteOptions) (BenchSuiteR
 		{BenchCatContainer, ".arj (Method 1)", "ARJ LZ77 Huffman", "arj", "", "b.arj", vfs.WriteOptions{Level: 5}, true},
 		{BenchCatContainer, ".cfb (Compound)", "OLE2 structured storage", "cfb", "", "b.cfb", vfs.WriteOptions{}, false},
 		{BenchCatContainer, ".asar (App Archive)", "Pickle JSON + SHA-256", "asar", "", "b.asar", vfs.WriteOptions{}, false},
+		{BenchCatContainer, ".big (EA BIGF)", "BIGF table + random access", "big", "", "b.big", vfs.WriteOptions{}, false},
+		{BenchCatContainer, ".bsa (Bethesda BSA)", "BSA v104 hash + zlib", "bsa", "", "b.bsa", vfs.WriteOptions{Level: 6}, true},
 		{BenchCatContainer, ".mar (Mozilla MAR1)", "MAR1 index + POSIX modes", "mar", "", "b.mar", vfs.WriteOptions{}, false},
 		{BenchCatContainer, ".pck (Godot PCK v2)", "GDPC v2 + parallel MD5", "pck", "", "b.pck", vfs.WriteOptions{}, false},
 		{BenchCatContainer, ".vpk (Valve VPK v2)", "VPK v2 tree + CRC-32", "vpk", "", "b.vpk", vfs.WriteOptions{}, false},

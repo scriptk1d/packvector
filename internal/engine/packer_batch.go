@@ -192,6 +192,10 @@ func inferPackExtension(formatID, codecID string, createSFX bool, sfxTarget stri
 		return ".arj"
 	case "cfb", "ole":
 		return ".cfb"
+	case "big":
+		return ".big"
+	case "bsa":
+		return ".bsa"
 	case "mar":
 		return ".mar"
 	case "pck":

@@ -27,6 +27,8 @@ var extendedFormatSegmentOptions = []input.SegmentOption{
 	{Key: "wim", Label: ".wim"},
 	{Key: "cfb", Label: ".cfb"},
 	{Key: "asar", Label: ".asar"},
+	{Key: "big", Label: ".big"},
+	{Key: "bsa", Label: ".bsa"},
 	{Key: "mar", Label: ".mar"},
 	{Key: "pck", Label: ".pck"},
 	{Key: "vpk", Label: ".vpk"},
@@ -88,6 +90,10 @@ func resolvePackFormatSpec(presetKey, overrideCodec string) packFormatSpec {
 		spec = packFormatSpec{"cfb", "", ".cfb", false, false}
 	case "asar":
 		spec = packFormatSpec{"asar", "", ".asar", false, false}
+	case "big":
+		spec = packFormatSpec{"big", "", ".big", false, false}
+	case "bsa":
+		spec = packFormatSpec{"bsa", "", ".bsa", false, false}
 	case "mar":
 		spec = packFormatSpec{"mar", "", ".mar", false, false}
 	case "pck":

@@ -73,6 +73,8 @@ func normalizePackFormatAndCodec(outputPath, explicitFormat string, opts vfs.Wri
 		{".sfx", "zip", out.CodecID},
 		{".ar", "ar", ""},
 		{".asar", "asar", ""},
+		{".big", "big", ""},
+		{".bsa", "bsa", ""},
 		{".mar", "mar", ""},
 		{".pck", "pck", ""},
 		{".vpk", "vpk", ""},
