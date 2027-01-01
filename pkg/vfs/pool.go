@@ -22,7 +22,8 @@ var (
 	}
 	largeBufPool = sync.Pool{
 		New: func() any {
-			b := make([]byte, LargeBufSize)
+			sz := max(CurrentIOBudget().LargeBufBytes, LargeBufSize)
+			b := make([]byte, sz)
 			return &b
 		},
 	}
@@ -45,15 +46,21 @@ func PutSmallBuf(b []byte) {
 
 // GetLargeBuf borrows a 1 MiB byte slice from the global pool.
 func GetLargeBuf() []byte {
+	sz := max(CurrentIOBudget().LargeBufBytes, LargeBufSize)
 	bp := largeBufPool.Get().(*[]byte)
-	return (*bp)[:LargeBufSize]
+	if cap(*bp) < sz {
+		b := make([]byte, sz)
+		return b
+	}
+	return (*bp)[:sz]
 }
 
-// PutLargeBuf returns a 1 MiB byte slice back to the global pool.
+// PutLargeBuf returns a RAM-adaptive large byte slice back to the global pool.
 func PutLargeBuf(b []byte) {
-	if cap(b) < LargeBufSize {
+	sz := max(CurrentIOBudget().LargeBufBytes, LargeBufSize)
+	if cap(b) < sz {
 		return
 	}
-	full := b[:LargeBufSize]
+	full := b[:sz]
 	largeBufPool.Put(&full)
 }

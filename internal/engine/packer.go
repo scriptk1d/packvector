@@ -173,7 +173,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 			if formatTarget == "zip" && !job.CreateSFX {
 				rawOut = f
 			} else {
-				rawOut = newBufferedFileWriteCloser(f, 1<<20)
+				rawOut = newBufferedFileWriteCloser(f, vfs.CurrentIOBudget().WriteBufBytes)
 			}
 			outputList = []string{job.OutputPath}
 		}
@@ -213,9 +213,14 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 						if oErr != nil {
 							return nil, oErr
 						}
-						if st, sErr := f.Stat(); sErr == nil && !st.Mode().IsRegular() {
-							_ = f.Close()
-							return nil, fmt.Errorf("input %q changed file type before packing", itemCopy.diskPath)
+						if st, sErr := f.Stat(); sErr == nil {
+							if !st.Mode().IsRegular() {
+								_ = f.Close()
+								return nil, fmt.Errorf("input %q changed file type before packing", itemCopy.diskPath)
+							}
+							if st.Size() >= 256<<10 {
+								vfs.AdviseSequential(f, 0, st.Size())
+							}
 						}
 						return f, nil
 					}

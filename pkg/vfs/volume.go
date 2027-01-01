@@ -290,9 +290,14 @@ func OpenLocalArchiveSource(filePath string) (*LocalArchiveSource, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	fastR, mErr := OpenFastReaderAt(f, st.Size())
+	if mErr != nil {
+		_ = f.Close()
+		return nil, mErr
+	}
 	return &LocalArchiveSource{
-		Reader:      f,
-		Closer:      f,
+		Reader:      fastR,
+		Closer:      fastR,
 		LogicalName: baseName,
 		DisplayName: baseName,
 		TotalSize:   st.Size(),
