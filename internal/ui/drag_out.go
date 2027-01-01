@@ -468,6 +468,23 @@ func (wb *Workbench) trackDragTempDir(dir string) {
 	wb.dragMu.Unlock()
 }
 
+func (wb *Workbench) isOwnDragTempPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	cleanP := filepath.Clean(p)
+	wb.dragMu.Lock()
+	dirs := append([]string(nil), wb.dragTempDirs...)
+	wb.dragMu.Unlock()
+	for _, d := range dirs {
+		cleanD := filepath.Clean(d)
+		if cleanP == cleanD || strings.HasPrefix(cleanP, cleanD+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (wb *Workbench) cleanupDragTempDirs() {
 	wb.closeAllTabsCleanup()
 	wb.dragMu.Lock()

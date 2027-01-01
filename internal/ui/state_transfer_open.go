@@ -290,7 +290,11 @@ func (wb *Workbench) HandleDroppedPaths(paths []string) {
 	var cleaned []string
 	for _, p := range paths {
 		if tp := strings.TrimSpace(p); tp != "" {
-			cleaned = append(cleaned, filepath.Clean(tp))
+			cp := filepath.Clean(tp)
+			if wb.isOwnDragTempPath(cp) {
+				continue
+			}
+			cleaned = append(cleaned, cp)
 		}
 	}
 	if len(cleaned) == 0 {

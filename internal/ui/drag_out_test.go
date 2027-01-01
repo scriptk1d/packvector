@@ -208,6 +208,12 @@ func TestDragOutPromisesStagingAndCleanup(t *testing.T) {
 		t.Fatalf("expected 2 staged files for duplicate basenames, got paths=%v err=%v", dupStaged, err)
 	}
 
+	// Releasing an outgoing drag back onto PackVector's own main window must be ignored (no self-drop loop).
+	wb.HandleDroppedPaths(staged)
+	if wb.DropChoiceModal.Peek() {
+		t.Fatal("expected HandleDroppedPaths to ignore PackVector's own drag-out staging paths")
+	}
+
 	// Parent navigation row must never produce drag data.
 	parentTD := wb.DragDataForRow(engine.EntryRow{Key: ui.ParentNavRowKey})
 	if files, _ := parentTD.Files(); len(files) != 0 {
