@@ -485,7 +485,7 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 		onProgress:          w.opts.OnProgress,
 	}
 
-	if entry.UncompressedSize >= 64<<10 {
+	if entry.UncompressedSize >= 64<<10 && (entry.CompressedSize <= 0 || entry.UncompressedSize <= entry.CompressedSize*8) {
 		_ = vfs.PreallocateFile(outFile, entry.UncompressedSize)
 	}
 	useLarge := entry.UncompressedSize >= 256<<10 || entry.UncompressedSize < 0

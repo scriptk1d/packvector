@@ -387,3 +387,107 @@ func BenchmarkSparseScan_SEEK_HOLE_vs_FullRead(b *testing.B) {
 		}
 	})
 }
+
+func TestSparseFileReaderAndOptimizedPackInput(t *testing.T) {
+	dir := t.TempDir()
+	sparsePath := filepath.Join(dir, "sparse_pack.img")
+	sf, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const totalSize = 4 << 20
+	if err := sf.Truncate(totalSize); err != nil {
+		t.Fatal(err)
+	}
+	headData := bytes.Repeat([]byte("H"), 64<<10)
+	midData := bytes.Repeat([]byte("M"), 64<<10)
+	if _, err := sf.WriteAt(headData, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sf.WriteAt(midData, 2<<20); err != nil {
+		t.Fatal(err)
+	}
+	_ = sf.Close()
+
+	// Verify OpenOptimizedPackInput streams byte-for-byte identically to os.ReadFile.
+	want, err := os.ReadFile(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := OpenOptimizedPackInput(sparsePath)
+	if err != nil {
+		t.Fatalf("OpenOptimizedPackInput: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll(OpenOptimizedPackInput): %v", err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(got) != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("SparseFileReader content mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
+	// Closing twice must be idempotent.
+	if err := rc.Close(); err != nil {
+		t.Fatalf("double Close: %v", err)
+	}
+}
+
+func BenchmarkSparseFileReader_vs_OSFileRead_32MiB(b *testing.B) {
+	dir := b.TempDir()
+	sparsePath := filepath.Join(dir, "sparse_stream32m.img")
+	sf, err := os.Create(sparsePath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const totalSize = 32 << 20
+	if err := sf.Truncate(totalSize); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := sf.WriteAt(bytes.Repeat([]byte("A"), 32<<10), 0); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := sf.WriteAt(bytes.Repeat([]byte("B"), 32<<10), 16<<20); err != nil {
+		b.Fatal(err)
+	}
+	_ = sf.Close()
+
+	b.Run("OSFile_Read_32MiB", func(b *testing.B) {
+		buf := make([]byte, 256<<10)
+		b.SetBytes(totalSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			f, err := os.Open(sparsePath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for {
+				_, err := f.Read(buf)
+				if err != nil {
+					break
+				}
+			}
+			_ = f.Close()
+		}
+	})
+
+	b.Run("SparseFileReader_32MiB", func(b *testing.B) {
+		buf := make([]byte, 256<<10)
+		b.SetBytes(totalSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rc, err := OpenOptimizedPackInput(sparsePath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for {
+				_, err := rc.Read(buf)
+				if err != nil {
+					break
+				}
+			}
+			_ = rc.Close()
+		}
+	})
+}

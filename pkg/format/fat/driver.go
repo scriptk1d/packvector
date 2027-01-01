@@ -242,8 +242,8 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	if fatStart+fatBytes > opts.Size || fatBytes > 256<<20 {
 		return nil, vfs.ErrCorruptArchive
 	}
-	fatTable := make([]byte, fatBytes)
-	if _, err := r.ReadAt(fatTable, fatStart); err != nil {
+	fatTable, err := vfs.ReadBytesZeroCopy(r, fatStart, fatBytes)
+	if err != nil {
 		return nil, err
 	}
 
@@ -275,8 +275,8 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		if fr.rootDirStart+fr.rootDirBytes > opts.Size {
 			return nil, vfs.ErrCorruptArchive
 		}
-		rootBuf := make([]byte, fr.rootDirBytes)
-		if _, err := r.ReadAt(rootBuf, fr.rootDirStart); err != nil {
+		rootBuf, err := vfs.ReadBytesZeroCopy(r, fr.rootDirStart, fr.rootDirBytes)
+		if err != nil {
 			return nil, err
 		}
 		if err := fr.parseDirBuffer("", rootBuf, 0, visited, opts.OnEntryIndexed); err != nil {

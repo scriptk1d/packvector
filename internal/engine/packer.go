@@ -6,6 +6,7 @@ package engine
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -209,20 +210,14 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 				var openFn func(context.Context) (io.ReadCloser, error)
 				if itemCopy.hdr.Mode.IsRegular() {
 					openFn = func(_ context.Context) (io.ReadCloser, error) {
-						f, oErr := os.Open(itemCopy.diskPath)
+						rc, oErr := vfs.OpenOptimizedPackInput(itemCopy.diskPath)
 						if oErr != nil {
-							return nil, oErr
-						}
-						if st, sErr := f.Stat(); sErr == nil {
-							if !st.Mode().IsRegular() {
-								_ = f.Close()
+							if errors.Is(oErr, os.ErrInvalid) {
 								return nil, fmt.Errorf("input %q changed file type before packing", itemCopy.diskPath)
 							}
-							if st.Size() >= 256<<10 {
-								vfs.AdviseSequential(f, 0, st.Size())
-							}
+							return nil, oErr
 						}
-						return f, nil
+						return rc, nil
 					}
 				}
 				select {
@@ -561,7 +556,7 @@ func writeSequentialPrefetched(
 			}
 			recycle()
 		} else if slot.item.hdr.Mode.IsRegular() {
-			sf, oErr := os.Open(slot.item.diskPath)
+			sf, oErr := vfs.OpenOptimizedPackInput(slot.item.diskPath)
 			if oErr != nil {
 				_ = ew.Close()
 				commitErr = oErr

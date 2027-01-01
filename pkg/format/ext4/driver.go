@@ -217,9 +217,8 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		avail := opts.Size - bgdTableOff
 		if wantBytes > 0 && wantBytes <= 64<<20 && avail >= 32 {
 			toRead := min(wantBytes, avail)
-			buf := make([]byte, toRead)
-			if n, err := r.ReadAt(buf, bgdTableOff); (err == nil || err == io.EOF) && n >= 32 {
-				bgdTable = buf[:n]
+			if buf, err := vfs.ReadBytesZeroCopy(r, bgdTableOff, toRead); err == nil && len(buf) >= 32 {
+				bgdTable = buf
 			}
 		}
 	}
