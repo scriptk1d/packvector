@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	kpzip "github.com/klauspost/compress/zip"
+
+	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
 const (
@@ -188,6 +190,34 @@ func (b *zipBufWriter) WriteString(s string) (int, error) {
 }
 
 func (b *zipBufWriter) ReadFromAt(src io.ReaderAt, off, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	if fr, ok := src.(vfs.FastReaderAt); ok {
+		if data, ok := fr.BytesAt(off, size); ok {
+			if size >= int64(len(b.slab.buf)) {
+				if err := b.Flush(); err != nil {
+					return err
+				}
+				const directChunk = 4 << 20
+				for len(data) > 0 {
+					take := min(len(data), directChunk)
+					nw, err := b.dst.Write(data[:take])
+					b.count += int64(nw)
+					if err != nil {
+						return err
+					}
+					if nw != take {
+						return io.ErrShortWrite
+					}
+					data = data[take:]
+				}
+				return nil
+			}
+			_, err := b.Write(data)
+			return err
+		}
+	}
 	rem := size
 	for rem > 0 {
 		avail := len(b.slab.buf) - b.n

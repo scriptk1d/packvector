@@ -5,6 +5,7 @@ package vfs
 
 import (
 	"io"
+	"os"
 	"sync"
 )
 
@@ -19,6 +20,12 @@ type IOBudget struct {
 	SpoolMemBytes   int64 // In-memory spool threshold before spilling to temp disk
 }
 
+// SparseExtent describes a contiguous non-hole data range within a sparse file.
+type SparseExtent struct {
+	Offset int64
+	Length int64
+}
+
 // FastReaderAt extends io.ReaderAt with lifecycle management and optional zero-copy slice access.
 type FastReaderAt interface {
 	io.ReaderAt
@@ -26,6 +33,118 @@ type FastReaderAt interface {
 	// BytesAt returns a zero-copy read-only slice for [off, off+length) when backed by a full memory mapping.
 	// Callers must NOT mutate the returned slice and must NOT retain it after Close().
 	BytesAt(off, length int64) ([]byte, bool)
+}
+
+// underlyingFileProvider is an optional interface implemented by file-backed readers.
+type underlyingFileProvider interface {
+	UnderlyingFile() *os.File
+}
+
+// ReadBytesZeroCopy returns a read-only byte slice for [off, off+length).
+// When r implements FastReaderAt and is backed by a full memory mapping, it returns a
+// zero-copy, zero-allocation slice directly into the mapped page cache. Otherwise it
+// allocates a buffer and reads via ReadAt. Callers must NOT mutate the returned slice.
+func ReadBytesZeroCopy(r io.ReaderAt, off, length int64) ([]byte, error) {
+	if length <= 0 {
+		return nil, nil
+	}
+	if fr, ok := r.(FastReaderAt); ok {
+		if data, ok := fr.BytesAt(off, length); ok {
+			return data, nil
+		}
+	}
+	buf := make([]byte, length)
+	n, err := r.ReadAt(buf, off)
+	if err != nil {
+		if err == io.EOF && int64(n) == length {
+			return buf, nil
+		}
+		return nil, err
+	}
+	if int64(n) < length {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return buf, nil
+}
+
+// FastCopySpan copies length bytes from src at offset off into dst using the fastest
+// available mechanism:
+//  1. Zero-copy mmap slice write (when src implements FastReaderAt with BytesAt)
+//  2. Kernel-space copy_file_range (when both src and dst are backed by *os.File on Linux)
+//  3. Pooled RAM-scaled streaming buffer fallback
+func FastCopySpan(dst io.Writer, src io.ReaderAt, off, length int64) (int64, error) {
+	if length <= 0 {
+		return 0, nil
+	}
+	if fr, ok := src.(FastReaderAt); ok {
+		if data, ok := fr.BytesAt(off, length); ok {
+			const writeChunk = 4 << 20
+			var total int64
+			for len(data) > 0 {
+				take := len(data)
+				if take > writeChunk {
+					take = writeChunk
+				}
+				nw, err := dst.Write(data[:take])
+				total += int64(nw)
+				if err != nil {
+					return total, err
+				}
+				if nw != take {
+					return total, io.ErrShortWrite
+				}
+				data = data[take:]
+			}
+			return total, nil
+		}
+	}
+	if dstFile, ok := dst.(*os.File); ok {
+		var srcFile *os.File
+		if f, ok := src.(*os.File); ok {
+			srcFile = f
+		} else if p, ok := src.(underlyingFileProvider); ok {
+			srcFile = p.UnderlyingFile()
+		}
+		if srcFile != nil {
+			if n, ok := CopyFileRangeAt(dstFile, srcFile, off, length); ok && n == length {
+				return n, nil
+			}
+		}
+	}
+
+	buf := GetLargeBuf()
+	defer PutLargeBuf(buf)
+	var total int64
+	rem := length
+	for rem > 0 {
+		toRead := len(buf)
+		if rem < int64(toRead) {
+			toRead = int(rem)
+		}
+		nr, rErr := src.ReadAt(buf[:toRead], off)
+		if nr > 0 {
+			nw, wErr := dst.Write(buf[:nr])
+			total += int64(nw)
+			if wErr != nil {
+				return total, wErr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+			off += int64(nr)
+			rem -= int64(nr)
+		}
+		if rErr != nil {
+			if rErr == io.EOF && rem == 0 {
+				break
+			}
+			return total, rErr
+		}
+		if nr == 0 {
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	return total, nil
 }
 
 // ComputeIOBudget derives conservative, high-throughput I/O budgets from total and available host RAM.

@@ -226,3 +226,164 @@ func BenchmarkReaderAt_OSFile_vs_FastMmap(b *testing.B) {
 		_ = acc
 	})
 }
+
+func TestReadBytesZeroCopyFastCopySpanAndSparseExtents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "span.bin")
+	payload := make([]byte, 512<<10)
+	for i := range payload {
+		payload[i] = byte((i*17 + 9) & 0xFF)
+	}
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr, err := OpenFastReaderAtWithBudget(f, int64(len(payload)), 4<<20, 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fr.Close()
+
+	// 1. ReadBytesZeroCopy on full mmap returns exact slice with zero error.
+	got, err := ReadBytesZeroCopy(fr, 4096, 8192)
+	if err != nil {
+		t.Fatalf("ReadBytesZeroCopy(mmap): %v", err)
+	}
+	if !bytes.Equal(got, payload[4096:4096+8192]) {
+		t.Fatalf("ReadBytesZeroCopy(mmap) mismatch")
+	}
+
+	// 2. ReadBytesZeroCopy fallback on *os.File also returns exact slice.
+	f2, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	got2, err := ReadBytesZeroCopy(f2, 4096, 8192)
+	if err != nil {
+		t.Fatalf("ReadBytesZeroCopy(os.File): %v", err)
+	}
+	if !bytes.Equal(got2, payload[4096:4096+8192]) {
+		t.Fatalf("ReadBytesZeroCopy(os.File) mismatch")
+	}
+
+	// 3. FastCopySpan on full mmap -> bytes.Buffer and on *os.File -> *os.File (CopyFileRangeAt).
+	var buf bytes.Buffer
+	n, err := FastCopySpan(&buf, fr, 12345, 100000)
+	if err != nil || n != 100000 || !bytes.Equal(buf.Bytes(), payload[12345:112345]) {
+		t.Fatalf("FastCopySpan(mmap): n=%d err=%v", n, err)
+	}
+
+	dstPath := filepath.Join(dir, "span_dst.bin")
+	dstF, err := os.Create(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := FastCopySpan(dstF, f2, 12345, 100000)
+	_ = dstF.Close()
+	if err != nil || n2 != 100000 {
+		t.Fatalf("FastCopySpan(os.File->os.File): n=%d err=%v", n2, err)
+	}
+	dstBytes, err := os.ReadFile(dstPath)
+	if err != nil || !bytes.Equal(dstBytes, payload[12345:112345]) {
+		t.Fatalf("FastCopySpan(os.File->os.File) content mismatch")
+	}
+
+	// 4. CloneFile / CloneFileRange must never panic or corrupt regardless of FS support.
+	cloneDst, err := os.Create(filepath.Join(dir, "clone.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = CloneFile(cloneDst, f2)
+	_ = CloneFileRange(cloneDst, f2, 0, 0, 4096)
+	_ = cloneDst.Close()
+
+	// 5. ScanSparseExtents on a sparse file with two data regions separated by a 4 MiB hole.
+	sparsePath := filepath.Join(dir, "sparse.img")
+	sf, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sparseTotal = 8 << 20
+	if err := sf.Truncate(sparseTotal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sf.WriteAt(bytes.Repeat([]byte("A"), 64<<10), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sf.WriteAt(bytes.Repeat([]byte("B"), 64<<10), 4<<20); err != nil {
+		t.Fatal(err)
+	}
+	if extents, ok := ScanSparseExtents(sf, sparseTotal); ok {
+		var dataBytes int64
+		for _, e := range extents {
+			dataBytes += e.Length
+		}
+		if len(extents) < 1 || dataBytes < 128<<10 || dataBytes >= sparseTotal {
+			t.Fatalf("unexpected sparse extents: %+v (dataBytes=%d)", extents, dataBytes)
+		}
+	}
+	_ = sf.Close()
+}
+
+func BenchmarkSparseScan_SEEK_HOLE_vs_FullRead(b *testing.B) {
+	dir := b.TempDir()
+	sparsePath := filepath.Join(dir, "sparse32m.img")
+	sf, err := os.Create(sparsePath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const totalSize = 32 << 20
+	if err := sf.Truncate(totalSize); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := sf.WriteAt(bytes.Repeat([]byte("X"), 32<<10), 0); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := sf.WriteAt(bytes.Repeat([]byte("Y"), 32<<10), 16<<20); err != nil {
+		b.Fatal(err)
+	}
+	defer sf.Close()
+
+	b.Run("FullSequentialRead_32MiB", func(b *testing.B) {
+		buf := make([]byte, 1<<20)
+		b.SetBytes(totalSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var off int64
+			for off < totalSize {
+				n, err := sf.ReadAt(buf, off)
+				off += int64(n)
+				if err != nil {
+					break
+				}
+			}
+		}
+	})
+
+	b.Run("ScanSparseExtents_SEEK_HOLE_32MiB", func(b *testing.B) {
+		buf := make([]byte, 64<<10)
+		b.SetBytes(totalSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			extents, ok := ScanSparseExtents(sf, totalSize)
+			if !ok {
+				b.Skip("SEEK_HOLE unsupported on this filesystem")
+			}
+			for _, e := range extents {
+				rem := e.Length
+				off := e.Offset
+				for rem > 0 {
+					take := int(min(rem, int64(len(buf))))
+					_, _ = sf.ReadAt(buf[:take], off)
+					off += int64(take)
+					rem -= int64(take)
+				}
+			}
+		}
+	})
+}

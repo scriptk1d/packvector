@@ -290,3 +290,7 @@ func (w *windowMmapReaderAt) Close() error {
 	}
 	return firstErr
 }
+
+func (r *fileFallbackReaderAt) UnderlyingFile() *os.File { return r.f }
+func (m *fullMmapReaderAt) UnderlyingFile() *os.File     { return m.f }
+func (w *windowMmapReaderAt) UnderlyingFile() *os.File   { return w.f }

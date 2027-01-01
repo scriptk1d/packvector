@@ -35,3 +35,15 @@ func PreallocateFile(_ *os.File, _ int64) error { return nil }
 
 // CopyFileRange falls back to user-space copy on Darwin.
 func CopyFileRange(_, _ *os.File, _ int64) (int64, bool) { return 0, false }
+
+// CopyFileRangeAt falls back to user-space copy on Darwin.
+func CopyFileRangeAt(_, _ *os.File, _, _ int64) (int64, bool) { return 0, false }
+
+// CloneFile is a no-op fallback on Darwin fd-level API.
+func CloneFile(_, _ *os.File) bool { return false }
+
+// CloneFileRange is a no-op fallback on Darwin.
+func CloneFileRange(_, _ *os.File, _, _, _ int64) bool { return false }
+
+// ScanSparseExtents falls back to full-file scanning on Darwin.
+func ScanSparseExtents(_ *os.File, _ int64) ([]SparseExtent, bool) { return nil, false }

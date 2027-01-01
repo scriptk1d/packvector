@@ -119,9 +119,11 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	if indexLen > bigMaxIndexSize {
 		return nil, vfs.ErrCorruptArchive
 	}
-	indexBuf := make([]byte, indexLen)
+	var indexBuf []byte
 	if indexLen > 0 {
-		if _, err := r.ReadAt(indexBuf, bigHeaderSize); err != nil {
+		var err error
+		indexBuf, err = vfs.ReadBytesZeroCopy(r, bigHeaderSize, indexLen)
+		if err != nil {
 			return nil, err
 		}
 	}

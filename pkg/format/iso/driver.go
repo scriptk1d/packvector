@@ -229,8 +229,8 @@ func directoryHasRockRidge(r io.ReaderAt, totalSize, blockSize int64, root dirRe
 	if off < 0 || readLen <= 0 {
 		return false
 	}
-	buf := make([]byte, readLen)
-	if _, err := r.ReadAt(buf, off); err != nil {
+	buf, err := vfs.ReadBytesZeroCopy(r, off, int64(readLen))
+	if err != nil {
 		return false
 	}
 	pos := 0
@@ -274,8 +274,8 @@ func (ir *isoReader) walkDir(
 		return nil
 	}
 
-	buf := make([]byte, avail)
-	if _, err := ir.r.ReadAt(buf, off); err != nil && err != io.EOF {
+	buf, err := vfs.ReadBytesZeroCopy(ir.r, off, avail)
+	if err != nil && err != io.EOF {
 		return err
 	}
 

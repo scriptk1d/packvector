@@ -154,8 +154,8 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 	}
 	folders := make([]folderRec, folderCount)
 	if folderTableBytes > 0 {
-		ftBuf := make([]byte, folderTableBytes)
-		if _, err := r.ReadAt(ftBuf, bsaHeaderSize); err != nil {
+		ftBuf, err := vfs.ReadBytesZeroCopy(r, bsaHeaderSize, folderTableBytes)
+		if err != nil {
 			return nil, err
 		}
 		for i := range folderCount {
@@ -190,17 +190,19 @@ func (Driver) Open(_ context.Context, r io.ReaderAt, opts vfs.OpenOptions) (vfs.
 		return nil, vfs.ErrCorruptArchive
 	}
 
-	fileBlock := make([]byte, fileBlockLen)
+	var fileBlock []byte
 	if fileBlockLen > 0 {
-		if _, err := r.ReadAt(fileBlock, fileBlockStart); err != nil {
+		var err error
+		fileBlock, err = vfs.ReadBytesZeroCopy(r, fileBlockStart, fileBlockLen)
+		if err != nil {
 			return nil, err
 		}
 	}
 
 	var fileNames []string
 	if hasFileNames && totalFileNameLen > 0 {
-		nameBuf := make([]byte, totalFileNameLen)
-		if _, err := r.ReadAt(nameBuf, fileBlockStart+fileBlockLen); err != nil {
+		nameBuf, err := vfs.ReadBytesZeroCopy(r, fileBlockStart+fileBlockLen, int64(totalFileNameLen))
+		if err != nil {
 			return nil, err
 		}
 		fileNames = make([]string, 0, fileCount)

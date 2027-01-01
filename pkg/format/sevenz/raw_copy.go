@@ -1499,31 +1499,54 @@ func copySevenZipPackStreams(ctx context.Context, dst io.Writer, src io.ReaderAt
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sr := io.NewSectionReader(src, packOff, int64(packSz))
 		checkPackCRC := len(sf.packCRCDefined) == len(sf.packSizes) && sf.packCRCDefined[k]
 		var packCRC uint32
 		var copied uint64
-		for copied < packSz {
-			toRead := len(buf)
-			rem := packSz - copied
-			if rem < uint64(toRead) {
-				toRead = int(rem)
+		if fr, ok := src.(vfs.FastReaderAt); ok {
+			if rawSlice, ok := fr.BytesAt(packOff, int64(packSz)); ok {
+				for copied < packSz {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					take := uint64(len(buf))
+					if rem := packSz - copied; rem < take {
+						take = rem
+					}
+					chunk := rawSlice[copied : copied+take]
+					if checkPackCRC {
+						packCRC = crc32.Update(packCRC, crc32.IEEETable, chunk)
+					}
+					if _, wErr := dst.Write(chunk); wErr != nil {
+						return wErr
+					}
+					copied += take
+				}
 			}
-			n, rErr := sr.Read(buf[:toRead])
-			if n > 0 {
-				if checkPackCRC {
-					packCRC = crc32.Update(packCRC, crc32.IEEETable, buf[:n])
+		}
+		if copied < packSz {
+			sr := io.NewSectionReader(src, packOff, int64(packSz))
+			for copied < packSz {
+				toRead := len(buf)
+				rem := packSz - copied
+				if rem < uint64(toRead) {
+					toRead = int(rem)
 				}
-				if _, wErr := dst.Write(buf[:n]); wErr != nil {
-					return wErr
+				n, rErr := sr.Read(buf[:toRead])
+				if n > 0 {
+					if checkPackCRC {
+						packCRC = crc32.Update(packCRC, crc32.IEEETable, buf[:n])
+					}
+					if _, wErr := dst.Write(buf[:n]); wErr != nil {
+						return wErr
+					}
+					copied += uint64(n)
 				}
-				copied += uint64(n)
-			}
-			if rErr != nil {
-				if rErr == io.EOF && copied == packSz {
-					break
+				if rErr != nil {
+					if rErr == io.EOF && copied == packSz {
+						break
+					}
+					return rErr
 				}
-				return rErr
 			}
 		}
 		if copied != packSz {

@@ -512,14 +512,14 @@ func (sr *sqfsReader) readMetaBlock(absOff uint64) (metaBlock, error) {
 		return metaBlock{}, vfs.ErrCorruptArchive
 	}
 
-	raw := make([]byte, rawLen)
-	if _, err := sr.r.ReadAt(raw, int64(absOff)+2); err != nil {
+	raw, err := vfs.ReadBytesZeroCopy(sr.r, int64(absOff)+2, int64(rawLen))
+	if err != nil {
 		return metaBlock{}, err
 	}
 
 	var data []byte
 	if uncompressed {
-		data = raw
+		data = append([]byte(nil), raw...)
 	} else {
 		var err error
 		data, err = sr.decompressBlock(raw, metaBlockMaxSize)
@@ -576,8 +576,8 @@ func (sr *sqfsReader) loadIDTable() error {
 	if int64(sr.sb.idTableStart)+int64(blocks)*8 > sr.size {
 		return vfs.ErrCorruptArchive
 	}
-	ptrBuf := make([]byte, blocks*8)
-	if _, err := sr.r.ReadAt(ptrBuf, int64(sr.sb.idTableStart)); err != nil {
+	ptrBuf, err := vfs.ReadBytesZeroCopy(sr.r, int64(sr.sb.idTableStart), int64(blocks)*8)
+	if err != nil {
 		return err
 	}
 
@@ -611,8 +611,8 @@ func (sr *sqfsReader) loadFragmentTable() error {
 	}
 	// Each metadata block (8192B) holds 512 fragment entries (16B each).
 	blocks := int((sr.sb.fragmentCount + 511) / 512)
-	ptrBuf := make([]byte, blocks*8)
-	if _, err := sr.r.ReadAt(ptrBuf, int64(sr.sb.fragTableStart)); err != nil {
+	ptrBuf, err := vfs.ReadBytesZeroCopy(sr.r, int64(sr.sb.fragTableStart), int64(blocks)*8)
+	if err != nil {
 		return err
 	}
 
