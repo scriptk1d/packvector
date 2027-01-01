@@ -47,6 +47,14 @@ func isWindowsReservedSegment(seg string) bool {
 		base = base[:dot]
 	}
 	base = strings.TrimRight(base, " ")
+	if len(base) < 3 || len(base) > 7 {
+		return false
+	}
+	switch base[0] {
+	case 'c', 'C', 'p', 'P', 'a', 'A', 'n', 'N', 'l', 'L':
+	default:
+		return false
+	}
 	return windowsReservedNames[strings.ToUpper(base)]
 }
 
@@ -97,39 +105,58 @@ func SanitizeRelPath(raw string) (string, error) {
 	if reason, bad := hasDangerousPathChars(raw); bad {
 		return "", fmt.Errorf("%w: %s in path", ErrPathTraversal, reason)
 	}
-	norm := strings.ReplaceAll(raw, "\\", "/")
+	norm := raw
+	if strings.IndexByte(raw, '\\') >= 0 {
+		norm = strings.ReplaceAll(raw, "\\", "/")
+	}
 	if len(norm) >= 2 && norm[1] == ':' && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) {
 		return "", fmt.Errorf("%w: drive-prefixed path %q", ErrPathTraversal, raw)
 	}
 	if strings.HasPrefix(norm, "/") {
 		return "", fmt.Errorf("%w: absolute path %q", ErrPathTraversal, raw)
 	}
-	if strings.ContainsRune(norm, ':') {
+	if strings.IndexByte(norm, ':') >= 0 {
 		return "", fmt.Errorf("%w: colon / NTFS ADS stream in path %q", ErrPathTraversal, raw)
 	}
 
-	segs := strings.Split(norm, "/")
 	depth := 0
-	for _, seg := range segs {
+	needsClean := false
+	rest := norm
+	for {
+		var seg string
+		idx := strings.IndexByte(rest, '/')
+		if idx < 0 {
+			seg = rest
+		} else {
+			seg = rest[:idx]
+		}
 		if seg == "" || seg == "." {
-			continue
+			needsClean = true
+		} else {
+			if seg == ".." {
+				return "", fmt.Errorf("%w: dot-dot segment in %q", ErrPathTraversal, raw)
+			}
+			if isWindowsReservedSegment(seg) {
+				return "", fmt.Errorf("%w: reserved device name %q in %q", ErrPathTraversal, seg, raw)
+			}
+			// Reject trailing dots or spaces (Windows silently strips them, enabling extension/file spoofing).
+			if seg[len(seg)-1] == '.' || seg[len(seg)-1] == ' ' {
+				return "", fmt.Errorf("%w: trailing dot or space in segment %q", ErrPathTraversal, seg)
+			}
+			depth++
+			if depth > maxRelPathDepth {
+				return "", fmt.Errorf("%w: path depth %d exceeds limit %d", ErrPathTraversal, depth, maxRelPathDepth)
+			}
 		}
-		if seg == ".." {
-			return "", fmt.Errorf("%w: dot-dot segment in %q", ErrPathTraversal, raw)
+		if idx < 0 {
+			break
 		}
-		if isWindowsReservedSegment(seg) {
-			return "", fmt.Errorf("%w: reserved device name %q in %q", ErrPathTraversal, seg, raw)
-		}
-		// Reject trailing dots or spaces (Windows silently strips them, enabling extension/file spoofing).
-		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
-			return "", fmt.Errorf("%w: trailing dot or space in segment %q", ErrPathTraversal, seg)
-		}
-		depth++
-		if depth > maxRelPathDepth {
-			return "", fmt.Errorf("%w: path depth %d exceeds limit %d", ErrPathTraversal, depth, maxRelPathDepth)
-		}
+		rest = rest[idx+1:]
 	}
-	cleaned := path.Clean(norm)
+	cleaned := norm
+	if needsClean {
+		cleaned = path.Clean(norm)
+	}
 	if cleaned == "." || cleaned == "" {
 		return "", nil
 	}

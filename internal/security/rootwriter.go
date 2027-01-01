@@ -196,9 +196,13 @@ type RootWriter struct {
 
 	dirCache sync.Map
 
+	dirRootMu sync.RWMutex
+	dirRoots  map[string]*os.Root
+
 	dirMu sync.Mutex
 	dirs  map[string]dirMeta
 
+	hasLinkState   atomic.Bool
 	linkMu         sync.Mutex
 	links          []pendingLink
 	renamedTargets map[string]string
@@ -229,6 +233,7 @@ func NewRootWriter(destDir string, opts RootWriterOptions) (*RootWriter, error) 
 		destBase:       destDir,
 		opts:           opts,
 		originStamp:    stamp,
+		dirRoots:       make(map[string]*os.Root, 32),
 		dirs:           make(map[string]dirMeta, 128),
 		renamedTargets: make(map[string]string),
 		skippedTargets: make(map[string]bool),
@@ -248,8 +253,42 @@ func (w *RootWriter) BrokenFiles() int64 { return w.brokenFiles.Load() }
 
 // Close immediately closes the underlying os.Root handle without materializing deferred links
 // or restoring directory permissions. Safe to call on error/cancellation or multiple times.
+const maxCachedDirRoots = 128
+
+func (w *RootWriter) openParentRoot(relDir string) *os.Root {
+	w.dirRootMu.RLock()
+	sub := w.dirRoots[relDir]
+	w.dirRootMu.RUnlock()
+	if sub != nil {
+		return sub
+	}
+	w.dirRootMu.Lock()
+	if existing := w.dirRoots[relDir]; existing != nil {
+		w.dirRootMu.Unlock()
+		return existing
+	}
+	if len(w.dirRoots) >= maxCachedDirRoots {
+		w.dirRootMu.Unlock()
+		return nil
+	}
+	sub, err := w.root.OpenRoot(filepath.FromSlash(relDir))
+	if err != nil {
+		w.dirRootMu.Unlock()
+		return nil
+	}
+	w.dirRoots[relDir] = sub
+	w.dirRootMu.Unlock()
+	return sub
+}
+
 func (w *RootWriter) Close() error {
 	w.closeOnce.Do(func() {
+		w.dirRootMu.Lock()
+		for k, sub := range w.dirRoots {
+			_ = sub.Close()
+			delete(w.dirRoots, k)
+		}
+		w.dirRootMu.Unlock()
 		if w.root != nil {
 			w.closeErr = w.root.Close()
 		}
@@ -328,7 +367,7 @@ func sanitizePerm(mode fs.FileMode, defaultPerm fs.FileMode) fs.FileMode {
 // validateEntryPath validates both entry.RawName (when present) and entry.Path so
 // driver-stripped leading slashes, drive letters, ADS colons, or NUL/BiDi characters cannot slip through.
 func validateEntryPath(entry *vfs.Entry) (string, error) {
-	if len(entry.RawName) > 0 {
+	if len(entry.RawName) > 0 && string(entry.RawName) != entry.Path {
 		rawStr := string(entry.RawName)
 		if _, err := SanitizeRelPath(rawStr); err != nil {
 			// If RawName failed only because of non-UTF8 legacy bytes decoded into Path,
@@ -351,6 +390,12 @@ func validateEntryPath(entry *vfs.Entry) (string, error) {
 }
 
 func (w *RootWriter) recordRegularOutcome(origRel, actualRel string, skipped bool) {
+	if !skipped && actualRel == origRel && !w.hasLinkState.Load() {
+		return
+	}
+	if skipped || actualRel != origRel {
+		w.hasLinkState.Store(true)
+	}
 	w.linkMu.Lock()
 	for i := range w.links {
 		if w.links[i].relPath == origRel {
@@ -416,6 +461,7 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 			}
 			return nil
 		}
+		w.hasLinkState.Store(true)
 		w.linkMu.Lock()
 		w.links = append(w.links, pendingLink{
 			relPath:    relPath,
@@ -448,6 +494,7 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 			_ = w.root.Remove(osRel)
 			return fmt.Errorf("security: nil reader for non-empty entry %q (%d bytes)", relPath, entry.UncompressedSize)
 		}
+		mtimeSet := !entry.ModTime.IsZero() && setFileModTime(outFile, entry.ModTime)
 		closeErr := outFile.Close()
 		if closeErr != nil {
 			return closeErr
@@ -462,7 +509,7 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 				ApplyOriginStamp(dstFull, w.originStamp)
 			}
 		}
-		if !entry.ModTime.IsZero() {
+		if !mtimeSet && !entry.ModTime.IsZero() {
 			_ = w.root.Chtimes(osRel, entry.ModTime, entry.ModTime)
 		}
 		if w.opts.OnProgress != nil {
@@ -502,6 +549,10 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 		written, copyErr = copyDirectBuffered(outFile, guarded, buf)
 		vfs.PutSmallBuf(buf)
 	}
+	mtimeSet := false
+	if copyErr == nil && !entry.ModTime.IsZero() {
+		mtimeSet = setFileModTime(outFile, entry.ModTime)
+	}
 	closeErr := outFile.Close()
 	if copyErr != nil {
 		if w.opts.KeepBroken && written > 0 && !errors.Is(copyErr, ErrBombQuota) && !errors.Is(copyErr, ErrBombRatio) {
@@ -531,7 +582,7 @@ func (w *RootWriter) ConsumeEntry(ctx context.Context, entry *vfs.Entry, r io.Re
 			ApplyOriginStamp(dstFull, w.originStamp)
 		}
 	}
-	if !entry.ModTime.IsZero() {
+	if !mtimeSet && !entry.ModTime.IsZero() {
 		_ = w.root.Chtimes(osRel, entry.ModTime, entry.ModTime)
 	}
 	if w.opts.OnProgress != nil {
@@ -594,6 +645,10 @@ func (w *RootWriter) ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry,
 	if len(payload) > 0 {
 		_, writeErr = outFile.Write(payload)
 	}
+	mtimeSet := false
+	if writeErr == nil && !entry.ModTime.IsZero() {
+		mtimeSet = setFileModTime(outFile, entry.ModTime)
+	}
 	closeErr := outFile.Close()
 	if writeErr != nil {
 		_ = w.root.Remove(osRel)
@@ -612,7 +667,7 @@ func (w *RootWriter) ConsumeBufferedEntry(ctx context.Context, entry *vfs.Entry,
 			ApplyOriginStamp(dstFull, w.originStamp)
 		}
 	}
-	if !entry.ModTime.IsZero() {
+	if !mtimeSet && !entry.ModTime.IsZero() {
 		_ = w.root.Chtimes(osRel, entry.ModTime, entry.ModTime)
 	}
 	if w.opts.OnProgress != nil {

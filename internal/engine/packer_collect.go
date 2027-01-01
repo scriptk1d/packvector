@@ -199,6 +199,10 @@ func collectPackItemsWithOpts(inputs []string, opts collectPackOpts) ([]sourceFi
 		return nil, 0, fmt.Errorf("engine/pack: invalid archive prefix %q", opts.archivePrefix)
 	}
 	absExclude := canonicalExcludePath(opts.excludeOutPath)
+	absExcludeBase := ""
+	if absExclude != "" {
+		absExcludeBase = filepath.Base(absExclude)
+	}
 
 	var (
 		items      []sourceFileItem
@@ -216,7 +220,7 @@ func collectPackItemsWithOpts(inputs []string, opts collectPackOpts) ([]sourceFi
 			rootRel = "."
 		}
 		ancestors := make(map[string]bool)
-		if err := walkPackInputTree(cleanIn, rootRel, cleanPrefix, absExclude, opts, ancestors, seenRel, seenFlat, &items, &totalBytes); err != nil {
+		if err := walkPackInputTree(cleanIn, rootRel, nil, cleanPrefix, absExclude, absExcludeBase, opts, ancestors, seenRel, seenFlat, &items, &totalBytes); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -226,8 +230,10 @@ func collectPackItemsWithOpts(inputs []string, opts collectPackOpts) ([]sourceFi
 func walkPackInputTree(
 	curPath string,
 	relPath string,
+	dirEntry fs.DirEntry,
 	cleanPrefix string,
 	absExclude string,
+	absExcludeBase string,
 	opts collectPackOpts,
 	ancestors map[string]bool,
 	seenRel map[string]bool,
@@ -235,15 +241,24 @@ func walkPackInputTree(
 	items *[]sourceFileItem,
 	totalBytes *int64,
 ) error {
-	if absExclude != "" && canonicalExcludePath(curPath) == absExclude {
-		return nil
+	var (
+		info fs.FileInfo
+		err  error
+	)
+	if dirEntry != nil {
+		info, err = dirEntry.Info()
+	} else {
+		info, err = os.Lstat(curPath)
 	}
-
-	info, err := os.Lstat(curPath)
 	if err != nil {
 		return err
 	}
 	isSymlink := info.Mode()&fs.ModeSymlink != 0
+	if absExclude != "" && (isSymlink || info.IsDir() || filepath.Base(curPath) == absExcludeBase) {
+		if canonicalExcludePath(curPath) == absExclude {
+			return nil
+		}
+	}
 	if isSymlink && opts.dereferenceSymlinks {
 		resolvedInfo, sErr := os.Stat(curPath)
 		if sErr != nil {
@@ -319,12 +334,13 @@ descendOnly:
 		return rErr
 	}
 	for _, de := range dirEntries {
-		childPath := filepath.Join(curPath, de.Name())
-		childRel := de.Name()
+		name := de.Name()
+		childPath := curPath + string(filepath.Separator) + name
+		childRel := name
 		if relPath != "." && relPath != "" {
-			childRel = relPath + "/" + de.Name()
+			childRel = relPath + "/" + name
 		}
-		if wErr := walkPackInputTree(childPath, childRel, cleanPrefix, absExclude, opts, ancestors, seenRel, seenFlat, items, totalBytes); wErr != nil {
+		if wErr := walkPackInputTree(childPath, childRel, de, cleanPrefix, absExclude, absExcludeBase, opts, ancestors, seenRel, seenFlat, items, totalBytes); wErr != nil {
 			return wErr
 		}
 	}

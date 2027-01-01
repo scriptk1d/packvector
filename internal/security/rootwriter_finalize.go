@@ -179,6 +179,13 @@ func (w *RootWriter) openTargetFile(ctx context.Context, relPath string, entry *
 	osPath := filepath.FromSlash(relPath)
 	// Single-syscall overwrite fast path when fast overwrite is active.
 	if w.usesFastOverwrite() {
+		if slash := strings.LastIndexByte(relPath, '/'); slash > 0 {
+			if sub := w.openParentRoot(relPath[:slash]); sub != nil {
+				if f, err := sub.OpenFile(relPath[slash+1:], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm); err == nil {
+					return relPath, f, false, nil
+				}
+			}
+		}
 		f, err := w.root.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 		if err == nil {
 			return relPath, f, false, nil

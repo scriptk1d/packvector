@@ -549,7 +549,8 @@ type pipelinedDiskSink struct {
 
 	qMu         sync.Mutex
 	qCond       *sync.Cond
-	queuedBytes int64
+	queuedBytes atomic.Int64
+	qWaiters    atomic.Int32
 	stopWake    func() bool
 }
 
@@ -586,18 +587,30 @@ func (p *pipelinedDiskSink) acquireBytes(n int64) error {
 	if n <= 0 {
 		return nil
 	}
-	p.qMu.Lock()
-	defer p.qMu.Unlock()
-	for p.queuedBytes > 0 && p.queuedBytes+n > asyncQueueMaxBytes {
+	if p.queuedBytes.Add(n) <= asyncQueueMaxBytes {
 		if err := p.ctx.Err(); err != nil {
+			p.releaseBytes(n)
+			return err
+		}
+		return nil
+	}
+	p.qMu.Lock()
+	p.qWaiters.Add(1)
+	for cur := p.queuedBytes.Load(); cur > asyncQueueMaxBytes && cur > n; cur = p.queuedBytes.Load() {
+		if err := p.ctx.Err(); err != nil {
+			p.qWaiters.Add(-1)
+			p.qMu.Unlock()
+			p.releaseBytes(n)
 			return err
 		}
 		p.qCond.Wait()
 	}
+	p.qWaiters.Add(-1)
+	p.qMu.Unlock()
 	if err := p.ctx.Err(); err != nil {
+		p.releaseBytes(n)
 		return err
 	}
-	p.queuedBytes += n
 	return nil
 }
 
@@ -605,10 +618,14 @@ func (p *pipelinedDiskSink) releaseBytes(n int64) {
 	if n <= 0 {
 		return
 	}
-	p.qMu.Lock()
-	p.queuedBytes = max(p.queuedBytes-n, 0)
-	p.qCond.Signal()
-	p.qMu.Unlock()
+	if p.queuedBytes.Add(-n) < 0 {
+		p.queuedBytes.Store(0)
+	}
+	if p.qWaiters.Load() > 0 {
+		p.qMu.Lock()
+		p.qCond.Broadcast()
+		p.qMu.Unlock()
+	}
 }
 
 func (p *pipelinedDiskSink) ThreadSafe() bool { return false }

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/scriptk1d/packvector/pkg/codec"
 	"github.com/scriptk1d/packvector/pkg/vfs"
@@ -605,7 +606,12 @@ func (r *archiveReader) newCompressedTarStream() (*stdtar.Reader, io.Closer, err
 		bufioReader1MPool.Put(br)
 		return nil, nil, err
 	}
-	return stdtar.NewReader(rc), &pooledStreamCloser{br: br, closer: rc}, nil
+	sc := &pooledStreamCloser{br: br, closer: rc}
+	if r.concurrency != 1 && r.size >= 1<<20 {
+		ra := newAsyncReadAheadReader(rc, sc)
+		return stdtar.NewReader(ra), ra, nil
+	}
+	return stdtar.NewReader(rc), sc, nil
 }
 
 func (r *archiveReader) indexEntries(ctx context.Context, onIndexed func(int)) error {
@@ -1350,14 +1356,25 @@ type archiveWriter struct {
 
 func (w *archiveWriter) SetComment(_ string) error { return nil }
 
+func isTarASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 || s[i] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func fillTarHeader(th *stdtar.Header, hdr vfs.EntryHeader) {
 	cleanPath := cleanTarEntryPath(hdr.Path)
+	uid := max(hdr.UID, 0)
+	gid := max(hdr.GID, 0)
 	*th = stdtar.Header{
 		Name:    cleanPath,
 		ModTime: hdr.ModTime,
 		Mode:    int64(hdr.Mode.Perm()),
-		Uid:     max(hdr.UID, 0),
-		Gid:     max(hdr.GID, 0),
+		Uid:     uid,
+		Gid:     gid,
 		Format:  stdtar.FormatPAX,
 	}
 	switch {
@@ -1382,6 +1399,19 @@ func fillTarHeader(th *stdtar.Header, hdr vfs.EntryHeader) {
 		for k, v := range hdr.Xattrs {
 			th.PAXRecords["SCHILY.xattr."+k] = string(v)
 		}
+		return
+	}
+
+	// Use compact single-block USTAR headers whenever metadata fits cleanly,
+	// avoiding 1 KiB PAX extended header + map allocation per entry on large small-file trees.
+	sec := hdr.ModTime.Unix()
+	if len(th.Name) <= 100 && len(th.Linkname) <= 100 &&
+		isTarASCII(th.Name) && isTarASCII(th.Linkname) &&
+		th.Size >= 0 && th.Size < (1<<33) &&
+		uid <= 0o7777777 && gid <= 0o7777777 &&
+		(hdr.ModTime.IsZero() || (sec >= 0 && sec < (1<<33))) {
+		th.ModTime = hdr.ModTime.Truncate(time.Second)
+		th.Format = stdtar.FormatUSTAR
 	}
 }
 
@@ -1441,14 +1471,26 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 					continue
 				}
 				sz := int(job.item.Header.UncompressedSize)
-				buf := vfs.GetLargeBuf()
+				var buf []byte
+				if sz <= 32<<10 {
+					buf = vfs.GetSmallBuf()
+				} else {
+					buf = vfs.GetLargeBuf()
+				}
+				putBuf := func(b []byte) {
+					if cap(b) <= 32<<10 {
+						vfs.PutSmallBuf(b)
+					} else {
+						vfs.PutLargeBuf(b)
+					}
+				}
 				n, rErr := io.ReadFull(rc, buf[:sz])
 				cErr := rc.Close()
 				if rErr != nil {
-					vfs.PutLargeBuf(buf)
+					putBuf(buf)
 					job.err = rErr
 				} else if cErr != nil {
-					vfs.PutLargeBuf(buf)
+					putBuf(buf)
 					job.err = cErr
 				} else {
 					job.buf = buf
@@ -1526,9 +1568,19 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 		if !job.stream {
 			<-job.done
 		}
+		recycleJobBuf := func(b []byte) {
+			if b == nil {
+				return
+			}
+			if cap(b) <= 32<<10 {
+				vfs.PutSmallBuf(b)
+			} else {
+				vfs.PutLargeBuf(b)
+			}
+		}
 		if firstErr != nil {
 			if job.buf != nil {
-				vfs.PutLargeBuf(job.buf)
+				recycleJobBuf(job.buf)
 				job.buf = nil
 			}
 			job.item = vfs.BatchItem{}
@@ -1538,7 +1590,7 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 		if err := batchCtx.Err(); err != nil {
 			firstErr = err
 			if job.buf != nil {
-				vfs.PutLargeBuf(job.buf)
+				recycleJobBuf(job.buf)
 				job.buf = nil
 			}
 			job.item = vfs.BatchItem{}
@@ -1557,7 +1609,7 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			fillTarHeader(&w.th, job.item.Header)
 			w.th.Size = int64(job.n)
 			if err := w.tw.WriteHeader(&w.th); err != nil {
-				vfs.PutLargeBuf(job.buf)
+				recycleJobBuf(job.buf)
 				job.buf = nil
 				firstErr = err
 				cancel()
@@ -1566,7 +1618,7 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 				continue
 			}
 			_, wErr := w.tw.Write(job.buf[:job.n])
-			vfs.PutLargeBuf(job.buf)
+			recycleJobBuf(job.buf)
 			job.buf = nil
 			n := job.n
 			job.item = vfs.BatchItem{}
