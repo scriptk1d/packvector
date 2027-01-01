@@ -169,6 +169,23 @@ func runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 2
 	}
 
+	if updater.IsFlatpakBuild() {
+		if *apply {
+			fmt.Fprintln(stderr, "packvector update: Flatpak builds must be updated via `flatpak update io.github.scriptk1d.packvector`")
+			return 1
+		}
+		if *asJSON {
+			return writeJSON(stdout, updater.Result{
+				Status:         updater.StatusIdle,
+				Channel:        updater.NormalizeChannel(*ch),
+				CurrentVersion: updater.AppVersion,
+				Env:            updater.DetectRuntimeEnvironment(),
+			})
+		}
+		fmt.Fprintln(stdout, "Updates in Flatpak are managed externally (`flatpak update io.github.scriptk1d.packvector`).")
+		return 0
+	}
+
 	res := updater.CheckLatestWithConfig(ctx, updater.AppVersion, updater.Config{
 		Channel: updater.NormalizeChannel(*ch),
 	})

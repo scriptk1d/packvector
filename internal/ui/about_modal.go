@@ -195,10 +195,14 @@ func (wb *Workbench) renderAboutModalBody() {
 							ui.Dynamic(func() {
 								_ = wb.Language.Get()
 								res := u.Result.Get()
-								if lbl, tone := updaterMethodBadge(wb, res.Env.Method); lbl != "" {
+								method := res.Env.Method
+								if updater.IsFlatpakBuild() {
+									method = updater.InstallFlatpak
+								}
+								if lbl, tone := updaterMethodBadge(wb, method); lbl != "" {
 									badge.Pill(lbl, tone)
 								}
-								if res.Env.GOOS == "linux" && res.Env.TargetDir != "" && !res.Env.DirWritable &&
+								if !updater.IsFlatpakBuild() && res.Env.GOOS == "linux" && res.Env.TargetDir != "" && !res.Env.DirWritable &&
 									res.Env.Method != updater.InstallDEB && res.Env.Method != updater.InstallRPM && res.Env.Method != updater.InstallFlatpak {
 									badge.Pill(wb.tPeek("upd.env_readonly_dir"), badge.ToneWarning)
 								}
@@ -209,36 +213,43 @@ func (wb *Workbench) renderAboutModalBody() {
 					})
 				})
 
-				ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-					renderSquareSegmented([]input.SegmentOption{
-						{Key: string(updater.ChannelStable), Label: wb.tPeek("upd.channel_stable")},
-						{Key: string(updater.ChannelPrerelease), Label: wb.tPeek("upd.channel_prerelease")},
-					}, wb.SettingUpdateChannel, func(v string) {
-						wb.SetUpdateChannel(updater.NormalizeChannel(v), true)
-					})
-					ui.Dynamic(func() {
-						_ = wb.Language.Get()
-						busy := u.Checking.Get() || u.Downloading.Get()
-						lbl := wb.tPeek("upd.btn_check")
-						if u.Checking.Get() {
-							lbl = wb.tPeek("upd.checking")
-						}
-						renderSquareToolbarButtonState(lbl, updater.DefaultReleasesURL, icons.Refresh, !busy, busy, func() {
-							if !busy {
-								wb.CheckForUpdatesAsync(false)
+				if !updater.IsFlatpakBuild() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						renderSquareSegmented([]input.SegmentOption{
+							{Key: string(updater.ChannelStable), Label: wb.tPeek("upd.channel_stable")},
+							{Key: string(updater.ChannelPrerelease), Label: wb.tPeek("upd.channel_prerelease")},
+						}, wb.SettingUpdateChannel, func(v string) {
+							wb.SetUpdateChannel(updater.NormalizeChannel(v), true)
+						})
+						ui.Dynamic(func() {
+							_ = wb.Language.Get()
+							busy := u.Checking.Get() || u.Downloading.Get()
+							lbl := wb.tPeek("upd.btn_check")
+							if u.Checking.Get() {
+								lbl = wb.tPeek("upd.checking")
+							}
+							renderSquareToolbarButtonState(lbl, updater.DefaultReleasesURL, icons.Refresh, !busy, busy, func() {
+								if !busy {
+									wb.CheckForUpdatesAsync(false)
+								}
+							})
+							if u.Checking.Get() {
+								renderSquareToolbarButton(wb.tPeek("upd.cancel_check"), wb.tPeek("upd.cancel_check"), icons.Close, false, func() {
+									wb.CancelUpdateCheck()
+								})
 							}
 						})
-						if u.Checking.Get() {
-							renderSquareToolbarButton(wb.tPeek("upd.cancel_check"), wb.tPeek("upd.cancel_check"), icons.Close, false, func() {
-								wb.CancelUpdateCheck()
-							})
-						}
 					})
-				})
+				}
 			})
 
 			ui.Text(wb.tPeek("about.tagline")).
 				Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+
+			if updater.IsFlatpakBuild() {
+				ui.Text(wb.tPeek("upd.flatpak_managed_msg")).
+					Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+			}
 
 			// Live Online Update Result & Scrollable Visual Changelog
 			ui.Dynamic(func() {

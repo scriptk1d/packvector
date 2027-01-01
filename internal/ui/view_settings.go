@@ -400,9 +400,11 @@ func (wb *Workbench) renderSettingsView() {
 						icons.Shield,
 						func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-								renderSquareToolbarButton(wb.tPeek("upd.btn_check"), updater.DefaultReleasesURL, icons.Refresh, true, func() {
-									wb.CheckForUpdatesAsync(true)
-								})
+								if !updater.IsFlatpakBuild() {
+									renderSquareToolbarButton(wb.tPeek("upd.btn_check"), updater.DefaultReleasesURL, icons.Refresh, true, func() {
+										wb.CheckForUpdatesAsync(true)
+									})
+								}
 								renderSquareToolbarButton(wb.tPeek("menu.help.about"), wb.tPeek("about.dialog_title"), icons.Shield, false, func() {
 									wb.OpenAboutModal(false)
 								})
@@ -410,27 +412,32 @@ func (wb *Workbench) renderSettingsView() {
 						},
 						func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-								renderSettingControlRow(
-									wb.tPeek("settings.sec6.autocheck_title"),
-									wb.tPeek("settings.sec6.autocheck_desc"),
-									func() {
-										renderSquareSwitch(wb.SettingAutoCheckUpdates, "", func(_ bool) {
-											wb.ApplyAndSaveSettings()
-										})
-									},
-								)
-								renderSettingControlRow(
-									wb.tPeek("settings.sec6.channel_title"),
-									wb.tPeek("settings.sec6.channel_desc"),
-									func() {
-										renderSquareSegmented([]input.SegmentOption{
-											{Key: string(updater.ChannelStable), Label: wb.tPeek("upd.channel_stable")},
-											{Key: string(updater.ChannelPrerelease), Label: wb.tPeek("upd.channel_prerelease")},
-										}, wb.SettingUpdateChannel, func(v string) {
-											wb.SetUpdateChannel(updater.NormalizeChannel(v), false)
-										})
-									},
-								)
+								if updater.IsFlatpakBuild() {
+									ui.Text(wb.tPeek("upd.flatpak_managed_msg")).
+										Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+								} else {
+									renderSettingControlRow(
+										wb.tPeek("settings.sec6.autocheck_title"),
+										wb.tPeek("settings.sec6.autocheck_desc"),
+										func() {
+											renderSquareSwitch(wb.SettingAutoCheckUpdates, "", func(_ bool) {
+												wb.ApplyAndSaveSettings()
+											})
+										},
+									)
+									renderSettingControlRow(
+										wb.tPeek("settings.sec6.channel_title"),
+										wb.tPeek("settings.sec6.channel_desc"),
+										func() {
+											renderSquareSegmented([]input.SegmentOption{
+												{Key: string(updater.ChannelStable), Label: wb.tPeek("upd.channel_stable")},
+												{Key: string(updater.ChannelPrerelease), Label: wb.tPeek("upd.channel_prerelease")},
+											}, wb.SettingUpdateChannel, func(v string) {
+												wb.SetUpdateChannel(updater.NormalizeChannel(v), false)
+											})
+										},
+									)
+								}
 								ui.Text(wb.tPeek("settings.sec6.version_line", updater.AppVersion, updater.AppGitHubRepoSlug)).
 									Style(s.Font("monospace"), s.FontSize(10), s.TextColor(s.Palette.TextMuted))
 							})

@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.scriptk1d.packvector</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT AND LicenseRef-MITNC-1.0</project_license>
+
+  <name>PackVector</name>
+  <summary>Fast cross-platform archive manager</summary>
+  <developer id="io.github.scriptk1d">
+    <name>scriptk1d</name>
+  </developer>
+
+  <description>
+    <p>
+      PackVector is a desktop and command-line archive manager built for fast browsing,
+      extraction, creation, and inspection of compressed files.
+    </p>
+    <ul>
+      <li>Browse, create, convert, and extract ZIP, 7z, TAR, ZSTD, XZ, GZIP, BZIP2, LZ4, RAR, ISO, WIM, CPIO, AR, DEB, and RPM archives</li>
+      <li>Multi-tab archive workspace with list view, grid view, directory tree, live search, and instant file preview</li>
+      <li>Drag and drop single files, folders, or multi-selections directly out of an archive to your desktop or file manager</li>
+      <li>Built-in archive security audit, password-protected AES-256 encryption, damaged archive salvage, and recovery tools</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.scriptk1d.packvector.desktop</launchable>
+
+  <url type="homepage">https://github.com/scriptk1d/packvector</url>
+  <url type="bugtracker">https://github.com/scriptk1d/packvector/issues</url>
+  <url type="vcs-browser">https://github.com/scriptk1d/packvector</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Archive browser with list view, directory tree, and instant preview</caption>
+      <image>https://raw.githubusercontent.com/scriptk1d/packvector/v0.10.3/docs/screenshots/02_browser_list_preview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Grid view for browsing archive contents</caption>
+      <image>https://raw.githubusercontent.com/scriptk1d/packvector/v0.10.3/docs/screenshots/03_browser_grid.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Create archive dialog with format and compression options</caption>
+      <image>https://raw.githubusercontent.com/scriptk1d/packvector/v0.10.3/docs/screenshots/04_modal_create_archive.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Built-in archive security audit view</caption>
+      <image>https://raw.githubusercontent.com/scriptk1d/packvector/v0.10.3/docs/screenshots/08_view_security_audit.png</image>
+    </screenshot>
+  </screenshots>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#f4f4f5</color>
+    <color type="primary" scheme_preference="dark">#18181b</color>
+  </branding>
+
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.10.3" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/packvector/releases/tag/v0.10.3</url>
+      <description>
+        <p>Added direct mouse drag-and-drop extraction from the archive browser to external desktop folders and file managers.</p>
+        <ul>
+          <li>Support dragging single files, folders, and multi-selections from list, grid, and directory tree views</li>
+          <li>Prevent self-drop prompts when releasing an outgoing drag back onto the main window</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.10.2" date="2027-01-01">
+      <url type="details">https://github.com/scriptk1d/packvector/releases/tag/v0.10.2</url>
+      <description>
+        <p>Improved large-scale small-file archive creation and compressed TAR extraction throughput.</p>
+      </description>
+    </release>
+    <release version="0.10.1" date="2026-12-30">
+      <url type="details">https://github.com/scriptk1d/packvector/releases/tag/v0.10.1</url>
+      <description>
+        <p>Stability improvements and cross-platform packaging fixes.</p>
+      </description>
+    </release>
+    <release version="0.10.0" date="2026-12-30">
+      <url type="details">https://github.com/scriptk1d/packvector/releases/tag/v0.10.0</url>
+      <description>
+        <p>Initial public desktop and command-line release of PackVector.</p>
+      </description>
+    </release>
+  </releases>
+</component>

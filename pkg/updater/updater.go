@@ -121,6 +121,12 @@ func VerifyManifestEd25519(manifestBytes, sigPayload []byte, pubKeyHex string) e
 	return nupdater.VerifyManifestEd25519(manifestBytes, sigPayload, pubKeyHex)
 }
 
+// IsFlatpakBuild reports whether this binary was compiled with the "flatpak" build tag.
+// Standard builds return false and use GitHub Releases for in-app updates.
+func IsFlatpakBuild() bool {
+	return flatpakBuild
+}
+
 // DetectRuntimeEnvironment detects whether PackVector was installed via DEB, RPM, AppImage, Flatpak,
 // macOS .app, Windows Setup, or portable archive (including read-only paths like /opt).
 func DetectRuntimeEnvironment() RuntimeEnv {

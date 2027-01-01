@@ -1,0 +1,46 @@
+id: io.github.scriptk1d.packvector
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.golang
+command: packvector
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Archive managers operate on user archives and extraction folders across home.
+  # Note: --share=network is intentionally omitted because in-app updates are disabled inside Flatpak.
+  - --filesystem=home
+
+build-options:
+  append-path: /usr/lib/sdk/golang/bin
+  env:
+    CGO_ENABLED: '0'
+    GOEXPERIMENT: simd
+    GOPROXY: 'off'
+    GOTOOLCHAIN: local
+
+modules:
+  - name: packvector
+    buildsystem: simple
+    build-commands:
+      - go build -tags flatpak -trimpath -mod=vendor -ldflags="-s -w" -o /app/bin/packvector ./cmd/packvector
+      - install -Dm644 packaging/flatpak/io.github.scriptk1d.packvector.desktop /app/share/applications/io.github.scriptk1d.packvector.desktop
+      - install -Dm644 packaging/flatpak/io.github.scriptk1d.packvector.metainfo.xml /app/share/metainfo/io.github.scriptk1d.packvector.metainfo.xml
+      - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.scriptk1d.packvector.svg
+      - install -Dm644 assets/icon_256.png /app/share/icons/hicolor/256x256/apps/io.github.scriptk1d.packvector.png
+      - install -Dm644 LICENSE /app/share/licenses/packvector/LICENSE
+    sources:
+      - type: git
+        url: https://github.com/scriptk1d/packvector.git
+        tag: v0.10.3
+        commit: 1f7c3ed9b1240d7f4886d5037dc67ed88b38cc94
+      # Before submitting to flathub/flathub (new-pr branch), generate offline Go module
+      # sources in the Flathub repo root with flatpak-go-mod-generator and uncomment:
+      # - go-mod-sources.json
+      # If org.freedesktop.Sdk.Extension.golang ships a Go version older than go.mod's
+      # requirement (go 1.27.5), bundle the official Go linux-amd64 / linux-arm64 tarballs
+      # as an archive source in a build-only module or pre-step.

@@ -129,6 +129,25 @@ func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
 	u := wb.Updater
 	ch := wb.EffectiveUpdateChannel()
 
+	if updater.IsFlatpakBuild() && u.CheckConfigOverride == nil {
+		env := updater.DetectRuntimeEnvironment()
+		env.Method = updater.InstallFlatpak
+		wb.postUI(func() {
+			if openAbout {
+				wb.AboutModal.Set(true)
+			}
+			u.Checking.Set(false)
+			u.Result.Set(updater.Result{
+				Status:         updater.StatusIdle,
+				Channel:        ch,
+				CurrentVersion: updater.AppVersion,
+				Env:            env,
+			})
+			wb.StatusText.Set(wb.tPeek("upd.flatpak_managed_msg"))
+		})
+		return
+	}
+
 	cfg := updater.Config{Channel: ch}
 	if u.CheckConfigOverride != nil {
 		cfg = *u.CheckConfigOverride
@@ -218,6 +237,10 @@ func (wb *Workbench) CheckForUpdatesAsync(openAbout bool) {
 func (wb *Workbench) StartUpdateDownload() {
 	u := wb.Updater
 	res := u.Result.Peek()
+	if updater.IsFlatpakBuild() {
+		wb.ToastMgr.Push(wb.tPeek("upd.env_flatpak"), wb.tPeek("upd.flatpak_managed_msg"), feedback.ToneWarning)
+		return
+	}
 	if res.Status != updater.StatusUpdateAvailable {
 		return
 	}
@@ -243,6 +266,10 @@ func (wb *Workbench) StartUpdateDownload() {
 func (wb *Workbench) StartUpdateCandidateDownload(cand updater.CandidateAsset) {
 	u := wb.Updater
 	res := u.Result.Peek()
+	if updater.IsFlatpakBuild() {
+		wb.ToastMgr.Push(wb.tPeek("upd.env_flatpak"), wb.tPeek("upd.flatpak_managed_msg"), feedback.ToneWarning)
+		return
+	}
 	if res.Status != updater.StatusUpdateAvailable {
 		return
 	}

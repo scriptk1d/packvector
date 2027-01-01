@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PackVector
+GenericName=Archive Manager
+Comment=Create, browse, inspect, and extract archives
+Exec=packvector %F
+Icon=io.github.scriptk1d.packvector
+Terminal=false
+Categories=Utility;Archiving;Compression;
+Keywords=archive;zip;7z;tar;rar;zstd;xz;gzip;bzip2;compress;extract;unzip;
+MimeType=application/zip;application/x-7z-compressed;application/x-tar;application/gzip;application/x-bzip2;application/x-xz;application/zstd;application/x-lz4;application/x-compressed-tar;application/x-bzip-compressed-tar;application/x-xz-compressed-tar;application/x-zstd-compressed-tar;application/vnd.rar;application/x-rar;application/x-iso9660-image;application/x-ms-wim;application/x-cpio;application/x-archive;application/vnd.debian.binary-package;application/x-rpm;
+StartupNotify=true
+StartupWMClass=packvector

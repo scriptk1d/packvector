@@ -309,7 +309,7 @@ func ApplyUpdate(dl DownloadedUpdate, targetExecutable string) (ApplyResult, err
 // ApplyUpdateWithOptions installs dl according to its package format, install directory,
 // and Linux/macOS privilege requirements, reusing github.com/scriptk1d/nothing/updater.
 func ApplyUpdateWithOptions(ctx context.Context, dl DownloadedUpdate, opts ApplyOptions) (ApplyResult, error) {
-	if dl.Env.Method == InstallFlatpak {
+	if dl.Env.Method == InstallFlatpak || IsFlatpakBuild() {
 		return ApplyResult{}, ErrFlatpakManagedUpdate
 	}
 	if !dl.SHA256Verified || strings.TrimSpace(dl.LocalPath) == "" {
