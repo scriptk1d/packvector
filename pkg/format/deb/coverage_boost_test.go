@@ -116,11 +116,15 @@ func TestDEBWriterWriteBatchAndDoubleClose(t *testing.T) {
 	items <- vfs.BatchItem{Header: vfs.EntryHeader{Path: "DEBIAN/", Mode: fs.ModeDir | 0o755}}
 	items <- vfs.BatchItem{
 		Header: vfs.EntryHeader{Path: "DEBIAN/control", Mode: 0o644, UncompressedSize: int64(len("Package: batch\n"))},
-		Open:   func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("Package: batch\n"))), nil },
+		Open: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader([]byte("Package: batch\n"))), nil
+		},
 	}
 	items <- vfs.BatchItem{
 		Header: vfs.EntryHeader{Path: "usr/share/doc/readme.txt", Mode: 0o644, UncompressedSize: int64(len("hello deb batch"))},
-		Open:   func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("hello deb batch"))), nil },
+		Open: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader([]byte("hello deb batch"))), nil
+		},
 	}
 	close(items)
 

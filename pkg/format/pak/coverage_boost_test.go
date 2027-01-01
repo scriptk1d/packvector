@@ -57,8 +57,8 @@ func TestPAKMetadataWriteBatchAndExtract(t *testing.T) {
 	_ = dw.Close()
 
 	files := map[string][]byte{
-		"maps/e1m1.bsp": []byte("BSP-DATA-01"),
-		"sound/jump.wav": []byte("WAV-DATA-02"),
+		"maps/e1m1.bsp":   []byte("BSP-DATA-01"),
+		"sound/jump.wav":  []byte("WAV-DATA-02"),
 		"progs/empty.dat": nil,
 	}
 	items := make(chan vfs.BatchItem, 4)

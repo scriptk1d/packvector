@@ -48,11 +48,11 @@ func TestBSARoundTripStoreAndZlib(t *testing.T) {
 	}
 
 	payloads := map[string][]byte{
-		"meshes/actor/hero.nif":    bytes.Repeat([]byte("NIF-VERTEX-DATA-"), 256),
-		"textures/sky/cloud.dds":   bytes.Repeat([]byte{0x44, 0x44, 0x53, 0x20, 0x01, 0x02, 0x03, 0x04}, 300),
-		"sound/fx/click.wav":       []byte("tiny"),
-		"scripts/empty.pex":        nil,
-		"readme.txt":               []byte("Bethesda Softworks Archive root file"),
+		"meshes/actor/hero.nif":  bytes.Repeat([]byte("NIF-VERTEX-DATA-"), 256),
+		"textures/sky/cloud.dds": bytes.Repeat([]byte{0x44, 0x44, 0x53, 0x20, 0x01, 0x02, 0x03, 0x04}, 300),
+		"sound/fx/click.wav":     []byte("tiny"),
+		"scripts/empty.pex":      nil,
+		"readme.txt":             []byte("Bethesda Softworks Archive root file"),
 	}
 
 	for _, tc := range []struct {
