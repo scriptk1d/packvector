@@ -70,6 +70,9 @@ func TestZeroCJKInAllCommentsAndSourceFiles(t *testing.T) {
 				t.Errorf("%s: forbidden CJK character %q (%U) in source file", p, r, r)
 			}
 		} else if ext == ".md" || ext == ".yml" || ext == ".yaml" {
+			if strings.HasSuffix(d.Name(), ".zh-CN.md") {
+				return nil
+			}
 			raw, err := os.ReadFile(p)
 			if err != nil {
 				t.Fatalf("read %s: %v", p, err)

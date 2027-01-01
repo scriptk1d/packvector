@@ -10,6 +10,8 @@
 [![Release](https://img.shields.io/github/v/release/scriptk1d/packvector?include_prereleases&sort=semver&label=Release&color=10b981)](https://github.com/scriptk1d/packvector/releases)
 [![License](https://img.shields.io/badge/License-MIT%20%26%20MITNC--1.0-red)](./LICENSE)
 
+**English** · [Chinese (Simplified)](./README.zh-CN.md)
+
 [Capabilities](#what-you-can-do) · [Supported Formats](#supported-formats) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [User Manual](./docs/USER_MANUAL.md) · [Command Line](#command-line-usage) · [Developer Docs](./docs/ARCHITECTURE.md) · [Releases](https://github.com/scriptk1d/packvector/releases)
 
 </div>
