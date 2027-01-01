@@ -906,6 +906,32 @@ func (r *LZMA2Reader) fill() error {
 		}
 
 		for r.chunkRem > 0 && r.dict.freeSpace() >= maxMatchLen {
+			if r.rd.pos+64 <= len(r.rd.buf) {
+				d := r.dict
+				avail := min(min(d.freeSpace(), d.cap-d.wpos), r.chunkRem) - maxMatchLen
+				if avail > 0 {
+					startWPos := d.wpos
+					posBias := d.total - int64(startWPos)
+					newOut, eos, err := decodeLZMA1FastLoop(&r.rd, r.s, d.buf, startWPos, startWPos+avail, posBias, d.cap)
+					written := newOut - startWPos
+					if written > 0 {
+						d.wpos += written
+						if d.wpos >= d.cap {
+							d.wpos -= d.cap
+						}
+						d.avail += written
+						d.total += int64(written)
+						r.chunkRem -= written
+					}
+					if err != nil {
+						return err
+					}
+					if eos {
+						return ErrCorruptStream
+					}
+					continue
+				}
+			}
 			if err := r.decodeLZMAByteOrMatch(); err != nil {
 				return err
 			}

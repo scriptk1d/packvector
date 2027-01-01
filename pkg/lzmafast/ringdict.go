@@ -102,8 +102,9 @@ func (d *ringDict) writeMatch(dist, length int) error {
 			}
 		} else {
 			src := d.wpos - dist
-			for k := range dst {
-				dst[k] = d.buf[src+k]
+			copied := copy(dst[:dist], d.buf[src:src+dist])
+			for copied < length {
+				copied += copy(dst[copied:], dst[:copied])
 			}
 		}
 		d.wpos += length
