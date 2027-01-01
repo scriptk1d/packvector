@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	s "github.com/egoist/mygo/style"
+	mytransfer "github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/scriptk1d/nothing/explorer"
 	"github.com/scriptk1d/nothing/icons"
@@ -243,9 +244,9 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 							thumb = wb.getOrRequestGridThumbnail(r.ID, r.FullPath, r.RawSize)
 						}
 
-						ui.Column().
-							Key("grid:"+r.Key).
-							Label("grid-card:"+r.Name).
+						card := ui.Column().
+							Key("grid:" + r.Key).
+							Label("grid-card:" + r.Name).
 							PopoverMenu(func(m *ui.Menu) {
 								applySquareMenuTheme(m)
 								wb.populateFileRowContextMenu(m, r)
@@ -258,29 +259,35 @@ func (wb *Workbench) renderEntryGridViewport(rows []engine.EntryRow) {
 							OnPointer(func(ev ui.PointerEvent) {
 								rCopy := r
 								wb.handleBrowserViewportPointer(ev, &rCopy, rows)
-							}).
-							Style(
-								s.Width(132),
-								s.Height(138),
-								s.Padding(6),
-								s.Gap(5),
-								s.Radius(0),
-								s.BorderWidth(1),
-								s.Hover(s.Background(s.Palette.SurfaceHover)),
-								s.Cursor(s.CursorPointer),
-								s.Dynamic(func() s.Attr {
-									if r.Key == wb.SelectedRow.Get() || wb.SelectedRows.Get()[r.Key] {
-										return s.Background(s.Palette.Accent.Alpha(0.14))
-									}
-									return s.Background(s.Palette.Surface)
-								}),
-								s.Dynamic(func() s.Attr {
-									if r.Key == wb.SelectedRow.Get() || wb.SelectedRows.Get()[r.Key] {
-										return s.BorderColor(s.Palette.Accent)
-									}
-									return s.BorderColor(s.Palette.Border)
-								}),
-							).
+							})
+						if !isParentNav {
+							rDrag := r
+							card.DragStartDistance(4).DragDataFrom(func() mytransfer.Data {
+								return wb.DragDataForRow(rDrag)
+							})
+						}
+						card.Style(
+							s.Width(132),
+							s.Height(138),
+							s.Padding(6),
+							s.Gap(5),
+							s.Radius(0),
+							s.BorderWidth(1),
+							s.Hover(s.Background(s.Palette.SurfaceHover)),
+							s.Cursor(s.CursorPointer),
+							s.Dynamic(func() s.Attr {
+								if r.Key == wb.SelectedRow.Get() || wb.SelectedRows.Get()[r.Key] {
+									return s.Background(s.Palette.Accent.Alpha(0.14))
+								}
+								return s.Background(s.Palette.Surface)
+							}),
+							s.Dynamic(func() s.Attr {
+								if r.Key == wb.SelectedRow.Get() || wb.SelectedRows.Get()[r.Key] {
+									return s.BorderColor(s.Palette.Accent)
+								}
+								return s.BorderColor(s.Palette.Border)
+							}),
+						).
 							Children(func() {
 								// Top row: select checkbox + size badge
 								ui.Row().Style(s.Width(s.Fill), s.Height(16), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {

@@ -645,15 +645,6 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 							ic = icons.Link
 							icCol = s.Hex("#38bdf8")
 						}
-						iconBox := ui.Box().Style(s.Width(16), s.Height(20), s.Align(s.Center), s.Justify(s.Center), s.Shrink(0))
-						if !isParentNav {
-							iconBox.DragStartDistance(6).DragDataFrom(func() mytransfer.Data {
-								return wb.DragDataForRow(rCopy)
-							})
-						}
-						iconBox.Children(func() {
-							ui.Icon(ic).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.Shrink(0))
-						})
 						label := rCopy.Name
 						if rCopy.LinkTarget != "" {
 							label += " -> " + rCopy.LinkTarget
@@ -662,7 +653,25 @@ func (wb *Workbench) renderVirtualFileRow(r engine.EntryRow, cols []table.Column
 						if isParentNav {
 							weight = s.Semibold
 						}
-						ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(weight), s.TextColor(s.Palette.Text), s.SingleLine(true))
+						dragHandle := ui.Row().Style(
+							s.Height(s.Fill),
+							s.Align(s.Center),
+							s.Gap(6),
+							s.Overflow(s.Clip),
+							s.Shrink(1),
+							s.MinWidth(0),
+						)
+						if !isParentNav {
+							dragHandle.DragStartDistance(4).DragDataFrom(func() mytransfer.Data {
+								return wb.DragDataForRow(rCopy)
+							})
+						}
+						dragHandle.Children(func() {
+							ui.Box().Style(s.Width(16), s.Height(20), s.Align(s.Center), s.Justify(s.Center), s.Shrink(0)).Children(func() {
+								ui.Icon(ic).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.Shrink(0))
+							})
+							ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(weight), s.TextColor(s.Palette.Text), s.SingleLine(true))
+						})
 					})
 					ui.Box().Style(s.Width(7), s.Shrink(0))
 

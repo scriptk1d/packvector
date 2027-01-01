@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	s "github.com/egoist/mygo/style"
+	mytransfer "github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/scriptk1d/nothing/badge"
@@ -427,27 +428,38 @@ func (wb *Workbench) renderDirectoryTreePane(showFloatingToolbar bool) {
 							ui.Box().Style(s.Width(16), s.Height(20), s.Shrink(0))
 						}
 
-						ui.ButtonBase().
-							Key("tree-dir:"+n.Path).
-							Label("tree-dir:"+n.Path).
+						treeBtn := ui.ButtonBase().
+							Key("tree-dir:" + n.Path).
+							Label("tree-dir:" + n.Path).
 							OnClick(func() {
 								wb.SplitTree.ActivePaneID.Set(PaneDirTree)
 								wb.NavigateToDir(n.Path)
 								if wb.DblClick.RegisterClick("tree:"+n.Path) && n.HasSubdirs {
 									wb.ToggleDirExpanded(n.Path)
 								}
-							}).
-							Style(
-								s.Grow(1),
-								s.MinWidth(0),
-								s.Height(24),
-								s.Padding(0, 4),
-								s.Gap(5),
-								s.Radius(0),
-								s.Align(s.Center),
-								s.Justify(s.Start),
-								s.Cursor(s.CursorPointer),
-							).
+							})
+						if n.Path != "" {
+							treeRow := engine.EntryRow{
+								Key:      "dir:" + n.Path,
+								Name:     n.Name,
+								FullPath: n.Path,
+								IsDir:    true,
+							}
+							treeBtn.DragStartDistance(4).DragDataFrom(func() mytransfer.Data {
+								return wb.DragDataForRow(treeRow)
+							})
+						}
+						treeBtn.Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.Height(24),
+							s.Padding(0, 4),
+							s.Gap(5),
+							s.Radius(0),
+							s.Align(s.Center),
+							s.Justify(s.Start),
+							s.Cursor(s.CursorPointer),
+						).
 							Children(func() {
 								ui.Dynamic(func() {
 									isActive := wb.CurrentDir.Get() == n.Path
