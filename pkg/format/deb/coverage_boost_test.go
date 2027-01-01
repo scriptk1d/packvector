@@ -11,8 +11,6 @@ import (
 	"io/fs"
 	"testing"
 
-	_ "github.com/scriptk1d/packvector/pkg/format/ar"
-	_ "github.com/scriptk1d/packvector/pkg/format/tar"
 	"github.com/scriptk1d/packvector/pkg/vfs"
 )
 
@@ -38,6 +36,7 @@ func buildInnerTar(t *testing.T, name string, body []byte) []byte {
 }
 
 func TestDEBTarWrappedAndReaderMetadata(t *testing.T) {
+	ensureDebTestDriversRegistered()
 	ctx := context.Background()
 	ctrlTar := buildInnerTar(t, "./control", []byte("Package: demo\nVersion: 1.0\n"))
 	dataTar := buildInnerTar(t, "./usr/bin/demo", []byte("binary-payload"))
@@ -106,6 +105,7 @@ func TestDEBTarWrappedAndReaderMetadata(t *testing.T) {
 }
 
 func TestDEBWriterWriteBatchAndDoubleClose(t *testing.T) {
+	ensureDebTestDriversRegistered()
 	ctx := context.Background()
 	var buf bytes.Buffer
 	aw, err := (Driver{}).Create(ctx, &buf, vfs.WriteOptions{})
