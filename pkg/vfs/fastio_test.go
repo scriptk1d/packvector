@@ -428,9 +428,27 @@ func TestSparseFileReaderAndOptimizedPackInput(t *testing.T) {
 	if len(got) != len(want) || !bytes.Equal(got, want) {
 		t.Fatalf("SparseFileReader content mismatch: got %d bytes, want %d bytes", len(got), len(want))
 	}
-	// Closing twice must be idempotent.
-	if err := rc.Close(); err != nil {
-		t.Fatalf("double Close: %v", err)
+	// Verify SparseFileReader directly across all platforms (including macOS/Windows).
+	f2, err := os.Open(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := NewSparseFileReader(f2, totalSize, []SparseExtent{
+		{Offset: 0, Length: 64 << 10},
+		{Offset: 2 << 20, Length: 64 << 10},
+	})
+	got2, err := io.ReadAll(sr)
+	if err != nil {
+		t.Fatalf("ReadAll(SparseFileReader): %v", err)
+	}
+	if !bytes.Equal(got2, want) {
+		t.Fatalf("SparseFileReader direct mismatch")
+	}
+	if err := sr.Close(); err != nil {
+		t.Fatalf("SparseFileReader Close: %v", err)
+	}
+	if err := sr.Close(); err != nil {
+		t.Fatalf("SparseFileReader double Close: %v", err)
 	}
 }
 
