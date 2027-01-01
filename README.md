@@ -53,7 +53,7 @@
 
 ## Benchmarks
 
-Head-to-head end-to-end CLI comparison on **Linux 6.12 (`Intel Xeon 6985P-C`, 2 vCPUs)** comparing **PackVector v0.10.1** (standalone binary, zero external dependencies) against **KDE Ark 22.12.3** (`ark -b`, batch mode) and standalone system CLI tools (**Info-ZIP `zip 3.0` / `unzip 6.0`**, **GNU `tar 1.34` + `zstd 1.5.4 -T0`**, **GNU `tar 1.34` + `gzip 1.12`**, and **7-Zip `26.02`**).
+Head-to-head end-to-end CLI comparison on **Linux 6.12 (`Intel Xeon 6985P-C`, 2 vCPUs)** comparing **PackVector** (standalone binary, zero external dependencies) against **KDE Ark 22.12.3** (`ark -b`, batch mode) and standalone system CLI tools (**Info-ZIP `zip 3.0` / `unzip 6.0`**, **GNU `tar 1.34` + `zstd 1.5.4 -T0`**, **GNU `tar 1.34` + `gzip 1.12`**, and **7-Zip `26.02`**).
 
 **Test corpora**:
 - **256 MiB mixed corpus**: 96 MiB varied JSON logs + 96 MiB varied source code + 64 MiB binary data.
@@ -61,20 +61,20 @@ Head-to-head end-to-end CLI comparison on **Linux 6.12 (`Intel Xeon 6985P-C`, 2 
 - **10,000 small files (`40 MiB`)**: 10,000 x 4 KiB files spread across 100 directories.
 - **Fair extraction**: All tools extract the **exact same archive** produced by the native CLI tool, with extracted file count and total byte count verified identical on every run (median of repeated runs).
 
-| Workload | PackVector v0.10.1 | KDE Ark 22.12.3 | Native CLI Tool | vs Ark | vs CLI |
+| Workload | PackVector | KDE Ark 22.12.3 | Native CLI Tool | vs Ark | vs CLI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **ZIP 256 MiB — Pack** | **947 ms** (`270.3 MB/s`, 99.4 MB) | 8,722 ms (`29.4 MB/s`, 98.7 MB) | 4,075 ms (`62.8 MB/s`, 99.5 MB) · `zip` | **9.21x** | **4.30x** |
 | **ZIP 256 MiB — Extract** | **1,008 ms** (`254.1 MB/s`) | 1,000 ms (`256.0 MB/s`) | 1,508 ms (`169.7 MB/s`) · `unzip` | 0.99x | **1.50x** |
-| **TAR.ZST 256 MiB — Pack** | **683 ms** (`375.1 MB/s`, 98.9 MB) | 2,399 ms (`106.7 MB/s`, 99.0 MB) | 660 ms (`388.2 MB/s`, 98.6 MB) · `tar+zstd` | **3.51x** | 0.97x |
-| **TAR.ZST 256 MiB — Extract** | **1,765 ms** (`145.0 MB/s`) | 1,792 ms (`142.8 MB/s`) | 1,492 ms (`171.6 MB/s`) · `tar+zstd` | **1.02x** | 0.85x |
+| **TAR.ZST 256 MiB — Pack** | **546 ms** (`468.7 MB/s`) | 2,399 ms (`106.7 MB/s`) | 752 ms (`340.4 MB/s`) · `tar+zstd` | **4.39x** | **1.38x** |
+| **TAR.ZST 256 MiB — Extract** | **1,494 ms** (`171.4 MB/s`) | 1,792 ms (`142.8 MB/s`) | 1,588 ms (`161.2 MB/s`) · `tar+zstd` | **1.20x** | **1.06x** |
 | **TAR.GZ 256 MiB — Pack** | **748 ms** (`342.1 MB/s`, 99.4 MB) | 3,538 ms (`72.4 MB/s`, 99.5 MB) | 4,462 ms (`57.4 MB/s`, 99.5 MB) · `tar+gzip` | **4.73x** | **5.96x** |
 | **TAR.GZ 256 MiB — Extract** | **559 ms** (`457.7 MB/s`) | 1,037 ms (`246.8 MB/s`) | 2,095 ms (`122.2 MB/s`) · `tar+gzip` | **1.85x** | **3.75x** |
 | **7z 64 MiB — Pack**\* | **491 ms** (`130.4 MB/s`, 27.5 MB) | 37,946 ms (`1.7 MB/s`, 15.4 MB) | 43,899 ms (`1.5 MB/s`, 15.4 MB) · `7z` | **77.31x** | **89.44x** |
 | **7z 64 MiB — Extract** | **556 ms** (`115.2 MB/s`) | 623 ms (`102.7 MB/s`) | 480 ms (`133.3 MB/s`) · `7z` | **1.12x** | 0.86x |
-| **ZIP 10,000 files — Pack** | **353 ms** (`113.4 MB/s`, 1.80 MB) | 900 ms (`44.4 MB/s`, 1.80 MB) | 334 ms (`119.9 MB/s`, 2.30 MB) · `zip` | **2.55x** | 0.95x |
-| **ZIP 10,000 files — Extract** | **488 ms** (`81.9 MB/s`) | 878 ms (`45.5 MB/s`) | 453 ms (`88.3 MB/s`) · `unzip` | **1.80x** | 0.93x |
-| **TAR.ZST 10,000 files — Pack** | **377 ms** (`106.1 MB/s`, 0.29 MB) | 477 ms (`83.9 MB/s`, 0.19 MB) | 112 ms (`356.4 MB/s`, 0.19 MB) · `tar+zstd` | **1.26x** | 0.30x |
-| **TAR.ZST 10,000 files — Extract** | **639 ms** (`62.6 MB/s`) | 847 ms (`47.2 MB/s`) | 297 ms (`134.8 MB/s`) · `tar+zstd` | **1.33x** | 0.46x |
+| **ZIP 10,000 files — Pack** | **351 ms** (`113.8 MB/s`) | 900 ms (`44.4 MB/s`) | 643 ms (`62.2 MB/s`) · `zip` | **2.56x** | **1.83x** |
+| **ZIP 10,000 files — Extract** | **344 ms** (`116.3 MB/s`) | 878 ms (`45.5 MB/s`) | 647 ms (`61.8 MB/s`) · `unzip` | **2.55x** | **1.88x** |
+| **TAR.ZST 10,000 files — Pack** | **195 ms** (`204.9 MB/s`) | 477 ms (`83.9 MB/s`) | 121 ms (`329.5 MB/s`) · `tar+zstd` | **2.44x** | 0.62x |
+| **TAR.ZST 10,000 files — Extract** | **366 ms** (`109.4 MB/s`) | 847 ms (`47.2 MB/s`) | 338 ms (`118.4 MB/s`) · `tar+zstd` | **2.32x** | 0.92x |
 | **Cold Startup (`version`)** | **9.0 ms** (21.6 MB RSS) | 27.7 ms (22.8 MB RSS) | — | **3.1x** | — |
 
 \* *Default presets: 7-Zip `26.02` and Ark default to high-ratio solid LZMA2 (15.4 MB output, ~38–44 s), whereas PackVector's default balanced `.7z` preset prioritizes interactive speed (27.5 MB output, 0.49 s); on extraction of the exact same LZMA2 `.7z` archive created by 7-Zip `26.02`, PackVector reaches 115.2 MB/s (1.12x faster than Ark, 86% of 7-Zip `26.02`). On 10,000-file `.tar.zst` archives, `tar+zstd` streams directly without per-entry path-confinement and security screening.*

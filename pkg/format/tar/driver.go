@@ -1426,21 +1426,46 @@ func (w *archiveWriter) CreateEntry(_ context.Context, hdr vfs.EntryHeader) (io.
 	return w.regCloser, nil
 }
 
+const (
+	tarMicroBatchMaxItems = 32
+	tarMicroBatchMaxBytes = 1 << 20
+)
+
+type tarBatchEntry struct {
+	item vfs.BatchItem
+	off  int
+	n    int
+}
+
 type tarWriteJob struct {
-	item   vfs.BatchItem
-	buf    []byte
-	n      int
-	err    error
-	stream bool
-	done   chan struct{}
+	entries []tarBatchEntry
+	item    vfs.BatchItem
+	buf     []byte
+	err     error
+	stream  bool
+	done    chan struct{}
 }
 
 var tarWriteJobPool = sync.Pool{
 	New: func() any {
 		return &tarWriteJob{
-			done: make(chan struct{}, 1),
+			entries: make([]tarBatchEntry, 0, tarMicroBatchMaxItems),
+			done:    make(chan struct{}, 1),
 		}
 	},
+}
+
+func (j *tarWriteJob) resetAndPut() {
+	if j.buf != nil {
+		vfs.PutLargeBuf(j.buf)
+		j.buf = nil
+	}
+	clear(j.entries)
+	j.entries = j.entries[:0]
+	j.item = vfs.BatchItem{}
+	j.err = nil
+	j.stream = false
+	tarWriteJobPool.Put(j)
 }
 
 func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchItem, onBytes func(rawDelta, compDelta int64)) error {
@@ -1464,37 +1489,40 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 					job.done <- struct{}{}
 					continue
 				}
-				rc, err := job.item.Open(batchCtx)
-				if err != nil {
-					job.err = err
-					job.done <- struct{}{}
-					continue
-				}
-				sz := int(job.item.Header.UncompressedSize)
-				var buf []byte
-				if sz <= 32<<10 {
-					buf = vfs.GetSmallBuf()
-				} else {
-					buf = vfs.GetLargeBuf()
-				}
-				putBuf := func(b []byte) {
-					if cap(b) <= 32<<10 {
-						vfs.PutSmallBuf(b)
-					} else {
-						vfs.PutLargeBuf(b)
+				buf := vfs.GetLargeBuf()
+				off := 0
+				var readErr error
+				for i := range job.entries {
+					e := &job.entries[i]
+					if batchCtx.Err() != nil {
+						readErr = batchCtx.Err()
+						break
 					}
+					rc, err := e.item.Open(batchCtx)
+					if err != nil {
+						readErr = err
+						break
+					}
+					sz := int(e.item.Header.UncompressedSize)
+					n, rErr := io.ReadFull(rc, buf[off:off+sz])
+					cErr := rc.Close()
+					if rErr != nil {
+						readErr = rErr
+						break
+					}
+					if cErr != nil {
+						readErr = cErr
+						break
+					}
+					e.off = off
+					e.n = n
+					off += n
 				}
-				n, rErr := io.ReadFull(rc, buf[:sz])
-				cErr := rc.Close()
-				if rErr != nil {
-					putBuf(buf)
-					job.err = rErr
-				} else if cErr != nil {
-					putBuf(buf)
-					job.err = cErr
+				if readErr != nil {
+					vfs.PutLargeBuf(buf)
+					job.err = readErr
 				} else {
 					job.buf = buf
-					job.n = n
 				}
 				job.done <- struct{}{}
 			}
@@ -1509,6 +1537,32 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			close(orderedCh)
 			feederWg.Done()
 		}()
+		var (
+			curJob   *tarWriteJob
+			curBytes int
+		)
+		flushCur := func() bool {
+			if curJob == nil {
+				return true
+			}
+			job := curJob
+			curJob = nil
+			curBytes = 0
+			select {
+			case orderedCh <- job:
+			case <-batchCtx.Done():
+				job.resetAndPut()
+				return false
+			}
+			workCh <- job
+			return true
+		}
+		defer func() {
+			if curJob != nil {
+				curJob.resetAndPut()
+			}
+		}()
+
 		for {
 			var (
 				item vfs.BatchItem
@@ -1517,39 +1571,47 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 			select {
 			case item, ok = <-items:
 				if !ok {
+					_ = flushCur()
 					return
 				}
 			case <-batchCtx.Done():
 				return
 			}
 
-			job := tarWriteJobPool.Get().(*tarWriteJob)
-			job.item = item
-			job.buf = nil
-			job.n = 0
-			job.err = nil
-
 			hdr := item.Header
 			isSmallReg := hdr.Mode.IsRegular() && hdr.LinkTarget == "" && hdr.UncompressedSize > 0 && hdr.UncompressedSize <= tarBufferedExtractMax && item.Open != nil
 			if isSmallReg {
-				job.stream = false
-				select {
-				case orderedCh <- job:
-				case <-batchCtx.Done():
-					job.item = vfs.BatchItem{}
-					tarWriteJobPool.Put(job)
-					return
+				sz := int(hdr.UncompressedSize)
+				if curJob != nil && (len(curJob.entries) >= tarMicroBatchMaxItems || curBytes+sz > tarMicroBatchMaxBytes) {
+					if !flushCur() {
+						return
+					}
 				}
-				workCh <- job
-			} else {
-				job.stream = true
-				select {
-				case orderedCh <- job:
-				case <-batchCtx.Done():
-					job.item = vfs.BatchItem{}
-					tarWriteJobPool.Put(job)
-					return
+				if curJob == nil {
+					curJob = tarWriteJobPool.Get().(*tarWriteJob)
+					curJob.stream = false
 				}
+				curJob.entries = append(curJob.entries, tarBatchEntry{item: item})
+				curBytes += sz
+				if len(curJob.entries) >= tarMicroBatchMaxItems || curBytes >= tarMicroBatchMaxBytes {
+					if !flushCur() {
+						return
+					}
+				}
+				continue
+			}
+
+			if !flushCur() {
+				return
+			}
+			job := tarWriteJobPool.Get().(*tarWriteJob)
+			job.item = item
+			job.stream = true
+			select {
+			case orderedCh <- job:
+			case <-batchCtx.Done():
+				job.resetAndPut()
+				return
 			}
 		}
 	}()
@@ -1568,75 +1630,49 @@ func (w *archiveWriter) WriteBatch(ctx context.Context, items <-chan vfs.BatchIt
 		if !job.stream {
 			<-job.done
 		}
-		recycleJobBuf := func(b []byte) {
-			if b == nil {
-				return
-			}
-			if cap(b) <= 32<<10 {
-				vfs.PutSmallBuf(b)
-			} else {
-				vfs.PutLargeBuf(b)
-			}
-		}
 		if firstErr != nil {
-			if job.buf != nil {
-				recycleJobBuf(job.buf)
-				job.buf = nil
-			}
-			job.item = vfs.BatchItem{}
-			tarWriteJobPool.Put(job)
+			job.resetAndPut()
 			continue
 		}
 		if err := batchCtx.Err(); err != nil {
 			firstErr = err
-			if job.buf != nil {
-				recycleJobBuf(job.buf)
-				job.buf = nil
-			}
-			job.item = vfs.BatchItem{}
-			tarWriteJobPool.Put(job)
+			job.resetAndPut()
 			cancel()
 			continue
 		}
 		if !job.stream {
 			if job.err != nil {
 				firstErr = job.err
-				cancel()
-				job.item = vfs.BatchItem{}
-				tarWriteJobPool.Put(job)
-				continue
-			}
-			fillTarHeader(&w.th, job.item.Header)
-			w.th.Size = int64(job.n)
-			if err := w.tw.WriteHeader(&w.th); err != nil {
-				recycleJobBuf(job.buf)
-				job.buf = nil
-				firstErr = err
-				cancel()
-				job.item = vfs.BatchItem{}
-				tarWriteJobPool.Put(job)
-				continue
-			}
-			_, wErr := w.tw.Write(job.buf[:job.n])
-			recycleJobBuf(job.buf)
-			job.buf = nil
-			n := job.n
-			job.item = vfs.BatchItem{}
-			tarWriteJobPool.Put(job)
-			if wErr != nil {
-				firstErr = wErr
+				job.resetAndPut()
 				cancel()
 				continue
 			}
-			if onBytes != nil && n > 0 {
-				onBytes(int64(n), 0)
+			var batchBytes int64
+			for i := range job.entries {
+				e := &job.entries[i]
+				fillTarHeader(&w.th, e.item.Header)
+				w.th.Size = int64(e.n)
+				if err := w.tw.WriteHeader(&w.th); err != nil {
+					firstErr = err
+					cancel()
+					break
+				}
+				if _, wErr := w.tw.Write(job.buf[e.off : e.off+e.n]); wErr != nil {
+					firstErr = wErr
+					cancel()
+					break
+				}
+				batchBytes += int64(e.n)
+			}
+			job.resetAndPut()
+			if firstErr == nil && onBytes != nil && batchBytes > 0 {
+				onBytes(batchBytes, 0)
 			}
 			continue
 		}
 
 		item := job.item
-		job.item = vfs.BatchItem{}
-		tarWriteJobPool.Put(job)
+		job.resetAndPut()
 
 		fillTarHeader(&w.th, item.Header)
 		if err := w.tw.WriteHeader(&w.th); err != nil {

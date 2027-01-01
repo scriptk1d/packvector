@@ -184,6 +184,7 @@ type collectPackOpts struct {
 	archivePrefix       string
 	flattenPaths        bool
 	dereferenceSymlinks bool
+	preserveXattrs      bool
 }
 
 func collectPackItemsFiltered(inputs []string, excludeOutPath, archivePrefix string) ([]sourceFileItem, int64, error) {
@@ -316,7 +317,9 @@ func walkPackInputTree(
 				*items = append(*items, sourceFileItem{diskPath: curPath, hdr: hdr})
 			} else if info.Mode().IsRegular() {
 				hdr.UncompressedSize = info.Size()
-				hdr.Xattrs = security.ReadSafeUserXattrs(curPath)
+				if opts.preserveXattrs {
+					hdr.Xattrs = security.ReadSafeUserXattrs(curPath)
+				}
 				*totalBytes += info.Size()
 				*items = append(*items, sourceFileItem{diskPath: curPath, hdr: hdr})
 			} else if info.IsDir() {

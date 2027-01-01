@@ -45,6 +45,7 @@ type PackJob struct {
 	SFXBanner           string    // Optional header banner printed when SFX executes
 	FlattenPaths        bool      // Store entries without source directory hierarchy
 	DereferenceSymlinks bool      // Follow symlinks and archive target bytes instead of storing symlink entries
+	PreserveXattrs      bool      // Capture user extended attributes (xattrs) from source files when packing
 	TestAfterPack       bool      // Re-open and verify archive stream/CRC integrity after writing
 	DeleteSources       bool      // Delete packed inputs on disk ONLY after clean verification succeeds
 	Inputs              []string
@@ -95,6 +96,7 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 		archivePrefix:       job.ArchivePrefix,
 		flattenPaths:        job.FlattenPaths,
 		dereferenceSymlinks: job.DereferenceSymlinks,
+		preserveXattrs:      job.PreserveXattrs,
 	})
 	if err != nil {
 		return PackResult{}, err
@@ -209,15 +211,23 @@ func ExecutePack(ctx context.Context, job PackJob) (PackResult, error) {
 				itemCopy := it
 				var openFn func(context.Context) (io.ReadCloser, error)
 				if itemCopy.hdr.Mode.IsRegular() {
-					openFn = func(_ context.Context) (io.ReadCloser, error) {
-						rc, oErr := vfs.OpenOptimizedPackInput(itemCopy.diskPath)
-						if oErr != nil {
-							if errors.Is(oErr, os.ErrInvalid) {
-								return nil, fmt.Errorf("input %q changed file type before packing", itemCopy.diskPath)
-							}
-							return nil, oErr
+					if itemCopy.hdr.UncompressedSize >= 0 && itemCopy.hdr.UncompressedSize < 256<<10 {
+						diskPath := itemCopy.diskPath
+						openFn = func(_ context.Context) (io.ReadCloser, error) {
+							return os.Open(diskPath)
 						}
-						return rc, nil
+					} else {
+						diskPath := itemCopy.diskPath
+						openFn = func(_ context.Context) (io.ReadCloser, error) {
+							rc, oErr := vfs.OpenOptimizedPackInput(diskPath)
+							if oErr != nil {
+								if errors.Is(oErr, os.ErrInvalid) {
+									return nil, fmt.Errorf("input %q changed file type before packing", diskPath)
+								}
+								return nil, oErr
+							}
+							return rc, nil
+						}
 					}
 				}
 				select {
